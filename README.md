@@ -1,8 +1,57 @@
 # Agentic Loop
 
-**Issue → branch → agent → tests → PR → review → merge → verify. Repeat,
-across every repo in the org, rotating through all your API providers
-until they're exhausted — then backing off and retrying.**
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![GitHub](https://img.shields.io/badge/GitHub-iolite--Team-181717?logo=github)](https://github.com/iolite-Team)
+
+**Turn GitHub issues into tested, reviewed pull requests — automatically,
+across every repository in an organization.**
+
+> Issue → branch → agent → tests → PR → review → merge → verify. Repeat
+> with provider failover, cooldowns, and merge safety gates.
+
+## Why Agentic Loop
+
+- **Organization-wide automation** — syncs repositories and continuously
+  picks the highest-priority eligible issue.
+- **AI provider failover** — rotates OpenCode/Kilo providers and falls
+  back when keys, models, or rate limits are exhausted.
+- **Coding agent guardrails** — creates issue branches, runs tests,
+  refuses secret commits, and keeps `development` protected.
+- **Human review preserved** — answers PR feedback, waits for approvals,
+  and supports either approved-only or trusted admin-bypass merge modes.
+- **Self-hosted and schedulable** — runs as one cycle, a daemon, cron,
+  or a systemd user timer with a built-in environment doctor.
+- **Offline testable** — unit and integration tests use fakes and temp
+  Git repositories, with no API keys required.
+
+## Start here
+
+The loop is a **self-hosted GitHub issue-to-PR automation tool** for
+teams that want AI coding agents to work from a prioritized backlog
+while keeping tests and human review in the merge path. It runs on your
+own machine or server; it is not a hosted service.
+
+| If you want to... | Start with... |
+| --- | --- |
+| Install and configure a machine | [`install.sh`](install.sh) and [Deploy on a new PC](#deploy-on-a-new-pc-one-script) |
+| Check credentials and provider routes | [`python3 loop.py --doctor`](#run-it-manually) |
+| Preview a cycle without making changes | [`python3 loop.py --dry-run`](#run-it-manually) |
+| Learn the issue, test, and merge gates | [What a cycle does](#what-a-cycle-does) and [Safety rules](#safety-rules-baked-in) |
+| Configure providers or task routing | [Provider setup](#providers-keys--opencodekilo-rotation) and [`activities.ini`](#task-routing-activitiesini) |
+| Contribute or understand the PR process | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
+
+### Requirements at a glance
+
+- Python 3.9 or newer, Git, and the GitHub CLI (`gh`) authenticated to
+  the target organization.
+- At least one configured AI provider and its supported CLI: OpenCode
+  and/or Kilo. See [provider setup](#providers-keys--opencodekilo-rotation).
+- GitHub permissions to read organization repositories and, for
+  automated work, create branches and pull requests in target repos.
+
+Start with `--doctor` to check the local setup. `--dry-run` previews
+issue selection after GitHub access and configuration are in place.
 
 This repo is the autonomous worker for `iolite-Team`: a stdlib-only
 Python loop (plus `git`/`gh`/agent CLIs) that syncs all org repos,
