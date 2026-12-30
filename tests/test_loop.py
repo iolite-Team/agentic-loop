@@ -159,8 +159,8 @@ class FakeGitHub:
     def request_reviewers(self, repo, number, teams):
         self.calls.append(("request_reviewers", repo, number, tuple(teams)))
 
-    def merge_pr(self, repo, number, cwd=None):
-        self.calls.append(("merge_pr", repo, number))
+    def merge_pr(self, repo, number, cwd=None, admin=False):
+        self.calls.append(("merge_pr", repo, number, admin))
 
     def calls_of(self, kind):
         return [c for c in self.calls if c[0] == kind]
@@ -1067,6 +1067,47 @@ class TestMoveOn(unittest.TestCase):
         wf.run_cycle()
         self.assertEqual(len(gh.calls_of("create_pr")), 1)
         self.assertFalse(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
+
+    def test_admin_bypass_merges_existing_unapproved_pr(self):
+        wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("x\n")
+        (repo_path / "tests" / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertTrue(Path('feature.txt').exists())\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: x")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "",
+            "draft": False, "body": "", "issue_number": 42}]
+        gh.issues["iolite-Team/testrepo"] = []
+        wf.state.data["prs"] = {"iolite-Team/testrepo#12": {"issue_number": 42, "branch": head}}
+        wf.run_cycle()
+        merges = [c for c in gh.calls if c[0] == "merge_pr"]
+        self.assertEqual(merges, [("merge_pr", "iolite-Team/testrepo", 12, True)])
+        self.assertTrue(any("admin-bypass" in c[3] for c in gh.calls_of("comment_issue")))
+
+    def test_admin_bypass_blocks_merge_when_tests_fail(self):
+        wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "tests" / "test_bad.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_fail(self):\n        self.fail('nope')\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: x")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 13, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "",
+            "draft": False, "body": "", "issue_number": 42}]
+        gh.issues["iolite-Team/testrepo"] = []
+        wf.state.data["prs"] = {"iolite-Team/testrepo#13": {"issue_number": 42, "branch": head}}
+        wf.run_cycle()
+        self.assertEqual(gh.calls_of("merge_pr"), [])
+        self.assertTrue(any("Not merging" in c[3] for c in gh.calls_of("comment_pr")))
 
     def test_agent_defer_also_moves_on(self):
         wf, gh, _repo, _s = self._setup()

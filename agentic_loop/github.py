@@ -222,9 +222,14 @@ class GitHub:
         except GhError:
             pass  # best-effort; CODEOWNERS auto-requests maintainers anyway
 
-    def merge_pr(self, repo: str, number: int, cwd: Path | None = None) -> None:
-        _run(["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch"],
-             cwd=cwd)
+    def merge_pr(self, repo: str, number: int, cwd: Path | None = None,
+                 admin: bool = False) -> None:
+        args = ["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch"]
+        if admin:
+            # Solo mode: use the org/repo admin ruleset bypass explicitly so
+            # the merge never waits on a review that the author cannot give.
+            args.append("--admin")
+        _run(args, cwd=cwd)
 
     def clone_repo(self, name: str, dest: Path) -> None:
         _run(["gh", "repo", "clone", f"{self.org}/{name}", str(dest)],
