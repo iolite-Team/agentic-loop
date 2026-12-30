@@ -772,6 +772,33 @@ class Workflow:
             return issue
         return None
 
+    def _register_failure(self, key: str, repo: str, n: int, issue: dict, me: str,
+                          action_desc: str, comment: str | None) -> tuple[str, str]:
+        """Shared failure bookkeeping: optional comment, unassign, failure
+        count, cooldown (via kind='failed'), auto-defer after N attempts."""
+        if comment:
+            self.gh.comment_issue(repo, n, comment)
+        self.gh.remove_label(repo, n, self.s.label_working)
+        self.gh.unassign_issue(repo, n)
+        rec = self.state.issue_record(key)
+        failures = int(rec.get("failures", 0)) + 1
+        self.state.record_issue(key, failures=failures)
+        if self.s.auto_defer and failures >= self.s.max_agent_failures:
+            until = resolve_defer_until("defer", self.s.defer_default_seconds,
+                                        default_seconds=self.s.defer_default_seconds)
+            self.state.record_issue(key, deferred_until=until.isoformat())
+            self.gh.add_labels(repo, n, [self.s.label_deferred])
+            self.gh.comment_issue(repo, n, render_message(
+                self.s.messages, "defer", "auto_deferred",
+                "⏸ Auto-deferred after {attempts} failed attempts until {until} — "
+                "I'll retry then. Free-tier rate limits are the usual culprit.",
+                attempts=failures, until=until.strftime("%Y-%m-%d %H:%M UTC"),
+                issue=f"#{n}", title=issue.get("title", "")))
+            return (f"{key}: {action_desc} {failures}x — auto-deferred "
+                    f"until {until.isoformat()}", "skipped")
+        return (f"{key}: {action_desc} (attempt {failures}) — moving on to next issue",
+                "failed")
+
     def _on_it_already_posted(self, repo: str, n: int, me: str, on_it: str) -> bool:
         """True if we already posted this exact on-it comment on GitHub.
 
@@ -899,7 +926,9 @@ class Workflow:
         self.gh.add_labels(repo, n, [self.s.label_working])
         self.state.record_issue(key, branch=branch, milestone=picked["title"], score=score)
 
-        if score < self.s.min_issue_score:
+        if self.s.min_issue_score > 0 and score < self.s.min_issue_score:
+            # Pre-gate is opt-in (LOOP_MIN_ISSUE_SCORE): by default the agent
+            # attempts every issue and resolves ambiguity with assumptions.
             author = issue.get("author") or me
             draft = self._run_text_agent(
                 prompts.build_triage_comment_prompt(repo, issue, missing, author),
@@ -934,29 +963,11 @@ class Workflow:
                                        {"repo": repo, "issue": issue, "branch": branch},
                                        activity="coding")
         if not outcome["agent_ok"]:
-            self.gh.comment_issue(repo, n,
-                f"🤖 Agent run failed via {outcome['provider']} ({outcome.get('classification')}). "
-                f"Details are in the loop log. I removed myself; a later cycle may retry.")
-            self.gh.remove_label(repo, n, self.s.label_working)
-            self.gh.unassign_issue(repo, n)
-            rec = self.state.issue_record(key)
-            failures = int(rec.get("failures", 0)) + 1
-            self.state.record_issue(key, failures=failures)
-            if self.s.auto_defer and failures >= self.s.max_agent_failures:
-                until = resolve_defer_until("defer", self.s.defer_default_seconds,
-                                            default_seconds=self.s.defer_default_seconds)
-                self.state.record_issue(key, deferred_until=until.isoformat())
-                self.gh.add_labels(repo, n, [self.s.label_deferred])
-                self.gh.comment_issue(repo, n, render_message(
-                    self.s.messages, "defer", "auto_deferred",
-                    "⏸ Auto-deferred after {attempts} failed attempts until {until} — "
-                    "I'll retry then. Free-tier rate limits are the usual culprit.",
-                    attempts=failures, until=until.strftime("%Y-%m-%d %H:%M UTC"),
-                    issue=f"#{n}", title=issue.get("title", "")))
-                return (f"{key}: agent failed {failures}x — auto-deferred "
-                        f"until {until.isoformat()}", "skipped")
-            return (f"{key}: agent failed via {outcome['provider']} "
-                    f"({outcome.get('classification')}) — moving on to next issue", "failed")
+            return self._register_failure(
+                key, repo, n, issue, me,
+                f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
+                comment=("🤖 Agent run failed — details are in the loop log. "
+                         "I removed myself; a later cycle may retry."))
 
         # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
         agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
@@ -978,13 +989,11 @@ class Workflow:
 
         changed = outcome["changed"]
         if not changed:
-            self.gh.comment_issue(repo, n,
-                "🤖 Agent finished but made no changes (it judged the issue unimplementable as written). "
-                "Please add detail, then remove `agent:needs-info`... actually just comment `/loop retry` — "
-                "or update the issue and I'll re-check next cycle.")
-            self.gh.add_labels(repo, n, [self.s.label_needs_info])
-            self.gh.remove_label(repo, n, self.s.label_working)
-            return f"{key}: agent made no changes — flagged needs-info, moving on", "blocked"
+            # No ping, no needs-info label: a silent retry with cooldown.
+            # Piling "please add detail" on the operator is exactly what
+            # this loop is supposed to stop doing — assume, retry, auto-defer.
+            return self._register_failure(key, repo, n, issue, me,
+                                          "agent made no changes", comment=None)
 
         docs_only = only_docs_changed(changed)
         blocked = None

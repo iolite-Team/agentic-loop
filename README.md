@@ -146,11 +146,16 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    Only then: earliest open milestone (or a new patch-bumped `vX.Y.Z`),
    `agent:working` label, priority labels ensured
    (`priority: critical/high/medium/low`, created on demand).
-5. **Sufficiency check** — scores the issue (detail length, acceptance
-   checklist, context/links, placeholders). Too thin → comments
-   `@<author>` with exactly what's missing, labels `agent:needs-info`,
-   unassigns itself, moves on. When the author fixes the issue and
-   comments, a later cycle re-checks and proceeds.
+5. **Attempt everything** — by default there is NO pre-gate
+   (`LOOP_MIN_ISSUE_SCORE=0`): the agent attempts every issue and
+   resolves ambiguity with documented assumptions instead of asking the
+   operator for more detail. The prompt forbids "asking for detail"
+   (nobody can answer) and treats `DEFER:` as a last resort for
+   environment-impossible work only. An agent that cannot make progress
+   is retried silently (cooldown + failure count) and auto-defers after
+   `LOOP_MAX_AGENT_FAILURES` — it does not ping you. Setting
+   `LOOP_MIN_ISSUE_SCORE` above 0 re-enables a detail pre-gate that
+   pings `@author` with exactly what's missing.
 6. **Code** — creates `<type>/<id>-<slug>` off `development` and runs an
    agent CLI headless with a prompt built from the issue + CONTRIBUTING
    rules. The prompt mandates: tests written/updated with the code, run

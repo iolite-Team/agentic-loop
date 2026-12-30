@@ -29,8 +29,9 @@ RULES (from CONTRIBUTING.md — follow exactly):
 - Keep the diff as small as possible: one issue, no unrelated reformatting, no new dependencies without a compelling reason.
 - Never read, print, copy, or commit `.env` files or any API keys. Do not touch files outside this repo.
 - Do NOT git commit, git push, or open pull requests yourself — the loop commits, pushes, and opens the PR after verifying change and tests.
-- If the issue is impossible as stated, make NO changes and explain why in your final message.
-- Escape hatch: if you genuinely cannot make progress right now (missing dependency, needs hardware/OS access you don't have, blocked on something not built yet), make NO changes and end your final message with a line starting `DEFER:` followed by a duration and reason, e.g. `DEFER: 24h — needs Windows hardware to test`. The loop will retry after that time.
+- Default to ACTION. The issue may be brief, vague, or missing details — that is NOT a reason to stop. Choose the most standard, most plausible interpretation, implement it, and list your assumptions at the end of your final message (they go into the PR body for review).
+- Never ask for more detail — nobody can answer you. If something is unspecified, assume the simplest reasonable thing and proceed. Only make NO changes if the issue gives literally no implementable direction (not even a clear title); in that case state in one sentence what single detail would unblock it.
+- DEFER is a LAST RESORT for environment-impossible work only — needs hardware, an OS, credentials, or dependencies that don't exist here. Never defer because something is ambiguous, hard, or unfamiliar. Format: `DEFER: 24h — needs Windows hardware to test`. The loop retries after that time.
 
 Reuse existing patterns in the codebase. When done, summarize: what you changed, which tests you added, and the exact test command + result."""
 

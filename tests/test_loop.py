@@ -213,6 +213,7 @@ def make_temp_repo(home: Path) -> Path:
     git(repo, "init", "-b", "development")
     git(repo, "config", "user.name", "Tester")
     git(repo, "config", "user.email", "tester@example.test")
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n")
     (repo / "README.md").write_text("seed\n")
     (repo / "Makefile").write_text("test:\n\tpython3 -m unittest discover -s tests -v\n")
     tests = repo / "tests"
@@ -449,7 +450,7 @@ class TestProviderRotation(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestWorkflow(unittest.TestCase):
-    def _setup(self, merge_mode="approved"):
+    def _setup(self, merge_mode="approved", **overrides):
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         home = Path(tmp) / "org"
@@ -457,7 +458,7 @@ class TestWorkflow(unittest.TestCase):
         gh = FakeGitHub()
         gh.issues["iolite-Team/testrepo"] = [make_issue()]
         settings = Settings(repo_root=Path(tmp), env={}, home=home,
-                            operator="loop-bot", merge_mode=merge_mode)
+                            operator="loop-bot", merge_mode=merge_mode, **overrides)
         state = State(Path(tmp) / "state.json")
         wf = Workflow(settings, gh, [], state, agent_runner=fake_agent, log=lambda *a: None)
         wf.pushed: list[str] = []
@@ -465,7 +466,8 @@ class TestWorkflow(unittest.TestCase):
         return wf, gh, repo_path, settings
 
     def test_insufficient_issue_pings_author_and_skips_agent(self):
-        wf, gh, _repo, _s = self._setup()
+        # Gate is opt-in: with LOOP_MIN_ISSUE_SCORE set, thin issues get pinged.
+        wf, gh, _repo, _s = self._setup(min_issue_score=99)
         gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
         called = []
         wf.agent_runner = lambda prompt, cwd: called.append(prompt)
@@ -481,6 +483,57 @@ class TestWorkflow(unittest.TestCase):
         labels = [c for c in gh.calls_of("add_labels")]
         self.assertTrue(any("agent:needs-info" in str(c) for c in labels))
         self.assertTrue(result["actions"])
+
+    def test_gate_off_by_default_attempts_thin_issue(self):
+        wf, gh, _repo, _s = self._setup()  # min_issue_score defaults to 0
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        seen = []
+
+        def capture(prompt, cwd):
+            seen.append(prompt)
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = capture
+        wf.run_cycle()
+        self.assertTrue(any("TASK — implement" in p for p in seen),
+                        "thin issue must be attempted with the gate off")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        ni = [c for c in gh.calls if c[0] == "add_labels" and "agent:needs-info" in str(c)]
+        self.assertEqual(ni, [])
+
+    def test_no_changes_is_silent_retry_not_needs_info(self):
+        wf, gh, _repo, _s = self._setup()
+
+        def idle_agent(prompt, cwd):
+            return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                   returncode=0, output_tail="", text="looked around")
+        wf.agent_runner = idle_agent
+        result = wf.run_cycle()
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertEqual(rec.get("failures", 0), 1)
+        self.assertTrue(rec.get("failed_until", ""), rec)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        ni = [c for c in gh.calls if c[0] == "add_labels" and "agent:needs-info" in str(c)]
+        self.assertEqual(ni, [])  # no needs-info label ping
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertFalse(any("no changes" in c for c in comments), comments)
+        self.assertTrue(any("moving on" in a for a in result["actions"]))
+
+    def test_no_changes_auto_defers_after_max_failures(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+
+        def idle_agent(prompt, cwd):
+            return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                   returncode=0, output_tail="", text="looked around")
+        wf.agent_runner = idle_agent
+        for _ in range(3):
+            wf.run_cycle()
+            wf.state.record_issue(f"{repo}#42", failed_until="")  # cooldown expired
+        rec = wf.state.issue_record(f"{repo}#42")
+        self.assertTrue(rec.get("deferred_until", ""), rec)
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Auto-deferred after 3 failed attempts" in c for c in comments),
+                        comments)
 
     def test_coding_happy_path_repairs_then_opens_pr(self):
         wf, gh, repo_path, _s = self._setup()

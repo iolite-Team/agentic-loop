@@ -185,7 +185,7 @@ class Settings:
     poll_seconds: int = 300  # daemon idle sleep between cycles
     provider_cooldown_seconds: int = 3600
     require_tests: bool = True
-    min_issue_score: int = 4
+    min_issue_score: int = 0  # 0 = no pre-gate: attempt every issue
     default_branch: str = "development"
     label_working: str = "agent:working"
     label_needs_info: str = "agent:needs-info"
@@ -281,7 +281,7 @@ class Settings:
             poll_seconds=max(10, _int(merged, "LOOP_POLL_SECONDS", 300)),
             provider_cooldown_seconds=max(60, _int(merged, "LOOP_PROVIDER_COOLDOWN_SECONDS", 3600)),
             require_tests=_bool(merged, "LOOP_REQUIRE_TESTS", True),
-            min_issue_score=_int(merged, "LOOP_MIN_ISSUE_SCORE", 4),
+            min_issue_score=_int(merged, "LOOP_MIN_ISSUE_SCORE", 0),
             provider_order=order,
             models=models,
             activities_file=activities_file,
