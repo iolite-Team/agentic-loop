@@ -610,6 +610,41 @@ class TestWorkflow(unittest.TestCase):
         self.assertTrue((repo_path / "feedback_fix.txt").exists())
         replies = [c[3] for c in gh.calls_of("comment_pr")]
         self.assertTrue(any("Addressed feedback" in r for r in replies), replies)
+        # successfully addressed feedback is marked seen once and not retried
+        self.assertIn("review-r9", wf.state.seen_comments("iolite-Team/testrepo#102"))
+
+    def test_failed_feedback_not_marked_seen_is_retried(self):
+        wf, gh, repo_path, _s = self._setup()
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("fixed\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: work")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 104, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "", "issue_number": 104,
+        }]
+        gh.reviews[("iolite-Team/testrepo", 104)] = [
+            {"id": "r10", "author": "maintainer", "state": "CHANGES_REQUESTED",
+             "body": "please add the missing guard"}]
+        gh.issues["iolite-Team/testrepo"] = []
+        wf.state.data["prs"] = {"iolite-Team/testrepo#104": {"issue_number": 42, "branch": head}}
+        wf.pushed: list[str] = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+
+        def failing_agent(prompt, cwd):
+            return SimpleNamespace(ok=False, provider_name="fake-opencode",
+                                   classification=None, returncode=1, output_tail="agent exploded",
+                                   text="")
+        wf.agent_runner = failing_agent
+        wf.run_cycle()
+        key = "iolite-Team/testrepo#104"
+        # agent failure: feedback must NOT be marked seen -> retried on a later cycle
+        self.assertNotIn("review-r10", wf.state.seen_comments(key))
+        replies = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("couldn't get a passing fix" in r for r in replies), replies)
+        # no fix was pushed
+        self.assertEqual(wf.pushed, [])
 
 
 class TestMaintenancePrompts(unittest.TestCase):
