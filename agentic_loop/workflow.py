@@ -331,6 +331,10 @@ class Workflow:
         exists = self._git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}", check=False)
         if exists.strip():
             self._git(cwd, "checkout", branch)
+            # Test what is actually on the remote branch, not a stale local
+            # copy: PR/issue branches get updated after creation (fix pushes,
+            # review feedback), and the local checkout may lag behind.
+            self._git(cwd, "pull", "--ff-only", "origin", branch, check=False)
         else:
             if self._git(cwd, "rev-parse", "--verify", f"origin/{base}", check=False).strip():
                 self._git(cwd, "checkout", "-b", branch, f"origin/{base}")
