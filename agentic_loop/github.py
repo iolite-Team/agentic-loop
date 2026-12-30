@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
+from .secrets import redact_text
+
 
 class GhError(RuntimeError):
     def __init__(self, message: str, output: str = ""):
@@ -91,7 +93,8 @@ class GitHub:
         return sorted(issues, key=lambda i: i["created_at"])
 
     def create_issue(self, repo: str, title: str, body: str) -> dict:
-        data = self._api_json("POST", f"repos/{repo}/issues", {"title": title, "body": body})
+        payload = {"title": redact_text(title or ""), "body": redact_text(body or "")}
+        data = self._api_json("POST", f"repos/{repo}/issues", payload)
         return {"number": data.get("number", 0), "url": data.get("html_url", "")}
 
     def patch_issue(self, repo: str, number: int, payload: dict) -> None:
@@ -107,7 +110,10 @@ class GitHub:
         self.patch_issue(repo, number, {"milestone": milestone_number})
 
     def comment_issue(self, repo: str, number: int, body: str) -> None:
-        self._api_json("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})
+        # Persistence boundary: never send a credential to GitHub even if an
+        # upstream redaction step was missed.
+        self._api_json("POST", f"repos/{repo}/issues/{number}/comments",
+                       {"body": redact_text(body or "")})
 
     def comment_pr(self, repo: str, number: int, body: str) -> None:
         # PR conversation comments live on the issue thread endpoint.
@@ -201,7 +207,7 @@ class GitHub:
                   draft: bool = False, cwd: Path | None = None,
                   reviewers: list[str] | None = None) -> dict:
         args = ["gh", "pr", "create", "-R", repo, "--base", base, "--head", head,
-                "--title", title, "--body", body]
+                "--title", redact_text(title or ""), "--body", redact_text(body or "")]
         if draft:
             args.append("--draft")
         for r in (reviewers or []):

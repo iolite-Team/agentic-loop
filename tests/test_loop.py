@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests -v
 """
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -28,6 +29,10 @@ from agentic_loop.providers import (
     AgentResult, Provider, build_providers, classify_failure, classify_provider_cooldown,
     extract_reply_text, providers_for_activity, resolve_crowllm_model, run_provider, scrub,
 )
+from agentic_loop.secrets import (
+    REDACTED, RedactingLogFilter, classify_secret_path, format_findings,
+    is_secret_env_key, redact_text, scan_diff, scan_text, secret_env_values,
+)
 from agentic_loop.state import State
 import agentic_loop.github as gh_mod
 from agentic_loop.defer import (
@@ -42,7 +47,7 @@ from agentic_loop.targeting import (
     TargetError, build_selection, parse_issue_arg, parse_repo_arg,
 )
 from agentic_loop.workflow import (
-    Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
+    SecretDetected, Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
     discover_test_command, is_stale_assignment, item_covered, next_milestone_title,
     parse_closes_refs, parse_roadmap_items, pick_milestone, priority_rank, score_issue,
 )
@@ -2722,6 +2727,201 @@ class TestMainTargetCli(unittest.TestCase):
         rc = main_mod.main(["--dry-run", "--issue", "42"])
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+class TestSecretRedaction(unittest.TestCase):
+    """Secret detection/redaction hardening (issue #24).
+
+    Fixture credentials are assembled by concatenation so this file never
+    contains a literal credential-shaped string: the loop's own pre-commit
+    scan must stay clean when it later commits changes to this test file.
+    No real credentials are used anywhere.
+    """
+
+    def _wf(self, tmp, env=None):
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        settings = Settings(repo_root=Path(tmp), env=env or {}, home=home,
+                            operator="loop-bot")
+        wf = Workflow(settings, FakeGitHub(), [],
+                      State(Path(tmp) / "state.json"), log=lambda *a: None)
+        return wf, repo_path
+
+    def test_redacts_known_token_formats(self):
+        token = "ghp_" + "A" * 36
+        jwt_tail = "b" * 10 + "." + "c" * 10
+        cases = [
+            (f"leaked {token} end", token, REDACTED),
+            ("key " + "sk-" + "b" * 32 + " end", "sk-" + "b" * 32, REDACTED),
+            ("g " + "gsk_" + "C" * 30, "gsk_" + "C" * 30, REDACTED),
+            ("g " + "AIza" + "D" * 35, "AIza" + "D" * 35, REDACTED),
+            ("aws " + "AKIA" + "E" * 16 + " done", "AKIA" + "E" * 16, REDACTED),
+            ("jwt eyJ" + "a" * 10 + "." + jwt_tail + " x", jwt_tail, REDACTED),
+        ]
+        for text, secret, marker in cases:
+            out = redact_text(text)
+            self.assertNotIn(secret, out, text)
+            self.assertIn(marker, out, text)
+
+    def test_redacts_structural_secrets_preserving_context(self):
+        url = "https://user:" + "passw0rd9" + "@example.com/path"
+        out = redact_text("see " + url + " now")
+        self.assertEqual(out, f"see https://{REDACTED}@example.com/path now")
+
+        query = "GET /x?" + "api_key=" + "q" * 24 + "&page=2 HTTP"
+        out = redact_text(query)
+        self.assertIn(f"api_key={REDACTED}&page=2", out)
+        self.assertNotIn("q" * 24, out)
+
+        header_secret = "t9" * 12
+        out = redact_text("Authorization: Bearer " + header_secret)
+        self.assertEqual(out, f"Authorization: Bearer {REDACTED}")
+
+        block = ("-----BEGIN PRIVATE " + "KEY-----\nQUJDREVGR0hJSg==\n"
+                 "-----END PRIVATE " + "KEY-----")
+        out = redact_text(block)
+        self.assertIn(f"{REDACTED} private-key material", out)
+        self.assertNotIn("QUJDREVGR0hJSg==", out)
+
+        assignment = 'api_token = "' + "abc123def456ghi789" + '"'
+        out = redact_text(assignment)
+        self.assertEqual(out, f'api_token = "{REDACTED}"')
+
+    def test_placeholders_and_templates_survive(self):
+        for text in ("OPENCODE_API_KEY=dummy-not-real",
+                     "KEY=${GROQ_API_KEY}",
+                     "token = 'replace-me-123456'",
+                     "password = 'correcthorsebattery'"):
+            self.assertEqual(redact_text(text), text, text)
+
+    def test_known_values_scrubbed_without_pattern(self):
+        known = "fixture-secret-value-9876"
+        self.assertEqual(redact_text(f"the value is {known} ok", [known]),
+                         "the value is *** ok")
+        self.assertEqual(scrub(f"x {known}", [known]), "x ***")
+
+    def test_scan_text_reports_kind_without_value(self):
+        token = "ghp_" + "A" * 36
+        findings = scan_text(f"line1\nleak {token}\n", path="a.py")
+        self.assertEqual([(f.kind, f.path, f.line) for f in findings],
+                         [("github-token", "a.py", 2)])
+        report = format_findings(findings)
+        self.assertNotIn(token, report)
+        self.assertIn("[github-token]", report)
+
+    def test_scan_diff_added_lines_only_and_line_numbers(self):
+        token = "ghp_" + "A" * 36
+        old_token = "ghp_" + "B" * 36
+        diff = "\n".join([
+            "diff --git a/a.py b/a.py",
+            "--- a/a.py",
+            "+++ b/a.py",
+            "@@ -1,2 +1,3 @@",
+            " context",
+            f"+leaked = '{token}'",
+            f"-old = '{old_token}'",
+            " tail",
+        ])
+        findings = scan_diff(diff)
+        self.assertEqual([(f.kind, f.path, f.line) for f in findings],
+                         [("github-token", "a.py", 2)])
+        self.assertNotIn(token, format_findings(findings))
+
+    def test_classify_secret_paths(self):
+        for p in (".env", "config/.env.local", "prod.env", "id_rsa",
+                  "deploy/key.pem", "credentials.json"):
+            self.assertIsNotNone(classify_secret_path(p), p)
+        for p in (".env.example", "env.example", "src/app.py",
+                  "agentic_loop/secrets.py"):
+            self.assertIsNone(classify_secret_path(p), p)
+
+    def test_secret_env_values(self):
+        self.assertEqual(
+            secret_env_values({"OPENCODE_API_" + "KEY": "abc12345",
+                               "HOME": "/home/user0", "SHORT_TOKEN": "x1"}),
+            ["abc12345"])
+        self.assertTrue(is_secret_env_key("OPENCODE_API_KEY"))
+        self.assertFalse(is_secret_env_key("HOME"))
+        self.assertFalse(is_secret_env_key("KEYBOARD"))
+
+    def test_log_filter_redacts_message_args(self):
+        token = "ghp_" + "A" * 36
+        record = logging.LogRecord("t", logging.INFO, "x.py", 1,
+                                   "failed with %s", (token,), None)
+        self.assertTrue(RedactingLogFilter(()).filter(record))
+        self.assertNotIn(token, record.msg)
+        self.assertEqual(record.args, ())
+
+    def test_github_comment_and_issue_redact(self):
+        token = "ghp_" + "A" * 36
+        g = GitHub("org")
+        with mock.patch.object(g, "_api_json", return_value={}) as m:
+            g.comment_issue("o/r", 7, f"see {token}")
+        body = m.call_args.args[2]["body"]
+        self.assertNotIn(token, body)
+        self.assertIn(REDACTED, body)
+        with mock.patch.object(g, "_api_json",
+                               return_value={"number": 5, "html_url": "u"}) as m:
+            g.create_issue("o/r", f"leak {token}", f"body {token}")
+        payload = m.call_args.args[2]
+        self.assertNotIn(token, payload["title"])
+        self.assertNotIn(token, payload["body"])
+
+    def test_run_tests_output_redacted(self):
+        token = "ghp_" + "A" * 36
+        known = "fixture-secret-value-9876"
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, _repo = self._wf(tmp, env={"MY_TOKEN": known})
+            wf.test_runner = lambda cmd, cwd: (False, f"boom {known} and {token}")
+            ok, out = wf._run_tests(["true"], Path(tmp))
+            self.assertFalse(ok)
+            self.assertNotIn(known, out)
+            self.assertNotIn(token, out)
+            self.assertIn(REDACTED, out)
+
+    def test_commit_all_blocks_secret_content_and_env_file(self):
+        token = "ghp_" + "A" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, repo = self._wf(tmp)
+            (repo / "leaky.txt").write_text(f"token = {token}\n")
+            with self.assertRaises(SecretDetected) as cm:
+                wf._commit_all(repo, "feat: leaky")
+            self.assertIn("leaky.txt", str(cm.exception))
+            self.assertNotIn(token, str(cm.exception))
+            staged = subprocess.run(
+                ["git", "diff", "--cached", "--name-only"], cwd=repo,
+                capture_output=True, text=True).stdout.strip()
+            self.assertEqual(staged, "")  # nothing secret left staged
+            (repo / "leaky.txt").unlink()
+            (repo / ".env").write_text("MY_TOKEN=" + "z" * 20 + "\n")
+            with self.assertRaises(SecretDetected):
+                wf._commit_all(repo, "feat: env")
+
+    def test_commit_all_allows_env_template_and_secret_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, repo = self._wf(tmp)
+            (repo / ".env.example").write_text(
+                "MY_TOKEN=\n# set locally, never commit real values\n")
+            self.assertTrue(wf._commit_all(repo, "docs: env template"))
+            tracked = repo / "key.pem"
+            tracked.write_text("not a real key\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "add pem fixture")
+            tracked.unlink()
+            # Deleting a secret-named file must not be blocked.
+            self.assertTrue(wf._commit_all(repo, "chore: remove pem"))
+
+    def test_path_findings_symlink_deleted_and_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, repo = self._wf(tmp)
+            outside = Path(tmp) / "secret.env"
+            outside.write_text("MY_TOKEN=" + "z" * 20 + "\n")
+            (repo / "link.txt").symlink_to(outside)
+            findings = wf._path_secret_findings(repo, ["link.txt"])
+            self.assertEqual([f.kind for f in findings], ["symlink-to-env-file"])
+            self.assertEqual(wf._path_secret_findings(repo, ["gone.pem"]), [])
+            (repo / "gone.pem").write_text("x\n")
+            kinds = [f.kind for f in wf._path_secret_findings(repo, ["gone.pem"])]
+            self.assertEqual(kinds, ["key-file"])
+
 
 if __name__ == "__main__":
     unittest.main()
