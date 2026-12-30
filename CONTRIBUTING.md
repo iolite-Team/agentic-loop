@@ -52,7 +52,8 @@ git checkout -b feat/42-counter-ui origin/development
   branch, no PR. (Creating the issue for a typo fix takes one minute;
   do it anyway.)
 - An issue states the goal and acceptance criteria as a checklist.
-  Use the issue templates (task / bug); blank issues are disabled.
+  Use an issue template (bug report, task, feature request, or
+  documentation request); blank issues are disabled.
 - Agents: if the linked issue is unclear or its criteria conflict,
   comment the blocker on the issue and stop. Do not guess scope.
 
@@ -78,7 +79,8 @@ fix(parser): reject EOF inside string (#57)
 ## 5. Pull requests
 
 - Target `development` only. **One PR = one issue.** Title in commit format.
-- Fill in the PR template, no exceptions:
+- Fill in the matching PR template (feature, bug-fix, documentation, or
+  the generic template), no exceptions:
   - `Closes #<id>` — auto-closes the issue on merge; this link is the
     trace from merged code back to the issue, and from the issue to the PR.
   - What changed / why (2–4 lines, not a copy of the diff).
