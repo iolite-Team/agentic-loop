@@ -81,6 +81,10 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
     check("activity routes valid", not unknown,
           f"unknown provider tokens: {', '.join(unknown)}" if unknown else "all tokens resolve to built providers",
           critical=False)
+    on_it = settings.messages.get(("kickoff", "on_it"), "On it!")
+    check("messages config", bool(settings.messages),
+          f"kickoff.on_it={on_it[:40]!r} stale_reassign_days={settings.stale_assignee_days}",
+          critical=False)
     check("merge mode", settings.merge_mode in ("approved", "admin-bypass"),
           f"{settings.merge_mode}" + (" ⚠️ solo mode: loop merges its own PRs after green tests" if settings.merge_mode == "admin-bypass" else " (merge only after a reviewer approves)"),
           critical=False)

@@ -16,11 +16,12 @@ import re
 import shlex
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import prompts
 from .config import Settings
+from .messages import render_message
 from .github import GitHub, sync_repos
 from .providers import Provider, extract_reply_text, providers_for_activity, run_provider
 from .state import State
@@ -184,6 +185,49 @@ def scope_for_paths(paths: list[str]) -> str:
         if re.fullmatch(r"[a-z][a-z0-9-]{1,19}", part or ""):
             return part
     return "core"
+
+
+PRIORITY_LABELS = [
+    ("priority: critical", "b60205"),
+    ("priority: high", "d93f0b"),
+    ("priority: medium", "fbca04"),
+    ("priority: low", "0e8a16"),
+]
+
+
+def priority_rank(issue: dict) -> int:
+    """0=critical ... 3=low, 4=no priority label. Lower is picked first."""
+    labels = {str(l).lower() for l in issue.get("labels", [])}
+    for i, (name, _color) in enumerate(PRIORITY_LABELS):
+        if name in labels:
+            return i
+    return len(PRIORITY_LABELS)
+
+
+def _parse_dt(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def is_stale_assignment(issue: dict, now: datetime, days: int) -> bool:
+    """True if assigned to someone and untouched for `days` (steal-able)."""
+    if not issue.get("assignees"):
+        return False
+    upd = _parse_dt(issue.get("updated_at") or issue.get("created_at"))
+    if upd is None:
+        return False
+    if upd.tzinfo is None:
+        upd = upd.replace(tzinfo=timezone.utc)
+    return (now - upd).total_seconds() >= days * 86400
+
+
+def ensure_priority_labels(gh, repo: str) -> None:
+    for name, color in PRIORITY_LABELS:
+        gh.ensure_label(repo, name, color, "Agentic loop priority routing")
 
 
 _CODE_RE = re.compile(
@@ -417,24 +461,30 @@ class Workflow:
             return {"actions": actions, "exhausted": True, "me": me}
         return {"actions": actions, "exhausted": False, "me": me}
 
-    def _pick_issue(self, repo: str, me: str, only_issue: int | None) -> dict | None:
+    def _pick_issue(self, repo: str, me: str, only_issue: int | None,
+                    now: datetime | None = None) -> dict | None:
         issues = self.gh.list_open_issues(repo)
         if only_issue is not None:
             return next((i for i in issues if i["number"] == only_issue), None)
+        now = now or datetime.now(timezone.utc)
 
         def sort_key(i: dict):
             mine = 0 if me in i.get("assignees", []) else 1
-            return (mine, i.get("created_at", ""))
+            return (mine, priority_rank(i), i.get("created_at", ""))
 
         for issue in sorted(issues, key=sort_key):
             labels = set(issue.get("labels", []))
             if self.s.label_needs_info in labels:
                 continue  # waiting on a human after our ping
-            if self.s.label_working in labels and me not in issue.get("assignees", []):
-                continue  # someone else's agent is on it
             assignees = issue.get("assignees", [])
-            if assignees and me not in assignees:
-                continue  # assigned to a human/other
+            mine = me in assignees
+            # Skip other people's issues — unless untouched for
+            # LOOP_STALE_ASSIGNEE_DAYS, in which case we may take over.
+            stale = is_stale_assignment(issue, now, self.s.stale_assignee_days)
+            if self.s.label_working in labels and not mine and not stale:
+                continue  # someone else's agent is actively on it
+            if assignees and not mine and not stale:
+                continue  # assigned to a human/other (not stale)
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
             if rec.get("pr_opened"):
                 continue  # handled by PR-feedback path
@@ -454,13 +504,28 @@ class Workflow:
             ms = picked["title"] if picked else next_milestone_title(self.gh.latest_tag(repo))
             return (f"[dry-run] {key} '{issue['title']}' score={score} milestone={ms} "
                     f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}")
-        if picked is None:
-            picked = self.gh.create_milestone(repo, next_milestone_title(self.gh.latest_tag(repo)),
-                                              milestone_due_iso(date.today()))
+        # FIRST THING: assign ourselves, then immediately post the static
+        # on-it comment from messages.ini (default "On it!") — before
+        # milestone, labels, or any model call, so the author sees the
+        # loop has the issue right away.
+        milestone_title = picked["title"] if picked else \
+            next_milestone_title(self.gh.latest_tag(repo))
+        self.gh.assign_issue(repo, n, me)
+        rec0 = self.state.issue_record(key)
+        if not rec0.get("on_it_commented") and not rec0.get("kicked"):
+            on_it = render_message(
+                self.s.messages, "kickoff", "on_it", "On it!",
+                issue=f"#{n}", title=issue.get("title", ""), branch=branch,
+                milestone=milestone_title, author=issue.get("author") or me, repo=repo)
+            self.gh.comment_issue(repo, n, on_it)
+            self.state.record_issue(key, on_it_commented=True)
+        ensure_priority_labels(self.gh, repo)
         self.gh.ensure_label(repo, self.s.label_working, "5319e7", "Agentic loop is working on this")
         self.gh.ensure_label(repo, self.s.label_needs_info, "d93f0b", "Agentic loop needs more detail from a human")
+        if picked is None:
+            picked = self.gh.create_milestone(repo, milestone_title,
+                                              milestone_due_iso(date.today()))
         self.gh.set_issue_milestone(repo, n, picked["number"])
-        self.gh.assign_issue(repo, n, me)
         self.gh.add_labels(repo, n, [self.s.label_working])
         self.state.record_issue(key, branch=branch, milestone=picked["title"], score=score)
 
@@ -488,11 +553,7 @@ class Workflow:
             base = self.gh.repo_default_branch(repo) or base
         except Exception:
             pass
-        rec = self.state.issue_record(key)
-        if not rec.get("kicked"):
-            test_cmd = discover_test_command(cwd)
-            self.gh.comment_issue(repo, n, prompts.kickoff_comment(branch, picked["title"], test_command_str(test_cmd), n))
-            self.state.record_issue(key, kicked=True)
+        # (on-it comment was already posted right after assignment above)
         self._checkout_branch(cwd, branch, base)
         test_cmd = discover_test_command(cwd)
         prompt = prompts.build_coding_prompt(repo, issue, branch, base,

@@ -82,6 +82,7 @@ class GitHub:
                 "assignees": [a.get("login", "") for a in it.get("assignees", [])],
                 "milestone": (it.get("milestone") or {}).get("title"),
                 "created_at": it.get("created_at", ""),
+                "updated_at": it.get("updated_at", ""),
                 "html_url": it.get("html_url", ""),
             })
         return sorted(issues, key=lambda i: i["created_at"])

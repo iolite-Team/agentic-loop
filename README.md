@@ -61,12 +61,17 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
 2. **PR feedback first** — for each open loop PR: unseen review/comment
    feedback → agent addresses it on the PR branch, tests, pushes, replies
    on the PR. Approved PRs → tests re-run → merge (see merge modes).
-3. **Pick an issue** from any repo: loop-assigned issues first, then
-   oldest open ones. Skips `agent:needs-info`, other people's in-progress
-   (`agent:working`) or human-assigned issues.
-4. **Milestone + assign** — issue joins the earliest open milestone (or a
-   new `vX.Y.Z` milestone is created, patch-bumped from the latest tag),
-   loop assigns itself, labels `agent:working`, comments the plan.
+3. **Pick an issue** from any repo: loop-assigned issues first, then by
+   priority label (`priority: critical` > `high` > `medium` > `low`),
+   then oldest. Skips `agent:needs-info`, other people's in-progress
+   (`agent:working`) or human-assigned issues — **unless untouched for
+   `LOOP_STALE_ASSIGNEE_DAYS` (default 7)**, then the loop may take over.
+4. **Assign + "On it!" first** — the loop assigns itself and immediately
+   posts the static comment from **[messages.ini](messages.ini)**
+   (default: `On it!`; templates support `{issue} {branch} {milestone} …`).
+   Only then: earliest open milestone (or a new patch-bumped `vX.Y.Z`),
+   `agent:working` label, priority labels ensured
+   (`priority: critical/high/medium/low`, created on demand).
 5. **Sufficiency check** — scores the issue (detail length, acceptance
    checklist, context/links, placeholders). Too thin → comments
    `@<author>` with exactly what's missing, labels `agent:needs-info`,
@@ -218,6 +223,7 @@ Templates live in [`deploy/`](deploy/); `install.sh` renders real paths.
 loop.py                  entry shim
 agentic_loop/
   config.py              .env parsing + Settings
+  messages.py            static comment templates (messages.ini)
   providers.py           opencode/kilo chain, exhaustion detection, scrubbing
   github.py              gh-based GitHub client + org repo sync
   workflow.py            the cycle: PR feedback, issues, tests, PRs, merges
@@ -229,6 +235,7 @@ deploy/                  systemd + cron templates
 tests/test_loop.py       offline tests (fakes + temp git repos, no keys spent)
 .env.example             provider keys + every LOOP_* setting
 activities.ini           per-activity provider routing (fallback order)
+messages.ini             static comment templates (kickoff "On it!")
 .env                     real keys — gitignored, local only
 runtime/                 state + logs — gitignored
 CONTRIBUTING.md          rules for humans and agents (same on every org repo)

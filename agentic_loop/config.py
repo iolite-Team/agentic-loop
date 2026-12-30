@@ -11,6 +11,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .messages import DEFAULT_MESSAGES_TEXT, load_messages, parse_messages_text
+
 
 def parse_env_text(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -188,6 +190,10 @@ class Settings:
     activities_file: Path | None = None
     activity_routes: dict[str, list[tuple[str, str]]] = field(
         default_factory=lambda: parse_activities_text(DEFAULT_ACTIVITIES_TEXT))
+    stale_assignee_days: int = 7  # reassign other people's untouched issues after this long
+    messages_file: Path | None = None
+    messages: dict[tuple[str, str], str] = field(
+        default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
 
     @property
     def runtime_dir(self) -> Path:
@@ -240,6 +246,8 @@ class Settings:
             override = merged.get(f"LOOP_ACTIVITY_{act.upper()}", "").strip()
             if override:
                 routes[act] = [(tok.strip(), "") for tok in override.split(",") if tok.strip()]
+        messages, messages_file = load_messages(
+            repo_root, merged.get("LOOP_MESSAGES_FILE", "").strip())
         return cls(
             repo_root=repo_root,
             env=merged,
@@ -260,4 +268,7 @@ class Settings:
             models=models,
             activities_file=activities_file,
             activity_routes=routes,
+            stale_assignee_days=max(1, _int(merged, "LOOP_STALE_ASSIGNEE_DAYS", 7)),
+            messages_file=messages_file,
+            messages=messages,
         )

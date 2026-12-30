@@ -21,9 +21,10 @@ from agentic_loop.providers import (
     providers_for_activity, run_provider, scrub,
 )
 from agentic_loop.state import State
+from agentic_loop.messages import parse_messages_text, render_message
 from agentic_loop.workflow import (
     Workflow, branch_name, classify_feedback, detect_type, discover_test_command,
-    next_milestone_title, pick_milestone, score_issue,
+    is_stale_assignment, next_milestone_title, pick_milestone, priority_rank, score_issue,
 )
 import agentic_loop.workflow as workflow_mod
 
@@ -137,15 +138,16 @@ class FakeGitHub:
         return [c for c in self.calls if c[0] == kind]
 
 
-def make_issue(number=42, title="Add counter widget", body=None, labels=None, author="alice"):
+def make_issue(number=42, title="Add counter widget", body=None, labels=None, author="alice",
+               assignees=None, updated_at="2026-01-01T00:00:00Z", created_at="2026-01-01T00:00:00Z"):
     body = body if body is not None else (
         "The counter widget should live in the ui module and persist its value.\n\n"
         "Acceptance criteria:\n- [ ] widget renders current count\n- [ ] button increments\n\n"
         "Context: see `src/ui.py` and related issue #7 for patterns."
     )
     return {"number": number, "title": title, "body": body, "author": author,
-            "labels": labels or [], "assignees": [], "milestone": None,
-            "created_at": "2026-01-01T00:00:00Z", "html_url": ""}
+            "labels": labels or [], "assignees": assignees or [], "milestone": None,
+            "created_at": created_at, "updated_at": updated_at, "html_url": ""}
 
 
 def fake_agent(prompt, cwd):
@@ -357,6 +359,7 @@ class TestWorkflow(unittest.TestCase):
         self.assertTrue(all("TEXT ONLY" in p for p in called), called)
         self.assertFalse(any("TASK — implement" in p for p in called))
         comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertEqual(comments[0], "On it!")  # static on-it comment right after assigning
         self.assertTrue(any("@alice" in c and "needs-info" in c or "Missing" in c for c in comments), comments)
         labels = [c for c in gh.calls_of("add_labels")]
         self.assertTrue(any("agent:needs-info" in str(c) for c in labels))
@@ -365,6 +368,12 @@ class TestWorkflow(unittest.TestCase):
     def test_coding_happy_path_repairs_then_opens_pr(self):
         wf, gh, repo_path, _s = self._setup()
         result = wf.run_cycle()
+        # assign first, static "On it!" immediately after, milestone later
+        kinds = [c[0] for c in gh.calls]
+        self.assertLess(kinds.index("assign"), kinds.index("comment_issue"))
+        first_comment = gh.calls_of("comment_issue")[0][3]
+        self.assertEqual(first_comment, "On it!")
+        self.assertLess(kinds.index("comment_issue"), kinds.index("set_milestone"))
         pr_calls = gh.calls_of("create_pr")
         self.assertEqual(len(pr_calls), 1, gh.calls)
         _kind, _repo, title, head, base, draft, _reviewers = pr_calls[0]
@@ -531,6 +540,64 @@ class TestCommentReplyWorkflow(unittest.TestCase):
         self.assertEqual(gh.calls_of("merge_pr"), [])
         self.assertFalse((repo_path / "feedback_fix.txt").exists())
         self.assertTrue(any("comment_reply" in a for a in result["actions"]))
+
+
+class TestPriorityStaleAndMessages(unittest.TestCase):
+    def test_priority_rank(self):
+        self.assertEqual(priority_rank(make_issue(labels=["priority: critical"])), 0)
+        self.assertEqual(priority_rank(make_issue(labels=["priority: high"])), 1)
+        self.assertEqual(priority_rank(make_issue(labels=["priority: medium"])), 2)
+        self.assertEqual(priority_rank(make_issue(labels=["priority: low"])), 3)
+        self.assertEqual(priority_rank(make_issue()), 4)
+
+    def test_is_stale_assignment(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        recent = make_issue(assignees=["bob"], updated_at="2026-01-19T00:00:00Z")
+        old = make_issue(assignees=["bob"], updated_at="2026-01-05T00:00:00Z")
+        free = make_issue(updated_at="2026-01-01T00:00:00Z")
+        self.assertFalse(is_stale_assignment(recent, now, 7))
+        self.assertTrue(is_stale_assignment(old, now, 7))
+        self.assertFalse(is_stale_assignment(free, now, 7))
+
+    def test_pick_order_priority_mine_and_stale_steal(self):
+        from datetime import datetime, timezone
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        low_old = make_issue(number=1, labels=["priority: low"])
+        high_new = make_issue(number=2, title="High priority thing", labels=["priority: high"],
+                              created_at="2026-01-10T00:00:00Z", updated_at="2026-01-10T00:00:00Z")
+        crit_recent_other = make_issue(number=3, title="Critical but taken", labels=["priority: critical"],
+                                       assignees=["bob"], updated_at="2026-01-19T00:00:00Z")
+        mine_low = make_issue(number=4, title="Mine low priority", labels=["priority: low"],
+                              assignees=["loop-bot"])
+        gh.issues[repo] = [low_old, high_new, crit_recent_other, mine_low]
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"), log=lambda *a: None)
+        # mine first (resume), despite low priority
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 4)
+        gh.issues[repo] = [low_old, high_new, crit_recent_other]
+        # high beats low; critical skipped (assigned to bob 1 day ago, not stale)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+        # critical untouched 15 days -> stale steal wins
+        crit_recent_other["updated_at"] = "2026-01-05T00:00:00Z"
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 3)
+
+    def test_messages_parse_and_render(self):
+        msgs = parse_messages_text("[kickoff]\non_it = On it {issue}!\n")
+        self.assertEqual(render_message(msgs, "kickoff", "on_it", "On it!",
+                                        issue="#9", branch="feat/9-x"), "On it #9!")
+        self.assertEqual(render_message(msgs, "kickoff", "on_it", "On it!",
+                                        unknown="x"), "On it {issue}!")
+        self.assertEqual(render_message({}, "kickoff", "on_it", "On it!"), "On it!")
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        self.assertEqual(settings.messages[("kickoff", "on_it")], "On it!")
+        self.assertEqual(settings.stale_assignee_days, 7)
 
 
 if __name__ == "__main__":
