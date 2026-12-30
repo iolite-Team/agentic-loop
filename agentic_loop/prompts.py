@@ -30,6 +30,7 @@ RULES (from CONTRIBUTING.md — follow exactly):
 - Never read, print, copy, or commit `.env` files or any API keys. Do not touch files outside this repo.
 - Do NOT git commit, git push, or open pull requests yourself — the loop commits, pushes, and opens the PR after verifying change and tests.
 - If the issue is impossible as stated, make NO changes and explain why in your final message.
+- Escape hatch: if you genuinely cannot make progress right now (missing dependency, needs hardware/OS access you don't have, blocked on something not built yet), make NO changes and end your final message with a line starting `DEFER:` followed by a duration and reason, e.g. `DEFER: 24h — needs Windows hardware to test`. The loop will retry after that time.
 
 Reuse existing patterns in the codebase. When done, summarize: what you changed, which tests you added, and the exact test command + result."""
 

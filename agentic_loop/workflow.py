@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import prompts
 from .config import Settings
+from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
 from .github import GitHub, sync_repos
 from .providers import Provider, extract_reply_text, providers_for_activity, run_provider
@@ -442,6 +443,13 @@ class Workflow:
             return {"agent_ok": False, "provider": res.provider_name,
                     "classification": getattr(res, "classification", None),
                     "tests_ok": None, "test_cmd": None, "test_output": res.output_tail,
+                    "agent_text": getattr(res, "text", "") or "",
+                    "changed": self._changed_paths(cwd)}
+        # Agent asked to defer — no changes to test, skip the test phase.
+        if extract_agent_defer(getattr(res, "text", "") or ""):
+            return {"agent_ok": True, "provider": res.provider_name, "classification": None,
+                    "tests_ok": None, "test_cmd": None, "test_output": "",
+                    "agent_text": getattr(res, "text", "") or "",
                     "changed": self._changed_paths(cwd)}
         tests_ok: bool | None = None
         test_output = ""
@@ -466,6 +474,7 @@ class Workflow:
             res = res2
         return {"agent_ok": True, "provider": res.provider_name, "classification": None,
                 "tests_ok": tests_ok, "test_cmd": cmd, "test_output": test_output,
+                "agent_text": getattr(res, "text", "") or "",
                 "changed": self._changed_paths(cwd)}
 
     # -- main cycle ------------------------------------------------------------------
@@ -493,6 +502,9 @@ class Workflow:
                     if act:
                         actions.append(act)
                         pr_actioned = True
+            # Honor /defer and /undefer commands before picking work.
+            for name in names:
+                actions += self._process_defer_commands(f"{self.s.org}/{name}", me, dry_run)
             processed = 0
             for name in names:
                 if processed >= self.s.max_issues_per_cycle:
@@ -696,8 +708,84 @@ class Workflow:
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
             if rec.get("pr_opened"):
                 continue  # handled by PR-feedback path
+            deferred = rec.get("deferred_until", "")
+            if deferred:
+                dt = _parse_dt(deferred)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt > now:
+                        self.log(f"skip {repo}#{issue['number']}: deferred until {deferred}")
+                        continue
+                    # Deferral expired — resume automatically.
+                    self.state.record_issue(f"{repo}#{issue['number']}", deferred_until="")
+                    self.gh.remove_label(repo, issue["number"], self.s.label_deferred)
             return issue
         return None
+
+    # -- deferral -------------------------------------------------------------------
+    def _process_defer_commands(self, repo: str, me: str, dry: bool) -> list[str]:
+        """Handle /defer and /undefer commands in issue comments (agents & humans)."""
+        out: list[str] = []
+        for issue in self.gh.list_open_issues(repo):
+            n = issue["number"]
+            key = f"{repo}#{n}"
+            rec = self.state.issue_record(key)
+            try:
+                comments = self.gh.issue_comments(repo, n)
+            except Exception:
+                continue
+
+            def cid(c):
+                try:
+                    return int(c.get("id", 0))
+                except (TypeError, ValueError):
+                    return 0
+
+            cursor = rec.get("comment_cursor")
+            if cursor is None:
+                # First sight: start tracking from now, don't replay history.
+                self.state.record_issue(key, comment_cursor=max((cid(c) for c in comments), default=0))
+                continue
+            new = [c for c in comments if cid(c) > int(cursor) and c.get("author") != me]
+            if not new:
+                continue
+            new.sort(key=cid)
+            for c in new:
+                cmd = parse_defer_command(c.get("body", ""))
+                if not cmd:
+                    continue
+                kind, value, _rest = cmd
+                author = c.get("author", "")
+                if kind == "undefer":
+                    if not dry:
+                        self.state.record_issue(key, deferred_until="", defer_requested_by="")
+                        self.gh.remove_label(repo, n, self.s.label_deferred)
+                        self.gh.comment_issue(repo, n, render_message(
+                            self.s.messages, "defer", "undefer",
+                            "▶ Undeferred by {author} — this issue is eligible again.",
+                            author=author, issue=f"#{n}", title=issue.get("title", "")))
+                    out.append(f"{key}: undeferred by @{author}")
+                else:
+                    until = resolve_defer_until(kind, value,
+                                                default_seconds=self.s.defer_default_seconds)
+                    if dry:
+                        out.append(f"[dry-run] {key}: would defer until {until.isoformat()}")
+                        continue
+                    self.state.record_issue(key, deferred_until=until.isoformat(),
+                                            defer_requested_by=author)
+                    self.gh.ensure_label(repo, self.s.label_deferred, "d4c5f9",
+                                         "Agentic loop deferred this issue")
+                    self.gh.add_labels(repo, n, [self.s.label_deferred])
+                    self.gh.comment_issue(repo, n, render_message(
+                        self.s.messages, "defer", "deferred",
+                        "⏸ Deferred until {until} (requested by {author}). "
+                        "I'll pick this up again automatically after that.",
+                        until=until.strftime("%Y-%m-%d %H:%M UTC"), author=author,
+                        issue=f"#{n}", title=issue.get("title", "")))
+                    out.append(f"{key}: deferred until {until.isoformat()} by @{author}")
+            self.state.record_issue(key, comment_cursor=max(cid(c) for c in new))
+        return out
 
     # -- issue processing ---------------------------------------------------------------
     def _process_issue(self, repo: str, repo_name: str, issue: dict, me: str, dry: bool) -> str:
@@ -730,6 +818,7 @@ class Workflow:
         ensure_priority_labels(self.gh, repo)
         self.gh.ensure_label(repo, self.s.label_working, "5319e7", "Agentic loop is working on this")
         self.gh.ensure_label(repo, self.s.label_needs_info, "d93f0b", "Agentic loop needs more detail from a human")
+        self.gh.ensure_label(repo, self.s.label_deferred, "d4c5f9", "Agentic loop deferred this issue")
         if picked is None:
             picked = self.gh.create_milestone(repo, milestone_title,
                                               milestone_due_iso(date.today()))
@@ -776,7 +865,41 @@ class Workflow:
                 f"Details are in the loop log. I removed myself; a later cycle may retry.")
             self.gh.remove_label(repo, n, self.s.label_working)
             self.gh.unassign_issue(repo, n)
+            rec = self.state.issue_record(key)
+            failures = int(rec.get("failures", 0)) + 1
+            self.state.record_issue(key, failures=failures)
+            if self.s.auto_defer and failures >= self.s.max_agent_failures:
+                until = resolve_defer_until("defer", self.s.defer_default_seconds,
+                                            default_seconds=self.s.defer_default_seconds)
+                self.state.record_issue(key, deferred_until=until.isoformat())
+                self.gh.add_labels(repo, n, [self.s.label_deferred])
+                self.gh.comment_issue(repo, n, render_message(
+                    self.s.messages, "defer", "auto_deferred",
+                    "⏸ Auto-deferred after {attempts} failed attempts until {until} — "
+                    "I'll retry then. Free-tier rate limits are the usual culprit.",
+                    attempts=failures, until=until.strftime("%Y-%m-%d %H:%M UTC"),
+                    issue=f"#{n}", title=issue.get("title", "")))
+                return (f"{key}: agent failed {failures}x — auto-deferred "
+                        f"until {until.isoformat()}")
             return f"{key}: agent failed via {outcome['provider']} ({outcome.get('classification')})"
+
+        # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
+        agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
+        if agent_defer:
+            dur, reason = agent_defer
+            until = resolve_defer_until("defer", dur,
+                                        default_seconds=self.s.defer_default_seconds)
+            self.state.record_issue(key, deferred_until=until.isoformat(),
+                                    defer_requested_by=f"{me} (agent)")
+            self.gh.add_labels(repo, n, [self.s.label_deferred])
+            self.gh.remove_label(repo, n, self.s.label_working)
+            self.gh.unassign_issue(repo, n)
+            self.gh.comment_issue(repo, n, render_message(
+                self.s.messages, "defer", "agent_deferred",
+                "⏸ Deferred by the agent until {until}: {reason}",
+                until=until.strftime("%Y-%m-%d %H:%M UTC"), reason=reason,
+                issue=f"#{n}", title=issue.get("title", "")))
+            return f"{key}: agent deferred until {until.isoformat()}: {reason[:80]}"
 
         changed = outcome["changed"]
         if not changed:
@@ -812,7 +935,8 @@ class Workflow:
         pr = self.gh.create_pr(repo, title, pr_body, branch, base,
                                draft=blocked is not None, cwd=cwd,
                                reviewers=[f"{self.s.org}/maintainers"])
-        self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr["url"])
+        self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr["url"],
+                                failures=0, deferred_until="")
         self.state.data.setdefault("prs", {})[f"{repo}#{pr['number']}"] = {"issue_number": n, "branch": branch}
         self.state.save()
         self.gh.comment_issue(repo, n,

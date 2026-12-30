@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .defer import parse_defer_default
 from .messages import DEFAULT_MESSAGES_TEXT, load_messages, parse_messages_text
 
 
@@ -199,6 +200,10 @@ class Settings:
     backlog_repo: str = "iolite"  # repo whose docs/ROADMAP.md seeds new issues
     backlog_max_open: int = 8  # don't seed a backlog issue if this many are already open
     stale_needs_info_days: int = 14  # close needs-info issues unanswered this long
+    label_deferred: str = "agent:deferred"
+    defer_default_seconds: int = 86400  # LOOP_DEFER_DEFAULT ("24h")
+    auto_defer: bool = True  # defer after repeated coding failures
+    max_agent_failures: int = 3  # failures before auto-defer kicks in
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -282,6 +287,10 @@ class Settings:
             backlog_repo=merged.get("LOOP_BACKLOG_REPO", "iolite").strip() or "iolite",
             backlog_max_open=max(1, _int(merged, "LOOP_BACKLOG_MAX_OPEN", 8)),
             stale_needs_info_days=max(1, _int(merged, "LOOP_STALE_NEEDS_INFO_DAYS", 14)),
+            label_deferred=merged.get("LOOP_LABEL_DEFERRED", "agent:deferred").strip() or "agent:deferred",
+            defer_default_seconds=parse_defer_default(merged.get("LOOP_DEFER_DEFAULT", "24h")),
+            auto_defer=_bool(merged, "LOOP_AUTO_DEFER", True),
+            max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),
             messages_file=messages_file,
             messages=messages,
         )

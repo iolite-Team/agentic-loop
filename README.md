@@ -113,6 +113,27 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    attribution, and test evidence; requests `@iolite-Team/maintainers`.
    Merge modes below.
 
+### Deferring issues ("do it later")
+
+Any agent (or human) can postpone an issue instead of forcing work on it:
+
+- **`/defer`** as an issue comment → the loop skips the issue until later.
+  Optional duration: `/defer 30m`, `/defer 2h`, `/defer 3d`, `/defer 1w`,
+  or an absolute date `/defer 2027-01-01`. No argument →
+  `LOOP_DEFER_DEFAULT` (24h).
+- **`/undefer`** (or `/defer cancel`) → eligible again immediately.
+- **The loop's own coding agent** can bail out mid-run: ending its final
+  message with `DEFER: 24h — needs Windows hardware` defers the issue
+  with that reason instead of burning another cycle on it.
+- **Auto-defer**: after `LOOP_MAX_AGENT_FAILURES` (default 3) failed
+  coding attempts, the issue is deferred for `LOOP_DEFER_DEFAULT` with
+  a comment — free-tier rate limits are the usual culprit.
+
+Deferred issues get the `agent:deferred` label, are skipped by issue
+selection until the time passes (then resume automatically), and every
+defer/undefer is confirmed with a comment (templates in
+[`messages.ini`](messages.ini) `[defer]`).
+
 ### Idle housekeeping
 
 When a cycle finds **no issue to work on and no PR work**, the loop

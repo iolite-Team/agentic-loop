@@ -22,6 +22,9 @@ from agentic_loop.providers import (
 )
 from agentic_loop.state import State
 import agentic_loop.github as gh_mod
+from agentic_loop.defer import (
+    extract_agent_defer, parse_defer_command, parse_defer_duration, resolve_defer_until,
+)
 from agentic_loop.github import GhError, GitHub
 from agentic_loop.messages import parse_messages_text, render_message
 from agentic_loop.workflow import (
@@ -839,6 +842,141 @@ class TestHousekeeping(unittest.TestCase):
         labels = [c for c in gh.calls if c[0] == "add_labels" and "agent:backlog" in str(c)]
         self.assertTrue(labels, gh.calls)
         self.assertTrue(any("backlog: created" in a for a in result["actions"]))
+
+
+class TestDefer(unittest.TestCase):
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_pure_parsing(self):
+        self.assertEqual(parse_defer_command("/defer"), ("defer", None, ""))
+        self.assertEqual(parse_defer_command("/defer 2h"), ("defer", 7200, "2h"))
+        self.assertEqual(parse_defer_command("/defer 3d because reasons")[1], 259200)
+        self.assertEqual(parse_defer_command("/defer 30m")[1], 1800)
+        self.assertEqual(parse_defer_command("/defer 1w")[1], 604800)
+        self.assertEqual(parse_defer_command("/defer until 2027-01-01"),
+                         ("defer-date", "2027-01-01", "until 2027-01-01"))
+        self.assertEqual(parse_defer_command("/undefer"), ("undefer", None, ""))
+        self.assertEqual(parse_defer_command("/defer cancel"), ("undefer", None, ""))
+        self.assertIsNone(parse_defer_command("please /defer later in a sentence"))
+        self.assertEqual(parse_defer_command("context\n/defer 2h\nmore")[0], "defer")
+        self.assertEqual(parse_defer_duration("2h"), 7200)
+        self.assertIsNone(parse_defer_duration("tomorrow"))
+
+    def test_resolve_defer_until(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(resolve_defer_until("defer", 7200, now=now),
+                         datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc))
+        self.assertEqual(resolve_defer_until("defer", None, now=now, default_seconds=3600),
+                         datetime(2026, 1, 1, 13, 0, tzinfo=timezone.utc))
+        self.assertEqual(resolve_defer_until("defer-date", "2027-01-01", now=now),
+                         datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc))
+
+    def test_extract_agent_defer(self):
+        self.assertEqual(extract_agent_defer("blah\nDEFER: 24h — needs Windows hardware\n"),
+                         (86400, "needs Windows hardware"))
+        self.assertEqual(extract_agent_defer("DEFER: no duration, just a reason"),
+                         (None, "no duration, just a reason"))
+        self.assertIsNone(extract_agent_defer("all tests passed"))
+
+    def test_defer_command_skips_pick_and_confirms(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", comment_cursor=500)
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "501", "author": "alice", "body": "/defer 2h", "created_at": "2026-01-02T00:00:00Z"}]
+        result = wf.run_cycle()
+        rec = wf.state.issue_record(f"{repo}#42")
+        until = rec.get("deferred_until", "")
+        self.assertTrue(until, rec)
+        self.assertEqual(gh.calls_of("create_pr"), [])  # deferred -> no coding
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Deferred until" in c for c in comments), comments)
+        labels = [c for c in gh.calls if c[0] == "add_labels" and "agent:deferred" in str(c)]
+        self.assertTrue(labels, gh.calls)
+        self.assertTrue(any("deferred until" in a for a in result["actions"]))
+        # re-running must not reprocess the same comment (cursor advanced)
+        wf.run_cycle()
+        confirms = [c for c in gh.calls_of("comment_issue") if "Deferred until" in c[3]]
+        self.assertEqual(len(confirms), 1)
+
+    def test_undefer_command_clears(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", comment_cursor=501,
+                              deferred_until="2099-01-01T00:00:00Z")
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "502", "author": "alice", "body": "/undefer", "created_at": "2026-01-02T00:00:00Z"}]
+        wf.run_cycle()
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""), "")
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Undeferred" in c for c in comments), comments)
+
+    def test_pick_skips_deferred_and_resumes_when_expired(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None))
+        wf.state.record_issue(f"{repo}#42", deferred_until="2020-01-01T00:00:00Z")
+        picked = wf._pick_issue(repo, "loop-bot", None)
+        self.assertIsNotNone(picked)
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""), "")
+
+    def test_agent_defer_marker(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+
+        def deferring_agent(prompt, cwd):
+            return SimpleNamespace(ok=True, provider_name="opencode-crowllm",
+                                   classification=None, returncode=0, output_tail="",
+                                   text="I cannot test this here.\nDEFER: 2h — needs Windows hardware")
+        wf.agent_runner = deferring_agent
+        wf.run_cycle()
+        rec = wf.state.issue_record(f"{repo}#42")
+        self.assertTrue(rec.get("deferred_until", ""), rec)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Deferred by the agent" in c and "needs Windows hardware" in c
+                            for c in comments), comments)
+
+    def test_auto_defer_after_repeated_failures(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+
+        def failing_agent(prompt, cwd):
+            return SimpleNamespace(ok=False, provider_name="x", classification="error",
+                                   returncode=1, output_tail="boom", text="")
+        wf.agent_runner = failing_agent
+        wf.run_cycle()  # failure 1
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 1)
+        self.assertFalse(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""))
+        wf.run_cycle()  # failure 2
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 2)
+        wf.run_cycle()  # failure 3 -> auto-defer
+        rec = wf.state.issue_record(f"{repo}#42")
+        self.assertTrue(rec.get("deferred_until", ""), rec)
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Auto-deferred after 3 failed attempts" in c for c in comments), comments)
+        # next cycle: deferred -> skipped, no fourth failure
+        wf.run_cycle()
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 3)
 
 
 if __name__ == "__main__":
