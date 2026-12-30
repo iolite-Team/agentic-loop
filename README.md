@@ -93,6 +93,29 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    attribution, and test evidence; requests `@iolite-Team/maintainers`.
    Merge modes below.
 
+### Idle housekeeping
+
+When a cycle finds **no issue to work on and no PR work**, the loop
+tidies up before going idle (disable with `LOOP_HOUSEKEEPING=false`):
+
+1. **Finish forgotten work** — my draft PRs whose tests now pass are
+   flipped to ready (comment from `messages.ini [housekeeping] pr_ready`).
+   Approved PRs are merged by the normal cycle path.
+2. **Close issues that need closing** — `agent:needs-info` issues the
+   author never answered for `LOOP_STALE_NEEDS_INFO_DAYS` (default 14),
+   and open issues whose `Closes #N` PR already merged. Static comment
+   first (`[housekeeping] stale_needs_info` / `merged_issue`).
+3. **Create new work** — if the backlog repo (`LOOP_BACKLOG_REPO`,
+   default `iolite`) has fewer than `LOOP_BACKLOG_MAX_OPEN` open issues,
+   the loop drafts one new issue from the next uncovered
+   `docs/ROADMAP.md` checkbox via the `issue_creation` route and labels
+   it `agent:backlog`. Next cycle picks it up like any issue — so the
+   loop always has something to do.
+
+Issue selection also **unblocks itself**: an `agent:needs-info` issue
+whose author replied after our ping gets the label removed and is
+picked up again without human intervention.
+
 ### Merge modes (`LOOP_MERGE_MODE`)
 
 | Mode | Behaviour |

@@ -230,6 +230,53 @@ def ensure_priority_labels(gh, repo: str) -> None:
         gh.ensure_label(repo, name, color, "Agentic loop priority routing")
 
 
+_CLOSES_RE = re.compile(r"\b(?:closes|fixes|resolves|resolved)\s+#(\d+)", re.IGNORECASE)
+
+
+def parse_closes_refs(body: str) -> list[int]:
+    return [int(m) for m in _CLOSES_RE.findall(body or "")]
+
+
+_ROADMAP_ITEM_RE = re.compile(r"^\s*[-*]\s+\[\s\]\s+(.+)$")
+
+
+def parse_roadmap_items(text: str) -> list[str]:
+    """Unchecked `- [ ] item` lines from a ROADMAP.md, in order."""
+    items: list[str] = []
+    for line in (text or "").splitlines():
+        m = _ROADMAP_ITEM_RE.match(line)
+        if m:
+            item = m.group(1).strip()
+            if len(item) >= 8:
+                items.append(item)
+    return items
+
+
+def item_covered(item: str, open_titles: list[str]) -> bool:
+    """True if an open issue title already covers this backlog item."""
+    key = re.sub(r"[^a-z0-9 ]", "", item.lower())
+    key = re.sub(r"\s+", " ", key).strip()
+    probe = key[:48]
+    for title in open_titles:
+        t = re.sub(r"[^a-z0-9 ]", "", title.lower())
+        t = re.sub(r"\s+", " ", t).strip()
+        if probe and (probe in t or t[:48] in key):
+            return True
+    return False
+
+
+def author_replied_since(issue_comments: list[dict], author: str, since_iso: str) -> bool:
+    if not author or not since_iso:
+        return False
+    for c in issue_comments:
+        if c.get("author") != author:
+            continue
+        created = c.get("created_at") or ""
+        if created > since_iso:
+            return True
+    return False
+
+
 _CODE_RE = re.compile(
     r"\b(fix|add|remove|delete|change|implement|update|refactor|rename|move|replace|"
     r"should|must|needs?\s+to|please|required?|broke|broken|bug|error|fail\w*)\b",
@@ -433,6 +480,7 @@ class Workflow:
                 me = "loop-bot"
         names = [only_repo] if only_repo else self.gh.org_repos()
         actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)
+        pr_actioned = False
         try:
             for name in names:
                 full = f"{self.s.org}/{name}"
@@ -444,6 +492,7 @@ class Workflow:
                     act = self._handle_pr(full, name, pr, me, dry_run)
                     if act:
                         actions.append(act)
+                        pr_actioned = True
             processed = 0
             for name in names:
                 if processed >= self.s.max_issues_per_cycle:
@@ -456,10 +505,159 @@ class Workflow:
                 if act:
                     actions.append(act)
                     processed += 1
+            # Idle housekeeping: nothing to code and no PR work — tidy up
+            # (finish my PRs, close stale/resolved issues), then seed new
+            # backlog issues so there's always work to do.
+            if not (processed or pr_actioned):
+                if self.s.housekeeping:
+                    for name in names:
+                        actions += self._housekeeping_repo(f"{self.s.org}/{name}", name, me, dry_run)
+                if self.s.backlog and (only_repo is None or only_repo == self.s.backlog_repo):
+                    act = self._seed_backlog(dry_run)
+                    if act:
+                        actions.append(act)
         except AllProvidersExhausted as e:
             actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
             return {"actions": actions, "exhausted": True, "me": me}
         return {"actions": actions, "exhausted": False, "me": me}
+
+    # -- idle housekeeping ---------------------------------------------------------
+    def _housekeeping_repo(self, repo: str, repo_name: str, me: str, dry: bool) -> list[str]:
+        actions: list[str] = []
+        actions += self._finish_my_prs(repo, repo_name, me, dry)
+        actions += self._close_stale_needs_info(repo, dry)
+        actions += self._close_merged_issue_refs(repo, dry)
+        return actions
+
+    def _finish_my_prs(self, repo: str, repo_name: str, me: str, dry: bool) -> list[str]:
+        """Flip my draft PRs to ready once their tests are green (forgotten work)."""
+        out: list[str] = []
+        cwd = self.s.home / repo_name
+        for pr in self.gh.list_open_prs(repo):
+            if pr["author"] != me or not pr.get("draft"):
+                continue
+            if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
+                continue
+            n = pr["number"]
+            if dry:
+                out.append(f"[dry-run] {repo}#{n}: would re-check tests, flip ready if green")
+                continue
+            if not cwd.exists():
+                continue
+            try:
+                self._checkout_branch(cwd, pr["head_ref"], pr["base_ref"])
+                cmd = discover_test_command(cwd)
+                ok, _test_output = self._run_tests(cmd, cwd)
+                if ok is True:
+                    self.gh.mark_pr_ready(repo, n)
+                    self.gh.comment_pr(repo, n, render_message(
+                        self.s.messages, "housekeeping", "pr_ready",
+                        "Tests are green now — marking this PR ready for review."))
+                    out.append(f"{repo}#{n}: draft -> ready (tests pass)")
+                else:
+                    out.append(f"{repo}#{n}: still draft, tests not green (`{test_command_str(cmd)}`)")
+            except Exception as e:  # keep housekeeping moving past one bad PR
+                out.append(f"{repo}#{n}: finish-fail ({str(e)[:120]})")
+            finally:
+                base = pr.get("base_ref") or self.s.default_branch
+                self._git(cwd, "checkout", base, check=False)
+        return out
+
+    def _close_stale_needs_info(self, repo: str, dry: bool) -> list[str]:
+        """Close needs-info issues the author never answered (static comment first)."""
+        now = datetime.now(timezone.utc)
+        out: list[str] = []
+        for issue in self.gh.list_open_issues(repo):
+            if self.s.label_needs_info not in issue.get("labels", []):
+                continue
+            rec = self.state.issue_record(f"{repo}#{issue['number']}")
+            pinged = rec.get("needs_info_pinged", "") or issue.get("updated_at", "")
+            dt = _parse_dt(pinged)
+            if dt is None:
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age_days = (now - dt).total_seconds() / 86400.0
+            if age_days < self.s.stale_needs_info_days:
+                continue
+            comments = self.gh.issue_comments(repo, issue["number"])
+            if author_replied_since(comments, issue.get("author", ""), pinged):
+                continue  # author answered; _pick_issue unblocks it instead
+            n = issue["number"]
+            if dry:
+                out.append(f"[dry-run] {repo}#{n}: would close stale needs-info "
+                           f"({age_days:.0f}d unanswered)")
+                continue
+            body = render_message(
+                self.s.messages, "housekeeping", "stale_needs_info",
+                "Closing this: no response to the detail request for {stale_days} days. "
+                "Reopen or update the issue and the loop will pick it up again.",
+                stale_days=int(age_days), issue=f"#{n}", title=issue.get("title", ""),
+                repo=repo, author=issue.get("author", ""))
+            self.gh.comment_issue(repo, n, body)
+            self.gh.close_issue(repo, n)
+            out.append(f"{repo}#{n}: closed stale needs-info ({age_days:.0f}d unanswered)")
+        return out
+
+    def _close_merged_issue_refs(self, repo: str, dry: bool) -> list[str]:
+        """Close open issues whose `Closes #N` PR already merged."""
+        open_nums = {i["number"] for i in self.gh.list_open_issues(repo)}
+        out: list[str] = []
+        for pr in self.gh.list_merged_prs(repo):
+            for ref in parse_closes_refs(pr.get("body", "")):
+                if ref not in open_nums:
+                    continue
+                if dry:
+                    out.append(f"[dry-run] {repo}#{ref}: would close (merged in {repo}#{pr['number']})")
+                    continue
+                body = render_message(
+                    self.s.messages, "housekeeping", "merged_issue",
+                    "Closing: implemented and merged in {pr}.",
+                    pr=f"#{pr['number']}", issue=f"#{ref}")
+                self.gh.comment_issue(repo, ref, body)
+                self.gh.close_issue(repo, ref)
+                out.append(f"{repo}#{ref}: closed (merged in {repo}#{pr['number']})")
+        return out
+
+    def _seed_backlog(self, dry: bool) -> str | None:
+        """Draft + create one new issue from the backlog repo's ROADMAP.md."""
+        repo_name = self.s.backlog_repo
+        repo = f"{self.s.org}/{repo_name}"
+        cwd = self.s.home / repo_name
+        try:
+            issues = self.gh.list_open_issues(repo)
+        except Exception:
+            return None
+        if len(issues) >= self.s.backlog_max_open:
+            self.log(f"backlog: {len(issues)} open issues >= max {self.s.backlog_max_open} — no seeding")
+            return None
+        roadmap = cwd / "docs" / "ROADMAP.md"
+        if not roadmap.exists():
+            self.log(f"backlog: {roadmap} missing — nothing to seed from")
+            return None
+        items = parse_roadmap_items(roadmap.read_text(encoding="utf-8", errors="replace"))
+        titles = [i.get("title", "") for i in issues]
+        item = next((it for it in items if not item_covered(it, titles)), None)
+        if item is None:
+            self.log("backlog: roadmap fully covered by open issues — nothing to seed")
+            return None
+        if dry:
+            return f"[dry-run] backlog: would draft+create issue from roadmap item: {item[:80]}"
+        parsed = self.draft_issue(
+            f"Roadmap backlog item for repo {repo_name} (from docs/ROADMAP.md):\n\n{item}",
+            repo_name)
+        if not parsed:
+            return None  # issue_creation providers unavailable/unparsable; retry next cycle
+        title, body = parsed
+        if item_covered(title, titles):
+            return None
+        body += "\n\n_Backlog seed from `docs/ROADMAP.md` — drafted by the agentic loop._"
+        created = self.gh.create_issue(repo, title, body)
+        if created.get("number"):
+            self.gh.ensure_label(repo, "agent:backlog", "c5def5", "Seeded from roadmap backlog")
+            self.gh.add_labels(repo, created["number"], ["agent:backlog"])
+            return f"backlog: created {repo}#{created['number']}: {title[:60]}"
+        return None
 
     def _pick_issue(self, repo: str, me: str, only_issue: int | None,
                     now: datetime | None = None) -> dict | None:
@@ -475,7 +673,17 @@ class Workflow:
         for issue in sorted(issues, key=sort_key):
             labels = set(issue.get("labels", []))
             if self.s.label_needs_info in labels:
-                continue  # waiting on a human after our ping
+                # Unblock when the author answered our detail request.
+                rec = self.state.issue_record(f"{repo}#{issue['number']}")
+                pinged = rec.get("needs_info_pinged", "")
+                comments = self.gh.issue_comments(repo, issue["number"])
+                if pinged and author_replied_since(comments, issue.get("author", ""), pinged):
+                    self.gh.remove_label(repo, issue["number"], self.s.label_needs_info)
+                    self.state.record_issue(f"{repo}#{issue['number']}", needs_info=False,
+                                            needs_info_pinged="")
+                    labels.discard(self.s.label_needs_info)
+                else:
+                    continue  # waiting on a human after our ping
             assignees = issue.get("assignees", [])
             mine = me in assignees
             # Skip other people's issues — unless untouched for
@@ -542,7 +750,8 @@ class Workflow:
             self.gh.add_labels(repo, n, [self.s.label_needs_info])
             self.gh.remove_label(repo, n, self.s.label_working)
             self.gh.unassign_issue(repo, n)
-            self.state.record_issue(key, needs_info=True, pinged_author=author)
+            self.state.record_issue(key, needs_info=True, pinged_author=author,
+                                    needs_info_pinged=datetime.now(timezone.utc).isoformat())
             return f"{key}: insufficient detail (score {score}) — pinged @{author}, labelled {self.s.label_needs_info}"
 
         cwd = self.s.home / repo_name

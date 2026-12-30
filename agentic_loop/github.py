@@ -20,8 +20,11 @@ class GhError(RuntimeError):
 def _run(args: list[str], cwd: Path | None = None, input_text: str | None = None) -> str:
     r = subprocess.run(args, cwd=cwd, input=input_text, capture_output=True, text=True)
     if r.returncode != 0:
+        # gh prints API error JSON on stdout and the summary on stderr;
+        # callers (ensure_label) match on both.
+        combined = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
         raise GhError(f"command failed ({r.returncode}): {' '.join(args[:4])}...",
-                      output=(r.stderr or r.stdout or "").strip()[-2000:])
+                      output=combined[-2000:])
     return r.stdout or ""
 
 
@@ -143,14 +146,37 @@ class GitHub:
     # -- pull requests ------------------------------------------------------------------
     def list_open_prs(self, repo: str) -> list[dict]:
         items = self._api_list(f"repos/{repo}/pulls?state=open&per_page=100")
-        return [{
+        return [self._pr_dict(p) for p in items]
+
+    def list_merged_prs(self, repo: str, per_page: int = 50) -> list[dict]:
+        items = self._api_list(f"repos/{repo}/pulls?state=closed&per_page={per_page}")
+        merged = [p for p in items if p.get("merged_at")]
+        return [self._pr_dict(p) for p in merged]
+
+    @staticmethod
+    def _pr_dict(p: dict) -> dict:
+        return {
             "number": p["number"], "title": p.get("title", ""),
+            "body": p.get("body") or "",
             "author": (p.get("user") or {}).get("login", ""),
             "head_ref": (p.get("head") or {}).get("ref", ""),
             "base_ref": (p.get("base") or {}).get("ref", ""),
             "html_url": p.get("html_url", ""),
+            "draft": bool(p.get("draft", False)),
             "issue_number": p["number"],  # PRs share the issue numbering; filled by workflow if tracked
-        } for p in items]
+        }
+
+    def issue_comments(self, repo: str, number: int) -> list[dict]:
+        items = self._api_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        return [{"id": str(c.get("id")), "author": (c.get("user") or {}).get("login", ""),
+                 "body": c.get("body") or "", "created_at": c.get("created_at", "")}
+                for c in items]
+
+    def close_issue(self, repo: str, number: int) -> None:
+        self.patch_issue(repo, number, {"state": "closed"})
+
+    def mark_pr_ready(self, repo: str, number: int) -> None:
+        self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": False})
 
     def pr_reviews(self, repo: str, number: int) -> list[dict]:
         items = self._api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")

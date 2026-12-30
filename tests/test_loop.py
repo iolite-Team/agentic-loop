@@ -21,10 +21,13 @@ from agentic_loop.providers import (
     providers_for_activity, run_provider, scrub,
 )
 from agentic_loop.state import State
+import agentic_loop.github as gh_mod
+from agentic_loop.github import GhError, GitHub
 from agentic_loop.messages import parse_messages_text, render_message
 from agentic_loop.workflow import (
-    Workflow, branch_name, classify_feedback, detect_type, discover_test_command,
-    is_stale_assignment, next_milestone_title, pick_milestone, priority_rank, score_issue,
+    Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
+    discover_test_command, is_stale_assignment, item_covered, next_milestone_title,
+    parse_closes_refs, parse_roadmap_items, pick_milestone, priority_rank, score_issue,
 )
 import agentic_loop.workflow as workflow_mod
 
@@ -40,10 +43,13 @@ class FakeGitHub:
         self.issues: dict[str, list[dict]] = {}
         self.milestones: dict[str, list[dict]] = {}
         self.prs: dict[str, list[dict]] = {}
+        self.merged: dict[str, list[dict]] = {}
         self.reviews: dict[tuple, list[dict]] = {}
         self.comments: dict[tuple, list[dict]] = {}
+        self.issue_comments_map: dict[tuple, list[dict]] = {}
         self.calls: list[tuple] = []
         self.next_pr = 100
+        self.next_issue = 10
 
     def current_user(self):
         return "loop-bot"
@@ -116,6 +122,25 @@ class FakeGitHub:
 
     def list_open_prs(self, repo):
         return list(self.prs.get(repo, []))
+
+    def list_merged_prs(self, repo, per_page=50):
+        return list(self.merged.get(repo, []))
+
+    def issue_comments(self, repo, number):
+        return list(self.issue_comments_map.get((repo, number), []))
+
+    def close_issue(self, repo, number):
+        self.calls.append(("close_issue", repo, number))
+
+    def mark_pr_ready(self, repo, number):
+        self.calls.append(("mark_pr_ready", repo, number))
+
+    def create_issue(self, repo, title, body):
+        self.next_issue += 1
+        self.calls.append(("create_issue", repo, title, body))
+        self.issues.setdefault(repo, []).append(
+            make_issue(number=self.next_issue, title=title, body=body, labels=[]))
+        return {"number": self.next_issue, "url": f"https://example.test/{repo}/issues/{self.next_issue}"}
 
     def pr_reviews(self, repo, number):
         return list(self.reviews.get((repo, number), []))
@@ -598,6 +623,139 @@ class TestPriorityStaleAndMessages(unittest.TestCase):
         settings = Settings(repo_root=Path("/tmp"), env={})
         self.assertEqual(settings.messages[("kickoff", "on_it")], "On it!")
         self.assertEqual(settings.stale_assignee_days, 7)
+
+
+class TestHousekeeping(unittest.TestCase):
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_pure_helpers(self):
+        self.assertEqual(parse_closes_refs("Closes #5\nfixes #7, resolves #9"), [5, 7, 9])
+        self.assertEqual(parse_closes_refs("no refs here"), [])
+        items = parse_roadmap_items("# Road\n\n## Phase 1\n\n- [ ] Lexer and parser\n"
+                                    "- [x] done thing\n  * [ ] nested ignored? no, counts\n"
+                                    "- [ ] short\n")
+        self.assertIn("Lexer and parser", items)
+        self.assertNotIn("done thing", items)
+        self.assertTrue(item_covered("Lexer and parser now", ["feat: lexer and parser now"]))
+        self.assertFalse(item_covered("Formatter", ["feat: lexer"]))
+        self.assertTrue(author_replied_since(
+            [{"author": "alice", "created_at": "2026-01-05T00:00:00Z"}], "alice",
+            "2026-01-01T00:00:00Z"))
+        self.assertFalse(author_replied_since(
+            [{"author": "bob", "created_at": "2026-01-05T00:00:00Z"}], "alice",
+            "2026-01-01T00:00:00Z"))
+
+    def test_ensure_label_tolerates_already_exists(self):
+        g = GitHub("org")
+        ok = SimpleNamespace(returncode=1,
+                             stdout='{"errors":[{"resource":"Label","code":"already_exists"}]}',
+                             stderr="gh: Validation Failed (HTTP 422)")
+        with mock.patch.object(gh_mod.subprocess, "run", return_value=ok):
+            g.ensure_label("o/r", "priority: high")  # must not raise
+        bad = SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found")
+        with mock.patch.object(gh_mod.subprocess, "run", return_value=bad):
+            with self.assertRaises(GhError):
+                g.ensure_label("o/r", "x")
+
+    def test_closes_merged_issue_refs(self):
+        wf, gh, _repo, _s = self._setup()
+        # needs-info + freshly pinged => un-pickable and not stale-closable,
+        # so only the merged-ref path can close it.
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(number=5, title="Old fixed thing", labels=["agent:needs-info"])]
+        wf.state.record_issue("iolite-Team/testrepo#5",
+                              needs_info_pinged="2099-01-01T00:00:00Z")
+        gh.merged["iolite-Team/testrepo"] = [{
+            "number": 9, "title": "feat: x (#5)", "body": "Implements it.\n\nCloses #5",
+            "author": "loop-bot", "head_ref": "feat/9-x", "base_ref": "development",
+            "html_url": "", "draft": False, "issue_number": 9}]
+        result = wf.run_cycle()
+        self.assertIn(("close_issue", "iolite-Team/testrepo", 5), gh.calls)
+        closes = [c for c in gh.calls if c[0] == "close_issue"]
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("merged" in c.lower() for c in comments), comments)
+        self.assertTrue(any("closed" in a for a in result["actions"]))
+
+    def test_closes_stale_needs_info_but_not_recent(self):
+        wf, gh, _repo, _s = self._setup()
+        old = make_issue(number=6, title="Vague", body="short", labels=["agent:needs-info"])
+        recent = make_issue(number=7, title="Also vague", body="short",
+                            labels=["agent:needs-info"])
+        gh.issues["iolite-Team/testrepo"] = [old, recent]
+        wf.state.record_issue("iolite-Team/testrepo#6",
+                              needs_info_pinged="2026-01-01T00:00:00Z")
+        wf.state.record_issue("iolite-Team/testrepo#7",
+                              needs_info_pinged="2099-01-01T00:00:00Z")
+        wf.run_cycle()
+        closed = {c[2] for c in gh.calls if c[0] == "close_issue"}
+        self.assertIn(6, closed)
+        self.assertNotIn(7, closed)
+
+    def test_skips_housekeeping_when_issue_work_exists(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]  # sufficient -> gets worked on
+        gh.merged["iolite-Team/testrepo"] = [{
+            "number": 9, "title": "x", "body": "Closes #42", "author": "loop-bot",
+            "head_ref": "feat/9-x", "base_ref": "development", "html_url": "",
+            "draft": False, "issue_number": 9}]
+        wf.run_cycle()
+        self.assertEqual(gh.calls_of("close_issue"), [])  # housekeeping skipped
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_draft_pr_flipped_ready_when_tests_green(self):
+        wf, gh, repo_path, _s = self._setup()
+        wf.test_runner = lambda cmd, cwd: (True, "ok")
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "x.txt").write_text("x\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: x")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 11, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "",
+            "draft": True, "body": "", "issue_number": 42}]
+        wf.run_cycle()
+        self.assertIn(("mark_pr_ready", "iolite-Team/testrepo", 11), gh.calls)
+        self.assertEqual(subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                                        cwd=repo_path, capture_output=True,
+                                        text=True).stdout.strip(), "development")
+
+    def test_backlog_seeding_creates_issue(self):
+        wf, gh, repo_path, settings = self._setup(backlog_repo="testrepo")
+        docs = repo_path / "docs"
+        docs.mkdir()
+        (docs / "ROADMAP.md").write_text(
+            "# Roadmap\n\n## Phase 1\n\n- [ ] Lexer and parser for the grammar\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "docs: roadmap")
+
+        def drafter(prompt, cwd):
+            self.assertIn("TEXT ONLY", prompt)
+            return SimpleNamespace(ok=True, provider_name="opencode-groq",
+                                   classification=None, returncode=0, output_tail="",
+                                   text="TITLE: Implement the lexer and parser\n"
+                                        "BODY:\n## Goal\nLexer.\n\n"
+                                        "## Acceptance criteria\n- [ ] tokens\n")
+        wf.agent_runner = drafter
+        result = wf.run_cycle()
+        creates = gh.calls_of("create_issue")
+        self.assertEqual(len(creates), 1, gh.calls)
+        self.assertIn("lexer", creates[0][2].lower())
+        labels = [c for c in gh.calls if c[0] == "add_labels" and "agent:backlog" in str(c)]
+        self.assertTrue(labels, gh.calls)
+        self.assertTrue(any("backlog: created" in a for a in result["actions"]))
 
 
 if __name__ == "__main__":

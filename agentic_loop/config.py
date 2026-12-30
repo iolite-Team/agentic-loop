@@ -191,6 +191,11 @@ class Settings:
     activity_routes: dict[str, list[tuple[str, str]]] = field(
         default_factory=lambda: parse_activities_text(DEFAULT_ACTIVITIES_TEXT))
     stale_assignee_days: int = 7  # reassign other people's untouched issues after this long
+    housekeeping: bool = True  # when no work: finish my PRs, close stale issues, seed backlog
+    backlog: bool = True  # create new issues from the backlog repo's ROADMAP when idle
+    backlog_repo: str = "iolite"  # repo whose docs/ROADMAP.md seeds new issues
+    backlog_max_open: int = 8  # don't seed a backlog issue if this many are already open
+    stale_needs_info_days: int = 14  # close needs-info issues unanswered this long
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -269,6 +274,11 @@ class Settings:
             activities_file=activities_file,
             activity_routes=routes,
             stale_assignee_days=max(1, _int(merged, "LOOP_STALE_ASSIGNEE_DAYS", 7)),
+            housekeeping=_bool(merged, "LOOP_HOUSEKEEPING", True),
+            backlog=_bool(merged, "LOOP_BACKLOG", True),
+            backlog_repo=merged.get("LOOP_BACKLOG_REPO", "iolite").strip() or "iolite",
+            backlog_max_open=max(1, _int(merged, "LOOP_BACKLOG_MAX_OPEN", 8)),
+            stale_needs_info_days=max(1, _int(merged, "LOOP_STALE_NEEDS_INFO_DAYS", 14)),
             messages_file=messages_file,
             messages=messages,
         )

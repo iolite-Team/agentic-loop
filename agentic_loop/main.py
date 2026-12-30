@@ -85,6 +85,11 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
     check("messages config", bool(settings.messages),
           f"kickoff.on_it={on_it[:40]!r} stale_reassign_days={settings.stale_assignee_days}",
           critical=False)
+    check("housekeeping", settings.housekeeping,
+          "idle: finish my draft PRs, close stale needs-info + merged-ref issues"
+          f" (stale_needs_info={settings.stale_needs_info_days}d)", critical=False)
+    check("backlog seeding", settings.backlog,
+          f"repo={settings.backlog_repo}, max_open={settings.backlog_max_open}", critical=False)
     check("merge mode", settings.merge_mode in ("approved", "admin-bypass"),
           f"{settings.merge_mode}" + (" ⚠️ solo mode: loop merges its own PRs after green tests" if settings.merge_mode == "admin-bypass" else " (merge only after a reviewer approves)"),
           critical=False)
