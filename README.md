@@ -86,6 +86,11 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    then oldest. Skips `agent:needs-info`, other people's in-progress
    (`agent:working`) or human-assigned issues — **unless untouched for
    `LOOP_STALE_ASSIGNEE_DAYS` (default 7)**, then the loop may take over.
+   **If the picked issue can't be done right now** (agent failure, no
+   changes, deferred), the loop records why and **moves on to the next
+   issue in the same cycle** — up to `LOOP_MAX_ATTEMPTS_PER_CYCLE` (5)
+   attempts; the failed issue waits `LOOP_FAILED_RETRY_SECONDS` (1h)
+   before being picked again (after 3 failures it auto-defers 24h).
 4. **Assign + "On it!" first** — the loop assigns itself and immediately
    posts the static comment from **[messages.ini](messages.ini)**
    (default: `On it!`; templates support `{issue} {branch} {milestone} …`).
@@ -263,6 +268,9 @@ PR feedback is classified before routing: change requests
 
 Org/home: `LOOP_ORG=iolite-Team`, `LOOP_HOME` (default: parent of this
 repo), `LOOP_OPERATOR_GITHUB` (ping target; default your `gh` user).
+Throughput: `LOOP_MAX_ISSUES_PER_CYCLE=1` (PRs per cycle),
+`LOOP_MAX_ATTEMPTS_PER_CYCLE=5` (issue attempts incl. failures),
+`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown).
 Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
 `LOOP_AGENT_TIMEOUT_SECONDS=1800`, `LOOP_TEST_TIMEOUT_SECONDS=600`,
 `LOOP_RETRY_AFTER_SECONDS=3600`, `LOOP_POLL_SECONDS=300`,

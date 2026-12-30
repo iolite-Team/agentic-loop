@@ -505,22 +505,46 @@ class Workflow:
             # Honor /defer and /undefer commands before picking work.
             for name in names:
                 actions += self._process_defer_commands(f"{self.s.org}/{name}", me, dry_run)
-            processed = 0
-            for name in names:
-                if processed >= self.s.max_issues_per_cycle:
+            # Pick issues and work them. If one can't be done right now
+            # (agent failure, no changes, deferred, needs-info), record why
+            # and MOVE ON to the next issue instead of ending the cycle —
+            # capped by LOOP_MAX_ATTEMPTS_PER_CYCLE. `max_issues_per_cycle`
+            # still caps how many issues may reach a PR in one cycle.
+            worked = 0
+            attempts = 0
+            attempted: set[str] = set()
+            now = datetime.now(timezone.utc)
+            while attempts < self.s.max_attempts_per_cycle:
+                picked = None
+                for name in names:
+                    issue = self._pick_issue(f"{self.s.org}/{name}", me, only_issue,
+                                             now=now, skip_keys=attempted)
+                    if issue is not None:
+                        picked = (name, issue)
+                        break
+                if picked is None:
                     break
+                name, issue = picked
                 full = f"{self.s.org}/{name}"
-                issue = self._pick_issue(full, me, only_issue)
-                if issue is None:
-                    continue
-                act = self._process_issue(full, name, issue, me, dry_run)
+                key = f"{full}#{issue['number']}"
+                attempted.add(key)
+                attempts += 1
+                act, kind = self._process_issue(full, name, issue, me, dry_run)
                 if act:
                     actions.append(act)
-                    processed += 1
+                if kind == "failed" and not dry_run:
+                    # Cooldown so this issue isn't re-picked immediately;
+                    # other issues get a chance first.
+                    retry_at = now + timedelta(seconds=self.s.failed_retry_seconds)
+                    self.state.record_issue(key, failed_until=retry_at.isoformat())
+                elif kind == "worked":
+                    worked += 1
+                    if worked >= self.s.max_issues_per_cycle:
+                        break
             # Idle housekeeping: nothing to code and no PR work — tidy up
             # (finish my PRs, close stale/resolved issues), then seed new
             # backlog issues so there's always work to do.
-            if not (processed or pr_actioned):
+            if not (worked or pr_actioned):
                 if self.s.housekeeping:
                     for name in names:
                         actions += self._housekeeping_repo(f"{self.s.org}/{name}", name, me, dry_run)
@@ -672,7 +696,8 @@ class Workflow:
         return None
 
     def _pick_issue(self, repo: str, me: str, only_issue: int | None,
-                    now: datetime | None = None) -> dict | None:
+                    now: datetime | None = None,
+                    skip_keys: set[str] | None = None) -> dict | None:
         issues = self.gh.list_open_issues(repo)
         if only_issue is not None:
             return next((i for i in issues if i["number"] == only_issue), None)
@@ -706,8 +731,21 @@ class Workflow:
             if assignees and not mine and not stale:
                 continue  # assigned to a human/other (not stale)
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
+            if skip_keys and f"{repo}#{issue['number']}" in skip_keys:
+                continue  # already attempted this cycle — don't retry it now
             if rec.get("pr_opened"):
                 continue  # handled by PR-feedback path
+            failed_until = rec.get("failed_until", "")
+            if failed_until:
+                dt = _parse_dt(failed_until)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt > now:
+                        self.log(f"skip {repo}#{issue['number']}: failed recently, "
+                                 f"retry after {failed_until}")
+                        continue
+                    self.state.record_issue(f"{repo}#{issue['number']}", failed_until="")
             deferred = rec.get("deferred_until", "")
             if deferred:
                 dt = _parse_dt(deferred)
@@ -788,7 +826,11 @@ class Workflow:
         return out
 
     # -- issue processing ---------------------------------------------------------------
-    def _process_issue(self, repo: str, repo_name: str, issue: dict, me: str, dry: bool) -> str:
+    def _process_issue(self, repo: str, repo_name: str, issue: dict, me: str,
+                       dry: bool) -> tuple[str, str]:
+        """Process one issue. Returns (action_log, kind) where kind is one of
+        worked | failed | blocked | skipped — run_cycle uses `kind` to decide
+        whether to move on to the next issue or stop for this cycle."""
         n = issue["number"]
         key = f"{repo}#{n}"
         branch = branch_name(issue)
@@ -799,7 +841,8 @@ class Workflow:
         if dry:
             ms = picked["title"] if picked else next_milestone_title(self.gh.latest_tag(repo))
             return (f"[dry-run] {key} '{issue['title']}' score={score} milestone={ms} "
-                    f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}")
+                    f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}",
+                    "skipped")
         # FIRST THING: assign ourselves, then immediately post the static
         # on-it comment from messages.ini (default "On it!") — before
         # milestone, labels, or any model call, so the author sees the
@@ -841,11 +884,12 @@ class Workflow:
             self.gh.unassign_issue(repo, n)
             self.state.record_issue(key, needs_info=True, pinged_author=author,
                                     needs_info_pinged=datetime.now(timezone.utc).isoformat())
-            return f"{key}: insufficient detail (score {score}) — pinged @{author}, labelled {self.s.label_needs_info}"
+            return (f"{key}: insufficient detail (score {score}) — pinged @{author}, "
+                    f"labelled {self.s.label_needs_info}", "blocked")
 
         cwd = self.s.home / repo_name
         if not cwd.exists():
-            return f"{key}: ERROR checkout missing at {cwd} (sync failed?)"
+            return f"{key}: ERROR checkout missing at {cwd} (sync failed?)", "failed"
         base = self.s.default_branch
         try:
             base = self.gh.repo_default_branch(repo) or base
@@ -880,8 +924,9 @@ class Workflow:
                     attempts=failures, until=until.strftime("%Y-%m-%d %H:%M UTC"),
                     issue=f"#{n}", title=issue.get("title", "")))
                 return (f"{key}: agent failed {failures}x — auto-deferred "
-                        f"until {until.isoformat()}")
-            return f"{key}: agent failed via {outcome['provider']} ({outcome.get('classification')})"
+                        f"until {until.isoformat()}", "skipped")
+            return (f"{key}: agent failed via {outcome['provider']} "
+                    f"({outcome.get('classification')}) — moving on to next issue", "failed")
 
         # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
         agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
@@ -899,7 +944,7 @@ class Workflow:
                 "⏸ Deferred by the agent until {until}: {reason}",
                 until=until.strftime("%Y-%m-%d %H:%M UTC"), reason=reason,
                 issue=f"#{n}", title=issue.get("title", "")))
-            return f"{key}: agent deferred until {until.isoformat()}: {reason[:80]}"
+            return f"{key}: agent deferred until {until.isoformat()}: {reason[:80]}", "skipped"
 
         changed = outcome["changed"]
         if not changed:
@@ -909,7 +954,7 @@ class Workflow:
                 "or update the issue and I'll re-check next cycle.")
             self.gh.add_labels(repo, n, [self.s.label_needs_info])
             self.gh.remove_label(repo, n, self.s.label_working)
-            return f"{key}: agent made no changes — flagged needs-info"
+            return f"{key}: agent made no changes — flagged needs-info, moving on", "blocked"
 
         docs_only = only_docs_changed(changed)
         blocked = None
@@ -945,21 +990,22 @@ class Workflow:
         if blocked:
             self.gh.add_labels(repo, n, [self.s.label_needs_info])
             self.gh.remove_label(repo, n, self.s.label_working)
-            return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})"
+            return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})", "worked"
         if self.s.merge_mode == "admin-bypass":
             try:
                 self.gh.merge_pr(repo, pr["number"], cwd=cwd)
                 self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr['url']}")
-                return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)"
+                return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)", "worked"
             except Exception as e:
                 self.gh.comment_pr(repo, pr["number"],
                     f"🤖 Merge failed ({e}); @{self.s.org}/maintainers please review/merge manually.")
-                return f"{key}: PR #{pr['number']} open, merge failed — maintainer action needed"
+                return (f"{key}: PR #{pr['number']} open, merge failed — "
+                        f"maintainer action needed", "worked")
         # approved mode: a later cycle merges once a reviewer approves
         self.gh.comment_pr(repo, pr["number"],
             f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
             f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
-        return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)"
+        return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)", "worked"
 
     def draft_issue(self, rough_text: str, repo_name: str) -> tuple[str, str] | None:
         """Draft a structured issue from a rough note via the issue_creation route.

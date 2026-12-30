@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=__REPO_DIR__
 ExecStart=__PYTHON__ __REPO_DIR__/loop.py --daemon
-Restart=on-failure
-RestartSec=300
+Restart=always
+RestartSec=60
 
 [Install]
 WantedBy=default.target

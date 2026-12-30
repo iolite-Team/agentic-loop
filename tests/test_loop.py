@@ -967,8 +967,12 @@ class TestDefer(unittest.TestCase):
         wf.run_cycle()  # failure 1
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 1)
         self.assertFalse(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""))
+        # Clear the failed_until cooldown to simulate it expiring (the loop
+        # would otherwise skip this issue for LOOP_FAILED_RETRY_SECONDS).
+        wf.state.record_issue(f"{repo}#42", failed_until="")
         wf.run_cycle()  # failure 2
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 2)
+        wf.state.record_issue(f"{repo}#42", failed_until="")
         wf.run_cycle()  # failure 3 -> auto-defer
         rec = wf.state.issue_record(f"{repo}#42")
         self.assertTrue(rec.get("deferred_until", ""), rec)
@@ -977,6 +981,112 @@ class TestDefer(unittest.TestCase):
         # next cycle: deferred -> skipped, no fourth failure
         wf.run_cycle()
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 3)
+
+
+class TestMoveOn(unittest.TestCase):
+    """If the picked issue can't be done, the loop moves to the next one."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_failed_issue_moves_to_next_in_same_cycle(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Broken thing"),
+                           make_issue(number=11, title="Good thing")]
+
+        def smart_agent(prompt, cwd):
+            if "#10" in prompt:
+                return SimpleNamespace(ok=False, provider_name="x",
+                                       classification="error", returncode=1,
+                                       output_tail="boom", text="")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = smart_agent
+
+        result = wf.run_cycle()
+        # Issue 10 failed and issue 11 got worked in the SAME cycle.
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec10 = wf.state.issue_record(f"{repo}#10")
+        rec11 = wf.state.issue_record(f"{repo}#11")
+        self.assertEqual(rec10.get("failures", 0), 1)
+        self.assertTrue(rec10.get("failed_until", ""), rec10)
+        self.assertTrue(rec11.get("pr_opened", False), rec11)
+        self.assertTrue(any("moving on to next issue" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertTrue(any("PR #" in a for a in result["actions"]))
+
+    def test_failed_issue_is_skipped_during_cooldown(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Broken thing")]
+
+        def failing_agent(prompt, cwd):
+            return SimpleNamespace(ok=False, provider_name="x",
+                                   classification="error", returncode=1,
+                                   output_tail="boom", text="")
+        wf.agent_runner = failing_agent
+        wf.run_cycle()
+        # Cooldown active -> not pickable anymore.
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None))
+        # Cooldown expired -> pickable again.
+        wf.state.record_issue(f"{repo}#10", failed_until="2020-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot", None))
+
+    def test_attempts_cap_limits_failures_per_cycle(self):
+        wf, gh, _repo, _s = self._setup(max_attempts_per_cycle=2)
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=n, title=f"Broken {n}") for n in (10, 11, 12)]
+
+        def failing_agent(prompt, cwd):
+            return SimpleNamespace(ok=False, provider_name="x",
+                                   classification="error", returncode=1,
+                                   output_tail="boom", text="")
+        wf.agent_runner = failing_agent
+        wf.run_cycle()
+        attempted = [n for n in (10, 11, 12)
+                     if wf.state.issue_record(f"{repo}#{n}").get("failed_until")]
+        self.assertEqual(len(attempted), 2, attempted)  # cap respected
+        self.assertFalse(wf.state.issue_record(f"{repo}#12").get("failed_until"))
+
+    def test_worked_cap_still_one_pr_per_cycle(self):
+        wf, gh, _repo, _s = self._setup()  # max_issues_per_cycle defaults to 1
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good one"),
+                           make_issue(number=11, title="Another good one")]
+        wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        self.assertFalse(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
+
+    def test_agent_defer_also_moves_on(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Needs hardware"),
+                           make_issue(number=11, title="Good thing")]
+
+        def smart_agent(prompt, cwd):
+            if "#10" in prompt:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="",
+                                       text="DEFER: 24h — needs hardware")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = smart_agent
+
+        result = wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)  # issue 11 worked
+        self.assertTrue(wf.state.issue_record(f"{repo}#10").get("deferred_until"))
+        self.assertTrue(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
+        self.assertFalse(any("moving on" in a and "#10" in a for a in result["actions"]))
 
 
 if __name__ == "__main__":

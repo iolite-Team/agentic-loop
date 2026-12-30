@@ -204,6 +204,11 @@ class Settings:
     defer_default_seconds: int = 86400  # LOOP_DEFER_DEFAULT ("24h")
     auto_defer: bool = True  # defer after repeated coding failures
     max_agent_failures: int = 3  # failures before auto-defer kicks in
+    # If the picked issue can't be done right now (agent failure, no changes),
+    # move on to the next issue instead of ending the cycle; retry the failed
+    # one only after LOOP_FAILED_RETRY_SECONDS.
+    max_attempts_per_cycle: int = 5  # issue attempts (incl. failures) per cycle
+    failed_retry_seconds: int = 3600  # cooldown before re-picking a failed issue
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -291,6 +296,8 @@ class Settings:
             defer_default_seconds=parse_defer_default(merged.get("LOOP_DEFER_DEFAULT", "24h")),
             auto_defer=_bool(merged, "LOOP_AUTO_DEFER", True),
             max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),
+            max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
+            failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
             messages_file=messages_file,
             messages=messages,
         )
