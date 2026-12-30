@@ -15,7 +15,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentic_loop.config import Settings, parse_activities_text, parse_env_text
-from agentic_loop.prompts import parse_issue_draft
+from agentic_loop.prompts import (
+    build_issue_cleanup_prompt,
+    build_issue_tagging_prompt,
+    build_possible_issues_prompt,
+    parse_issue_draft,
+)
 from agentic_loop.providers import (
     AgentResult, Provider, build_providers, classify_failure, extract_reply_text,
     providers_for_activity, resolve_crowllm_model, run_provider, scrub,
@@ -551,6 +556,32 @@ class TestWorkflow(unittest.TestCase):
         self.assertTrue((repo_path / "feedback_fix.txt").exists())
         replies = [c[3] for c in gh.calls_of("comment_pr")]
         self.assertTrue(any("Addressed feedback" in r for r in replies), replies)
+
+
+class TestMaintenancePrompts(unittest.TestCase):
+    def test_possible_issues_prompt_requires_duplicate_check_and_safe_scope(self):
+        prompt = build_possible_issues_prompt("agentic-loop")
+        self.assertIn("Do not invent work", prompt)
+        self.assertIn("avoid duplicates", prompt.lower())
+        self.assertIn("Never expose `.env` values or secrets", prompt)
+
+    def test_issue_tagging_prompt_contains_current_issues_and_milestones(self):
+        prompt = build_issue_tagging_prompt(
+            "agentic-loop",
+            [{"number": 42, "title": "Add cleanup prompt", "labels": ["enhancement"], "milestone": None}],
+            [{"title": "v1.1.0"}],
+            ["bug", "enhancement", "priority: high", "documentation"],
+        )
+        self.assertIn("#42: Add cleanup prompt", prompt)
+        self.assertIn("v1.1.0", prompt)
+        self.assertIn("priority: high", prompt)
+        self.assertIn("Add only existing labels", prompt)
+
+    def test_issue_cleanup_prompt_is_conservative(self):
+        prompt = build_issue_cleanup_prompt("agentic-loop")
+        self.assertIn("conservative", prompt.lower())
+        self.assertIn("Do not close issues", prompt)
+        self.assertIn("Never commit or push secrets", prompt)
 
 
 class TestActivityRouting(unittest.TestCase):
