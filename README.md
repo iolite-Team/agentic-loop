@@ -299,6 +299,13 @@ loop discards any), `issue_triage` (drafts the "needs more detail"
 ping; template fallback), `issue_creation` (drafts issues from rough
 notes — try it: `python3 loop.py --draft-issue "add a lexer" --repo iolite [--post]`).
 
+Reusable Copilot prompts are available under `.github/prompts/`:
+`find-possible-issues`, `triage-open-issues`, and `repository-cleanup`.
+They cover issue discovery, labeling and milestone triage for current open
+issues, and conservative repository cleanup. Use them in Copilot Chat with
+the repository as context; they do not bypass the loop's test, secret, or
+merge safeguards.
+
 Rules of the format: a line is a built provider name
 (`opencode-groq`, `kilo-openrouter`, …), optionally `= <model-id>` to
 override the model for that activity only, or an alias (`groq`,
