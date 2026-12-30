@@ -102,8 +102,9 @@ Enforced by the `development` ruleset where GitHub allows:
 - Pushing new commits dismisses stale approvals — re-request review.
 - All review threads must be resolved before merge.
 - CODEOWNERS (`@iolite-Team/maintainers`) are auto-requested on every PR.
-- Once CI exists, its checks must pass (added to the ruleset when the
-  first workflow lands — until then, reviewers verify the PR's test evidence).
+- The GitHub Actions test workflow runs on pushes to `main` only; it does
+  not run for pull requests or pushes to `development`. Reviewers verify
+  PR test evidence.
 - Merge = **squash** (rebase also allowed; merge commits are disabled).
   Branch auto-deletes on merge.
 - After merge: confirm the issue auto-closed via `Closes #<id>`. If it
