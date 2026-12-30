@@ -134,6 +134,50 @@ CrowLLM is an OpenAI-compatible gateway: the loop writes a temporary
 then deletes it (and refuses to commit one). Agent output is scrubbed
 of key values before logging.
 
+## Task routing: `activities.ini`
+
+Not every model should do every job. **[activities.ini](activities.ini)**
+assigns providers **per activity**, in fallback order — the first
+available, non-exhausted provider wins; when its tokens run out, the
+next line is tried:
+
+```ini
+[coding]                  ; strong models only — groq deliberately absent
+opencode-openrouter
+kilo-openrouter
+opencode-opencode
+
+[comment_reply]           ; text-only replies: cheap models first
+opencode-groq
+kilo-groq
+opencode-google
+
+[issue_creation]          ; draft issues from rough notes
+opencode-openrouter
+opencode-groq
+```
+
+Activities: `coding` (implement an issue), `repair` (fix failing
+tests), `pr_feedback` (code changes from review), `comment_reply`
+(text answers to questions/comments — **no file edits allowed**, the
+loop discards any), `issue_triage` (drafts the "needs more detail"
+ping; template fallback), `issue_creation` (drafts issues from rough
+notes — try it: `python3 loop.py --draft-issue "add a lexer" --repo iolite [--post]`).
+
+Rules of the format: a line is a built provider name
+(`opencode-groq`, `kilo-openrouter`, …), optionally `= <model-id>` to
+override the model for that activity only, or an alias (`groq`,
+`gemini`, `nvidia`, `crowllm`, …) expanding to matching providers.
+Local `.env` overrides win per activity:
+`LOOP_ACTIVITY_CODING=opencode-openrouter,kilo-openrouter`.
+Exhaustion cooldowns are per provider (shared across activities), and
+`--doctor` prints the resolved route for every activity.
+
+PR feedback is classified before routing: change requests
+(`CHANGES_REQUESTED` or directive language) go to `pr_feedback`
+(strong, code + tests); questions/discussion go to `comment_reply`
+(cheap, text only, posted as the loop's PR reply).
+
 ## Configuration (`LOOP_*` in `.env`)
 
 Org/home: `LOOP_ORG=iolite-Team`, `LOOP_HOME` (default: parent of this
@@ -184,6 +228,7 @@ install.sh               one-script deploy (deps, clone, env, schedule, doctor)
 deploy/                  systemd + cron templates
 tests/test_loop.py       offline tests (fakes + temp git repos, no keys spent)
 .env.example             provider keys + every LOOP_* setting
+activities.ini           per-activity provider routing (fallback order)
 .env                     real keys — gitignored, local only
 runtime/                 state + logs — gitignored
 CONTRIBUTING.md          rules for humans and agents (same on every org repo)

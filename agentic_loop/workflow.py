@@ -22,7 +22,7 @@ from pathlib import Path
 from . import prompts
 from .config import Settings
 from .github import GitHub, sync_repos
-from .providers import Provider, run_provider
+from .providers import Provider, extract_reply_text, providers_for_activity, run_provider
 from .state import State
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
@@ -186,6 +186,20 @@ def scope_for_paths(paths: list[str]) -> str:
     return "core"
 
 
+_CODE_RE = re.compile(
+    r"\b(fix|add|remove|delete|change|implement|update|refactor|rename|move|replace|"
+    r"should|must|needs?\s+to|please|required?|broke|broken|bug|error|fail\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_feedback(feedback: list[str], has_changes_requested: bool) -> str:
+    """Route PR feedback: 'code' (needs strong model) vs 'text' (cheap reply)."""
+    if has_changes_requested:
+        return "code"
+    return "code" if _CODE_RE.search("\n".join(feedback)) else "text"
+
+
 # --------------------------------------------------------------------------
 # Workflow
 # --------------------------------------------------------------------------
@@ -259,14 +273,16 @@ class Workflow:
         self._git(cwd, "push", "-u", "origin", branch)
 
     # -- agent execution -----------------------------------------------------------
-    def _run_agent(self, prompt: str, cwd: Path):
+    def _run_agent(self, prompt: str, cwd: Path, activity: str = "coding"):
         if self.agent_runner is not None:
             return self.agent_runner(prompt, cwd)
         base_env = dict(os.environ)
         base_env.update(self.s.env)
+        chain = providers_for_activity(activity, self.providers, self.s.activity_routes)
+        self.log(f"activity {activity}: chain {[p.name for p in chain]}")
         tried: list[str] = []
         last = None
-        for p in self.providers:
+        for p in chain:
             if not self.state.provider_available(p.name):
                 self.log(f"provider {p.name}: in cooldown, skipping")
                 continue
@@ -283,7 +299,37 @@ class Workflow:
                 self.log(f"provider {p.name} {res.classification} — rotating to next")
             else:
                 self.log(f"provider {p.name} failed ({res.classification}), trying next")
-        raise AllProvidersExhausted(tried or [p.name for p in self.providers])
+        raise AllProvidersExhausted(tried or [p.name for p in chain])
+
+    def _run_text_agent(self, prompt: str, cwd: Path, activity: str) -> str | None:
+        """Run a TEXT-ONLY activity; returns reply text or None.
+
+        Refuses to run on a dirty tree and discards any edits the agent
+        might nevertheless make — text activities must never change code.
+        """
+        if not cwd.exists():
+            return None
+        try:
+            dirty = self._git(cwd, "status", "--porcelain", check=False).strip()
+        except Exception:
+            dirty = "?"
+        if dirty:
+            self.log(f"text activity {activity}: worktree dirty, skipping")
+            return None
+        try:
+            res = self._run_agent(prompt, cwd, activity)
+        except AllProvidersExhausted:
+            self.log(f"text activity {activity}: all providers exhausted")
+            return None
+        if res is None or not getattr(res, "ok", False):
+            return None
+        text = (getattr(res, "text", "") or extract_reply_text(getattr(res, "output_tail", "") or "")).strip()
+        if self._changed_paths(cwd):
+            self.log(f"text activity {activity}: agent edited files — discarding")
+            self._git(cwd, "checkout", "--", ".", check=False)
+            self._git(cwd, "clean", "-fd", check=False)
+            return None
+        return text or None
 
     def _run_tests(self, cmd: list[str] | None, cwd: Path) -> tuple[bool | None, str]:
         if cmd is None:
@@ -297,9 +343,10 @@ class Workflow:
         except subprocess.TimeoutExpired:
             return False, "[loop] test command timed out"
 
-    def _agent_and_test(self, cwd: Path, prompt: str, repair_context: dict) -> dict:
+    def _agent_and_test(self, cwd: Path, prompt: str, repair_context: dict,
+                        activity: str = "coding") -> dict:
         """Run agent, then tests, with repair attempts. Returns outcome dict."""
-        res = self._run_agent(prompt, cwd)
+        res = self._run_agent(prompt, cwd, activity)
         if not res.ok:
             return {"agent_ok": False, "provider": res.provider_name,
                     "classification": getattr(res, "classification", None),
@@ -318,7 +365,7 @@ class Workflow:
             repair = prompts.build_repair_prompt(
                 repair_context["repo"], repair_context["issue"], repair_context["branch"],
                 test_command_str(cmd) or "?", test_output)
-            res2 = self._run_agent(repair, cwd)
+            res2 = self._run_agent(repair, cwd, "repair")
             if not res2.ok:
                 return {"agent_ok": False, "provider": res2.provider_name,
                         "classification": getattr(res2, "classification", None),
@@ -419,7 +466,14 @@ class Workflow:
 
         if score < self.s.min_issue_score:
             author = issue.get("author") or me
-            self.gh.comment_issue(repo, n, prompts.needs_info_comment(author, missing, repo, n))
+            draft = self._run_text_agent(
+                prompts.build_triage_comment_prompt(repo, issue, missing, author),
+                self.s.home / repo_name, "issue_triage")
+            if draft and f"@{author}" in draft and len(draft) <= 3000:
+                comment_body = draft
+            else:
+                comment_body = prompts.needs_info_comment(author, missing, repo, n)
+            self.gh.comment_issue(repo, n, comment_body)
             self.gh.add_labels(repo, n, [self.s.label_needs_info])
             self.gh.remove_label(repo, n, self.s.label_working)
             self.gh.unassign_issue(repo, n)
@@ -444,7 +498,8 @@ class Workflow:
         prompt = prompts.build_coding_prompt(repo, issue, branch, base,
                                              test_command_str(test_cmd), picked["title"])
         outcome = self._agent_and_test(cwd, prompt,
-                                       {"repo": repo, "issue": issue, "branch": branch})
+                                       {"repo": repo, "issue": issue, "branch": branch},
+                                       activity="coding")
         if not outcome["agent_ok"]:
             self.gh.comment_issue(repo, n,
                 f"🤖 Agent run failed via {outcome['provider']} ({outcome.get('classification')}). "
@@ -512,6 +567,21 @@ class Workflow:
             f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
         return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)"
 
+    def draft_issue(self, rough_text: str, repo_name: str) -> tuple[str, str] | None:
+        """Draft a structured issue from a rough note via the issue_creation route.
+
+        Text-only: runs in the repo checkout with the clean-tree/discard
+        guard, so a drafting agent can never modify code.
+        """
+        cwd = self.s.home / repo_name
+        if not cwd.exists():
+            cwd = self.s.repo_root
+        text = self._run_text_agent(
+            prompts.build_issue_draft_prompt(repo_name, rough_text), cwd, "issue_creation")
+        if not text:
+            return None
+        return prompts.parse_issue_draft(text)
+
     # -- PR feedback / merge handling ------------------------------------------------------
     def _handle_pr(self, repo: str, repo_name: str, pr: dict, me: str, dry: bool) -> str | None:
         n = pr["number"]
@@ -544,13 +614,29 @@ class Workflow:
                 return f"[dry-run] {key}: approved — would re-run tests and merge"
             return None
         if feedback:
+            has_changes = any(r["state"] == "CHANGES_REQUESTED" for r in reviews)
+            kind = classify_feedback(feedback, has_changes)
             cwd = self.s.home / repo_name
+            if kind == "text":
+                # Questions/discussion only: cheap text model replies, no code.
+                draft = self._run_text_agent(
+                    prompts.build_comment_reply_prompt(repo, pr, feedback), cwd, "comment_reply")
+                if draft:
+                    body = draft[:4000]
+                    if not body.lstrip().startswith("🤖"):
+                        body = f"🤖 Agentic loop reply:\n\n{body}"
+                    self.gh.comment_pr(repo, n, body)
+                    self.state.mark_comments_seen(key, new_ids)
+                    return f"{key}: replied to {len(feedback)} comment(s) via comment_reply (text only)"
+                return f"{key}: text feedback pending (comment_reply unavailable) — will retry"
+            # Code feedback: strong models only (pr_feedback activity).
             self._checkout_branch(cwd, pr["head_ref"], pr["base_ref"])
             pr_for_prompt = dict(pr, issue_number=issue_number)
             prompt = prompts.build_feedback_prompt(repo, pr_for_prompt, feedback)
             issue_lite = {"number": issue_number, "title": pr["title"]}
             outcome = self._agent_and_test(cwd, prompt,
-                                           {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]})
+                                           {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]},
+                                           activity="pr_feedback")
             all_ids = [f"review-{r['id']}" for r in reviews] + [c["id"] for c in comments]
             self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             if not outcome["agent_ok"] or outcome["tests_ok"] is False:

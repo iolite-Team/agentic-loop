@@ -76,3 +76,68 @@ def kickoff_comment(branch: str, milestone_title: str, test_command: str | None,
     return (f"🤖 Agentic loop picking this up: assigned myself, added to milestone "
             f"`{milestone_title}`, branching `{branch}` off `development`.\n{test}\n"
             f"I'll open a PR with `Closes #{issue_number}` once tests pass.")
+
+
+def build_comment_reply_prompt(repo: str, pr: dict, feedback: list[str]) -> str:
+    joined = "\n\n".join(f"- {f.strip()[:2000]}" for f in feedback)
+    return f"""You are the agentic loop replying to comments on PR #{pr['number']} ("{pr['title']}") in repo {repo}.
+
+TEXT-ONLY TASK: answer the comment(s) below. Do NOT edit any files, do NOT run commands that change anything — your reply text is the entire output.
+
+Comments:
+{joined}
+
+Write a helpful, concise reply in GitHub markdown (max ~1200 chars): answer the question directly, reference specifics from the PR/issue context if you mention any, and if the comment needs a human decision say exactly what decision is needed. Do not claim you changed code. Do not mention being an AI model beyond signing off as the agentic loop if natural."""
+
+
+def build_triage_comment_prompt(repo: str, issue: dict, missing: list[str], author: str) -> str:
+    bullets = "\n".join(f"- {m}" for m in missing)
+    return f"""Write a short GitHub comment (TEXT ONLY, no file edits) to @{author} about issue #{issue['number']} ("{issue['title']}") in repo {repo}, which the agentic loop cannot start on yet.
+
+It must:
+- start with @{author}
+- politely say the loop needs more detail before coding
+- list exactly these missing pieces:
+{bullets}
+- ask them to update the issue with an acceptance-criteria checklist, remove the `agent:needs-info` label or comment that it is ready, and say the loop re-checks every cycle
+
+Max ~900 chars, friendly, no filler. Output ONLY the comment text."""
+
+
+def build_issue_draft_prompt(repo_name: str, rough_text: str) -> str:
+    return f"""Turn the rough task note below into a well-formed GitHub issue for repo `{repo_name}` in the iolite-Team org. TEXT ONLY — output in exactly this format and nothing else:
+
+TITLE: <one-line imperative title, max 80 chars>
+BODY:
+<markdown body with: ## Goal (1-2 sentences), ## Acceptance criteria (- [ ] checklist, concrete, testable), ## Context (only facts given in the note; write "none given" rather than inventing), ## Out of scope (only if the note implies it, else omit)
+
+Rough note:
+---
+{rough_text.strip()[:4000]}
+---"""
+
+
+def parse_issue_draft(text: str) -> tuple[str, str] | None:
+    """Parse TITLE:/BODY: agent output into (title, body)."""
+    if not text or "TITLE:" not in text:
+        return None
+    title = ""
+    body_lines: list[str] = []
+    in_body = False
+    for line in text.splitlines():
+        s = line.strip()
+        if not in_body and s.upper().startswith("TITLE:"):
+            title = s[6:].strip().strip("*_`\"'")
+            continue
+        if s.upper().startswith("BODY:"):
+            in_body = True
+            rest = s[5:].strip()
+            if rest:
+                body_lines.append(rest)
+            continue
+        if in_body:
+            body_lines.append(line)
+    body = "\n".join(body_lines).strip()
+    if not title or len(title) > 120 or len(body) < 20:
+        return None
+    return title, body

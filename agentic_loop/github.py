@@ -86,6 +86,10 @@ class GitHub:
             })
         return sorted(issues, key=lambda i: i["created_at"])
 
+    def create_issue(self, repo: str, title: str, body: str) -> dict:
+        data = self._api_json("POST", f"repos/{repo}/issues", {"title": title, "body": body})
+        return {"number": data.get("number", 0), "url": data.get("html_url", "")}
+
     def patch_issue(self, repo: str, number: int, payload: dict) -> None:
         self._api_json("PATCH", f"repos/{repo}/issues/{number}", payload)
 

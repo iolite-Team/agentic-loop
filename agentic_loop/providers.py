@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .config import Settings
@@ -138,6 +138,7 @@ class AgentResult:
     returncode: int | None
     classification: str | None  # exhausted | dead | error | None
     output_tail: str
+    text: str = ""  # assistant reply text (for text-only activities)
 
 
 def build_providers(settings: Settings, env: dict[str, str],
@@ -187,6 +188,104 @@ def build_providers(settings: Settings, env: dict[str, str],
     order = {name: i for i, name in enumerate(settings.provider_order)}
     providers.sort(key=lambda p: (order.get(p.name, 1000), p.name))
     return providers
+
+
+def extract_reply_text(stdout: str) -> str:
+    """Best-effort extraction of the assistant's reply from agent stdout.
+
+    Handles opencode/kilo JSONL event streams (``type: "text"`` events)
+    and falls back to plain stdout text.
+    """
+    if not stdout:
+        return ""
+    collected: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            t = str(node.get("type", ""))
+            if t in ("reasoning", "thinking"):
+                return
+            if t == "text":
+                for key in ("text", "content"):
+                    v = node.get(key)
+                    if isinstance(v, str) and v.strip():
+                        collected.append(v.strip())
+                        return
+                # text may be nested under "part"
+                part = node.get("part")
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    if part["text"].strip():
+                        collected.append(part["text"].strip())
+                    return
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    saw_json = False
+    for line in stdout.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(s)
+        except ValueError:
+            continue
+        saw_json = True
+        walk(parsed)
+    if saw_json and collected:
+        return "\n".join(collected).strip()
+    lines = [ln.rstrip() for ln in stdout.splitlines()]
+    lines = [ln for ln in lines if ln.strip() and not ln.startswith(("Note:", "<opencode", "<kilo"))]
+    # unwrap a single markdown fence wrapping the whole reply
+    if len(lines) >= 2 and lines[0].strip().startswith("```") and lines[-1].strip() == "```":
+        lines = lines[1:-1]
+    return "\n".join(lines).strip()
+
+
+# --- Per-activity routing -----------------------------------------------------
+
+_PROVIDER_ALIASES = {
+    "gemini": "google",
+}
+
+
+def _expand_token(token: str, providers: list[Provider]) -> list[Provider]:
+    """Resolve an activities.ini token to built providers, in chain order."""
+    by_name = {p.name: p for p in providers}
+    if token in by_name:
+        return [by_name[token]]
+    key = _PROVIDER_ALIASES.get(token.lower(), token.lower())
+    return [p for p in providers if p.name.split("-", 1)[-1] == key]
+
+
+def providers_for_activity(activity: str, providers: list[Provider],
+                           routes: dict[str, list[tuple[str, str]]] | None) -> list[Provider]:
+    """Ordered providers for one activity, with per-activity model overrides.
+
+    Unknown/absent activity routes fall back to the full provider chain.
+    Cooldown state is keyed by base provider name, so exhaustion is
+    shared across activities.
+    """
+    entries = (routes or {}).get(activity)
+    if not entries:
+        return list(providers)
+    out: list[Provider] = []
+    seen: set[tuple[str, str]] = set()
+    for token, model in entries:
+        for p in _expand_token(token, providers):
+            item = p
+            if model:
+                m = model
+                if p.custom_config and not m.startswith("crowllm/"):
+                    m = f"crowllm/{m}"
+                item = replace(p, model=m)
+            key = (item.name, item.model)
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+    return out
 
 
 def _subprocess_runner(cmd, cwd, env, timeout):
@@ -250,4 +349,5 @@ def run_provider(provider: Provider, prompt: str, cwd: Path, base_env: dict,
     secrets = list(provider.inject_values.values())
     return AgentResult(ok=ok, provider_name=provider.name, returncode=rc,
                        classification=None if ok else classification,
-                       output_tail=scrub(combined, secrets)[-4000:])
+                       output_tail=scrub(combined, secrets)[-4000:],
+                       text=scrub(extract_reply_text(out or ""), secrets)[:8000])

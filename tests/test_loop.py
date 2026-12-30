@@ -14,13 +14,15 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agentic_loop.config import Settings, parse_env_text
+from agentic_loop.config import Settings, parse_activities_text, parse_env_text
+from agentic_loop.prompts import parse_issue_draft
 from agentic_loop.providers import (
-    AgentResult, Provider, build_providers, classify_failure, run_provider, scrub,
+    AgentResult, Provider, build_providers, classify_failure, extract_reply_text,
+    providers_for_activity, run_provider, scrub,
 )
 from agentic_loop.state import State
 from agentic_loop.workflow import (
-    Workflow, branch_name, detect_type, discover_test_command,
+    Workflow, branch_name, classify_feedback, detect_type, discover_test_command,
     next_milestone_title, pick_milestone, score_issue,
 )
 import agentic_loop.workflow as workflow_mod
@@ -290,7 +292,8 @@ class TestProviderRotation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "org"
             home.mkdir()
-            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot")
+            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot",
+                                activity_routes={"coding": [("p1", ""), ("p2", "")]})
             state = State(Path(td) / "state.json")
             wf = Workflow(settings, FakeGitHub(), [self._provider("p1"), self._provider("p2")],
                           state, log=lambda *a: None)
@@ -309,7 +312,8 @@ class TestProviderRotation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "org"
             home.mkdir()
-            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot")
+            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot",
+                                activity_routes={"coding": [("p1", "")]})
             wf = Workflow(settings, FakeGitHub(), [self._provider("p1")],
                           State(Path(td) / "state.json"), log=lambda *a: None)
 
@@ -347,7 +351,11 @@ class TestWorkflow(unittest.TestCase):
         called = []
         wf.agent_runner = lambda prompt, cwd: called.append(prompt)
         result = wf.run_cycle()
-        self.assertEqual(called, [])
+        # Agent may only be invoked for cheap TEXT drafting (triage ping),
+        # never for coding this issue.
+        self.assertTrue(called, "triage draft should be attempted")
+        self.assertTrue(all("TEXT ONLY" in p for p in called), called)
+        self.assertFalse(any("TASK — implement" in p for p in called))
         comments = [c[3] for c in gh.calls_of("comment_issue")]
         self.assertTrue(any("@alice" in c and "needs-info" in c or "Missing" in c for c in comments), comments)
         labels = [c for c in gh.calls_of("add_labels")]
@@ -423,6 +431,106 @@ class TestWorkflow(unittest.TestCase):
         self.assertTrue((repo_path / "feedback_fix.txt").exists())
         replies = [c[3] for c in gh.calls_of("comment_pr")]
         self.assertTrue(any("Addressed feedback" in r for r in replies), replies)
+
+
+class TestActivityRouting(unittest.TestCase):
+    def test_parse_activities_text(self):
+        routes = parse_activities_text(
+            "; comment\n[coding]\nopencode-openrouter = custom/model\nkilo-groq\n"
+            "[comment_reply]\nproviders = opencode-groq, kilo-groq\n")
+        self.assertEqual(routes["coding"],
+                         [("opencode-openrouter", "custom/model"), ("kilo-groq", "")])
+        self.assertEqual(routes["comment_reply"],
+                         [("opencode-groq", ""), ("kilo-groq", "")])
+
+    def test_default_routes_keep_groq_out_of_code_activities(self):
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        for act in ("coding", "repair", "pr_feedback"):
+            toks = [t for t, _m in settings.activity_routes[act]]
+            self.assertFalse(any("groq" in t for t in toks), f"{act} must not include groq: {toks}")
+        self.assertEqual(settings.activity_routes["comment_reply"][0][0], "opencode-groq")
+        self.assertEqual(settings.activity_routes["issue_triage"][0][0], "opencode-groq")
+
+    def test_env_override_wins_over_ini(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "activities.ini").write_text("[coding]\nopencode-openrouter\n[comment_reply]\nopencode-groq\n")
+            s = Settings.from_env(root, env={"LOOP_ACTIVITY_CODING": "opencode-groq"})
+            self.assertEqual(s.activity_routes["coding"], [("opencode-groq", "")])
+            self.assertEqual(s.activity_routes["comment_reply"], [("opencode-groq", "")])
+
+    def test_providers_for_activity_alias_and_model_override(self):
+        def prov(name, model="m/default"):
+            return Provider(name=name, cli="opencode", cli_path="/fake/x", model=model)
+        providers = [prov("opencode-openrouter"), prov("opencode-groq"),
+                     prov("kilo-groq"), prov("opencode-google")]
+        routes = {"coding": [("opencode-openrouter", "custom/model"), ("groq", "")],
+                  "comment_reply": [("groq", "")]}
+        coding = providers_for_activity("coding", providers, routes)
+        self.assertEqual([p.name for p in coding],
+                         ["opencode-openrouter", "opencode-groq", "kilo-groq"])
+        self.assertEqual(coding[0].model, "custom/model")
+        reply = providers_for_activity("comment_reply", providers, routes)
+        self.assertEqual([p.name for p in reply], ["opencode-groq", "kilo-groq"])
+        # unknown activity -> full chain fallback
+        self.assertEqual(len(providers_for_activity("nope", providers, routes)), 4)
+
+    def test_extract_reply_text(self):
+        self.assertEqual(extract_reply_text("hello\nworld\n"), "hello\nworld")
+        jsonl = ('{"type":"reasoning","part":{"text":"secret thought"}}\n'
+                 '{"type":"text","part":{"text":"the answer"}}\n')
+        self.assertEqual(extract_reply_text(jsonl), "the answer")
+        self.assertEqual(extract_reply_text(""), "")
+
+    def test_classify_feedback(self):
+        self.assertEqual(classify_feedback(["Why did you choose this file?"], False), "text")
+        self.assertEqual(classify_feedback(["Could you explain the naming choice?"], False), "text")
+        self.assertEqual(classify_feedback(["Please fix the null check in parser"], False), "code")
+        self.assertEqual(classify_feedback(["Why did you choose this file?"], True), "code")
+
+    def test_parse_issue_draft(self):
+        parsed = parse_issue_draft(
+            "TITLE: Add lexer tokens\nBODY:\n## Goal\nTokenize .iol files.\n\n## Acceptance criteria\n- [ ] scanner\n")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], "Add lexer tokens")
+        self.assertIn("Acceptance", parsed[1])
+        self.assertIsNone(parse_issue_draft("no markers here at all, just prose"))
+
+
+class TestCommentReplyWorkflow(unittest.TestCase):
+    def test_question_feedback_gets_text_reply_no_code(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 103, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "", "issue_number": 103,
+        }]
+        gh.reviews[("iolite-Team/testrepo", 103)] = [
+            {"id": "r2", "author": "maintainer", "state": "COMMENTED",
+             "body": "Why did you pick this file for the state logic?"}]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"), log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+
+        def runner(prompt, cwd):
+            self.assertIn("TEXT-ONLY TASK", prompt)
+            return SimpleNamespace(ok=True, provider_name="opencode-groq", classification=None,
+                                   returncode=0, output_tail="",
+                                   text="Because keeping state in one file makes the PR easier to review.")
+        wf.agent_runner = runner
+        result = wf.run_cycle()
+        replies = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("easier to review" in r for r in replies), replies)
+        self.assertEqual(wf.pushed, [])
+        self.assertEqual(gh.calls_of("merge_pr"), [])
+        self.assertFalse((repo_path / "feedback_fix.txt").exists())
+        self.assertTrue(any("comment_reply" in a for a in result["actions"]))
 
 
 if __name__ == "__main__":

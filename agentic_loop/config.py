@@ -53,6 +53,103 @@ def _bool(env: dict, key: str, default: bool) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on")
 
 
+# --- Per-activity provider routing -------------------------------------------
+# Each activity lists providers in fallback order: the first available,
+# non-exhausted provider wins; on quota/auth failure the next is tried.
+# Weak models (e.g. groq) are deliberately only in text activities.
+ACTIVITY_NAMES = ("coding", "repair", "pr_feedback", "comment_reply",
+                  "issue_triage", "issue_creation")
+
+DEFAULT_ACTIVITIES_TEXT = """\
+; Agentic loop — per-activity provider routing.
+; One section per activity. Lines are providers in FALLBACK ORDER:
+; the first available, non-exhausted provider is used; if its tokens
+; run out (or it errors), the next line is tried, and so on.
+; A line is a built provider name, optionally "= <model-id>" to
+; override the model for this activity only. Aliases work too:
+; groq, openrouter, google/gemini, nvidia, crowllm.
+; Weak/cheap models are listed ONLY under text activities below —
+; never under coding, repair, or pr_feedback.
+
+[coding]
+; Implementing an issue from scratch. Strong models only.
+opencode-openrouter
+kilo-openrouter
+opencode-opencode
+opencode-crowllm
+opencode-nvidia
+opencode-google
+
+[repair]
+; Fixing failing tests in code the loop just wrote. Strong models only.
+opencode-openrouter
+kilo-openrouter
+opencode-opencode
+opencode-crowllm
+kilo-google
+opencode-nvidia
+
+[pr_feedback]
+; Addressing review feedback that requires CODE changes. Strong only.
+opencode-openrouter
+kilo-openrouter
+opencode-opencode
+opencode-crowllm
+opencode-nvidia
+opencode-google
+
+[comment_reply]
+; Replying to comments/questions with TEXT only (no code edits).
+; This is where the cheap models live.
+opencode-groq
+kilo-groq
+opencode-google
+opencode-openrouter
+
+[issue_triage]
+; Drafting "needs more detail" pings and other triage text. Cheap first.
+opencode-groq
+kilo-groq
+opencode-google
+
+[issue_creation]
+; Drafting new issues (title/body) from a rough task note. Text task:
+; best available first, cheap fallbacks after.
+opencode-openrouter
+opencode-groq
+kilo-groq
+opencode-google
+"""
+
+
+def parse_activities_text(text: str) -> dict[str, list[tuple[str, str]]]:
+    """Parse activities.ini into {activity: [(provider_token, model_override)]}."""
+    routes: dict[str, list[tuple[str, str]]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip().lower()
+            routes.setdefault(current, [])
+            continue
+        if current is None:
+            continue
+        if line.lower().startswith("providers"):
+            _, _, rest = line.partition("=")
+            for tok in rest.split(","):
+                tok = tok.strip()
+                if tok:
+                    routes[current].append((tok, ""))
+            continue
+        token, _, model = line.partition("=")
+        token = token.strip()
+        if token:
+            routes[current].append((token, model.strip()))
+    return routes
+
+
 DEFAULT_PROVIDER_ORDER = [
     "opencode-openrouter",
     "kilo-openrouter",
@@ -88,6 +185,9 @@ class Settings:
     label_needs_info: str = "agent:needs-info"
     provider_order: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDER_ORDER))
     models: dict[str, str] = field(default_factory=dict)
+    activities_file: Path | None = None
+    activity_routes: dict[str, list[tuple[str, str]]] = field(
+        default_factory=lambda: parse_activities_text(DEFAULT_ACTIVITIES_TEXT))
 
     @property
     def runtime_dir(self) -> Path:
@@ -121,6 +221,25 @@ class Settings:
             v = merged.get(f"LOOP_MODEL_{name}", "").strip()
             if v:
                 models[name] = v
+        # Activity routes: activities.ini (or LOOP_ACTIVITIES_FILE), then
+        # LOOP_ACTIVITY_<NAME>=provider1,provider2 env overrides win.
+        ini_raw = merged.get("LOOP_ACTIVITIES_FILE", "").strip()
+        if ini_raw:
+            ini_path = Path(ini_raw).expanduser()
+            if not ini_path.is_absolute():
+                ini_path = repo_root / ini_path
+        else:
+            ini_path = repo_root / "activities.ini"
+        if ini_path.exists():
+            routes = parse_activities_text(ini_path.read_text(encoding="utf-8", errors="replace"))
+            activities_file: Path | None = ini_path
+        else:
+            routes = parse_activities_text(DEFAULT_ACTIVITIES_TEXT)
+            activities_file = None
+        for act in ACTIVITY_NAMES:
+            override = merged.get(f"LOOP_ACTIVITY_{act.upper()}", "").strip()
+            if override:
+                routes[act] = [(tok.strip(), "") for tok in override.split(",") if tok.strip()]
         return cls(
             repo_root=repo_root,
             env=merged,
@@ -139,4 +258,6 @@ class Settings:
             min_issue_score=_int(merged, "LOOP_MIN_ISSUE_SCORE", 4),
             provider_order=order,
             models=models,
+            activities_file=activities_file,
+            activity_routes=routes,
         )

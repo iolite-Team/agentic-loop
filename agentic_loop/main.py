@@ -9,9 +9,9 @@ import sys
 import time
 from pathlib import Path
 
-from .config import Settings
+from .config import ACTIVITY_NAMES, Settings
 from .github import GitHub
-from .providers import _SPECS, build_providers
+from .providers import _SPECS, build_providers, providers_for_activity
 from .state import State
 from .workflow import Workflow
 
@@ -68,6 +68,19 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
           + (f" ({len([p for p in settings.home.iterdir() if p.is_dir()])} repo dirs)" if settings.home.exists() else " — install.sh clones repos here"))
     tools = [t for t in ("flock", "crontab", "systemctl") if shutil.which(t)]
     check("scheduler tools", len(tools) > 0, ", ".join(tools) or "none of flock/crontab/systemctl found", critical=False)
+    # Per-activity routing (activities.ini / LOOP_ACTIVITY_* overrides)
+    for act in ACTIVITY_NAMES:
+        routed = providers_for_activity(act, providers, settings.activity_routes)
+        check(f"activity[{act}]", len(routed) > 0,
+              " → ".join(f"{p.name}({p.model})" for p in routed) if routed else "NO provider available",
+              critical=(act == "coding"))
+    known_names = {p.name for p in providers}
+    known_suffixes = {p.name.split("-", 1)[-1] for p in providers} | {"gemini"}
+    unknown = sorted({tok for entries in settings.activity_routes.values() for tok, _m in entries
+                      if tok not in known_names and tok.lower() not in known_suffixes})
+    check("activity routes valid", not unknown,
+          f"unknown provider tokens: {', '.join(unknown)}" if unknown else "all tokens resolve to built providers",
+          critical=False)
     check("merge mode", settings.merge_mode in ("approved", "admin-bypass"),
           f"{settings.merge_mode}" + (" ⚠️ solo mode: loop merges its own PRs after green tests" if settings.merge_mode == "admin-bypass" else " (merge only after a reviewer approves)"),
           critical=False)
@@ -103,6 +116,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
     parser.add_argument("--repo", help="limit to one repo name in the org")
     parser.add_argument("--issue", type=int, help="force a specific issue number")
+    parser.add_argument("--draft-issue", metavar="TEXT",
+                        help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
+    parser.add_argument("--post", action="store_true",
+                        help="with --draft-issue: actually create the issue in --repo (default iolite)")
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -115,6 +132,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.doctor:
         return doctor(settings, env, gh, providers)
+
+    if args.draft_issue:
+        repo_name = args.repo or "iolite"
+        parsed = wf.draft_issue(args.draft_issue, repo_name)
+        if not parsed:
+            log.error("could not draft an issue (issue_creation providers unavailable or unparsable output)")
+            return 1
+        title, body = parsed
+        log.info("draft issue for %s/%s:\nTITLE: %s\nBODY:\n%s",
+                 settings.org, repo_name, title, body)
+        if args.post:
+            created = gh.create_issue(f"{settings.org}/{repo_name}", title, body)
+            log.info("created: %s", created["url"])
+            return 0 if created["number"] else 1
+        log.info("not posted — rerun with --post to create it")
+        return 0
 
     if args.daemon and not args.dry_run:
         log.info("agentic-loop daemon started (org=%s home=%s providers=%d merge_mode=%s)",
