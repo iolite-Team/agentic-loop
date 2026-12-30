@@ -18,7 +18,7 @@ from agentic_loop.config import Settings, parse_activities_text, parse_env_text
 from agentic_loop.prompts import parse_issue_draft
 from agentic_loop.providers import (
     AgentResult, Provider, build_providers, classify_failure, extract_reply_text,
-    providers_for_activity, run_provider, scrub,
+    providers_for_activity, resolve_crowllm_model, run_provider, scrub,
 )
 from agentic_loop.state import State
 import agentic_loop.github as gh_mod
@@ -253,6 +253,40 @@ class TestConfigAndProviders(unittest.TestCase):
         self.assertIn("--standalone", cmd)
         self.assertIn("--auto", cmd)
 
+    def test_resolve_crowllm_prefers_free(self):
+        ids = ["claude-sonnet-4-6", "nemotron-3.5-super-vl-120b-a12b:free",
+               "deepseek-v4-flash-0731:free"]
+        self.assertEqual(
+            resolve_crowllm_model("https://x/v1", fetcher=lambda b: ids),
+            "nemotron-3.5-super-vl-120b-a12b:free")
+        # no free shelf -> paid hints
+        self.assertEqual(
+            resolve_crowllm_model("https://x/v1",
+                                  fetcher=lambda b: ["gpt-5", "claude-sonnet-4-6"]),
+            "claude-sonnet-4-6")
+
+    def test_kilo_gateway_needs_no_env_key(self):
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        providers = build_providers(
+            settings, {},
+            which=lambda c: "/fake/kilo" if c == "kilo" else None,
+            prober=lambda cli, path: "")
+        self.assertEqual([p.name for p in providers], ["kilo-gateway"])
+        self.assertEqual(providers[0].model, "kilo/~recursive/flint-latest:free")
+
+    def test_build_providers_crowllm_free_model(self):
+        env = {"crowllm": "sk-crow-x"}
+        settings = Settings(repo_root=Path("/tmp"), env=env)
+        providers = build_providers(
+            settings, env,
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "--standalone",
+            crowllm_fetcher=lambda b: [{"id": "claude-sonnet-4-6"},
+                                        {"id": "nemotron-3.5-super-vl-120b-a12b:free"}])
+        by_name = {p.name: p for p in providers}
+        self.assertEqual(by_name["opencode-crowllm"].model,
+                         "crowllm/nemotron-3.5-super-vl-120b-a12b:free")
+
     def test_build_providers_skips_missing_keys_and_clis(self):
         env = {"GROQ_API_KEY": "gsk-x"}
         settings = Settings(repo_root=Path("/tmp"), env=env)
@@ -270,6 +304,9 @@ class TestConfigAndProviders(unittest.TestCase):
         self.assertEqual(classify_failure("Request too large ... tokens per minute (TPM): Limit 8000"),
                          "exhausted")
         self.assertEqual(classify_failure("Free usage limit reached"), "exhausted")
+        self.assertEqual(classify_failure(
+            'Error: Payment Required: {"message":"Add credits to continue, or switch to a free model",'
+            '"balance":0},"error_type":"usage_limit_exceeded"'), "exhausted")
         self.assertEqual(classify_failure("401 Unauthorized: invalid api key"), "dead")
         self.assertEqual(classify_failure("Error: This API key is not valid."), "dead")
         self.assertEqual(classify_failure("Model unavailable: openrouter/auto"), "dead")

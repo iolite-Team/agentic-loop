@@ -152,17 +152,19 @@ def parse_activities_text(text: str) -> dict[str, list[tuple[str, str]]]:
     return routes
 
 
-# Verified working 2026-12-30 (see README provider-health notes):
-# nvidia, google, groq, zen-free first; openrouter/crowllm keys currently
-# dead (kept last so they auto-reactivate when topped up / replaced).
+# Verified 2026-12-30 (see README provider-health notes): crowllm's free
+# Nemotron shelf works with the operator key; nvidia/google are free-tier
+# with rate limits; groq only fits small (text) prompts; kilo gateway works
+# on its :free model after `kilo auth login`; openrouter key is at $0.
 DEFAULT_PROVIDER_ORDER = [
+    "opencode-crowllm",
     "opencode-nvidia",
     "opencode-google",
+    "kilo-google",
+    "kilo-gateway",
     "opencode-groq",
     "opencode-opencode",
-    "kilo-google",
     "opencode-openrouter",
-    "opencode-crowllm",
 ]
 
 

@@ -39,6 +39,26 @@ It installs missing `git`/`gh`/OpenCode/Kilo where it can (brew/apt/npm/
 official OpenCode installer), creates `.env` from `.env.example`,
 installs the schedule, and ends with `doctor`.
 
+## Installing & logging in (each machine)
+
+The loop drives two agent CLIs plus GitHub; set them up once per machine:
+
+| Tool | Install | Login / keys |
+| --- | --- | --- |
+| `git` | distro package | — |
+| `gh` | https://cli.github.com/ | `gh auth login` as an org member; then `gh auth refresh -s repo,read:org,workflow,admin:org` (org/repo settings + Actions need `admin:org`) |
+| opencode | `curl -fsSL https://opencode.ai/install \| bash` (or `npm i -g opencode-ai`) | **no login needed** — reads provider keys from `.env`/environment |
+| kilo | `npm i -g @kilocode/cli` | `kilo auth login` for gateway models (paid models need credits; the `:free` model works on $0). Built-in `google/…` uses `GOOGLE_GENERATIVE_AI_API_KEY` from `.env` |
+
+Provider keys all live in the one `.env` (see [`.env.example`](.env.example)):
+`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`,
+`buildNvidia` (NVIDIA NIM key), `crowllm` (CrowLLM gateway key — free-tier
+keys get the `:free` model shelf automatically). Verify everything with:
+
+```sh
+python3 loop.py --doctor   # lists the resolved chain per activity, flags dead keys
+```
+
 ## Run it manually
 
 ```sh
@@ -143,20 +163,23 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 
 | Provider | CLI | Key in `.env` | Model (override via `LOOP_MODEL_*`) | Health 2026-12-30 |
 | --- | --- | --- | --- | --- |
-| `opencode-nvidia` | opencode | `buildNvidia` → `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | ✅ working |
-| `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ✅ working |
-| `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ✅ working |
-| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ free-tier limit, resets daily |
+| `opencode-crowllm` | opencode | `crowllm` | auto-resolved **`:free`** catalogue model (Nemotron-3.5-Super-VL) | ✅ working (free-tier key; paid models rejected) |
+| `opencode-nvidia` | opencode | `buildNvidia` → `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | ⚠️ free endpoints, rate-limited (auto-cools) |
+| `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ⚠️ free-tier TPM (transient, auto-cools) |
 | `kilo-google` | kilo | `GEMINI_API_KEY` → `GOOGLE_GENERATIVE_AI_API_KEY` | `google/gemini-3.5-flash-lite` (kilo built-in) | ✅ working |
+| `kilo-gateway` | kilo | — (needs `kilo auth login`) | `kilo/~recursive/flint-latest:free` | ✅ working on `:free` only ($0 balance) |
+| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ daily free limit (resets daily) |
+| `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ⚠️ 8k TPM: text activities only, never coding |
 | `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
-| `opencode-crowllm` | opencode | `crowllm` | auto-resolved catalogue model (custom provider) | ❌ key invalid (auto-cools; reactivates on replacement) |
 
 Known dead ends (verified, so the chain skips them fast): kilo gateway
-models need interactive `kilo auth login`; kilo's custom-provider schema
-is broken ("Model not found" despite registering); groq via kilo hits
-the free-tier 8k-TPM wall (agent prompts are ~14k tokens) — groq works
-through opencode's custom provider instead. Google retired
-`gemini-2.5-flash` for new users; groq retired
+**paid** models need credits — only its `:free` model works on a $0
+balance; kilo's custom-provider schema is broken ("Model not found"
+despite registering); groq's free tier (8k TPM) can't fit coding
+prompts (~20k tokens with tools) but fits small text-reply prompts;
+CrowLLM rejects paid models with "API key is not valid" on a free-tier
+key — the loop therefore resolves a `:free` model for it. Google
+retired `gemini-2.5-flash` for new users; groq retired
 `llama-3.3-70b-versatile` — the defaults above are the live ids.
 
 Commands used (probed against `--help` at build time):
@@ -227,15 +250,29 @@ Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
 `LOOP_MERGE_MODE=approved`, `LOOP_CRON_INTERVAL_MINUTES=15`.
 Full annotated list: [`.env.example`](.env.example).
 
-## Scheduling
+## Scheduling & running persistently
+
+Recommended for a machine that should just keep working (survives
+reboots, restarts on failure):
+
+```sh
+./install.sh --schedule systemd-daemon
+```
+
+- watch it: `journalctl --user -u agentic-loop-daemon -f` and
+  `tail -f runtime/logs/agentic-loop.log`
+- stop it: `systemctl --user disable --now agentic-loop-daemon.service`
+- **run exactly ONE instance per machine** — a second daemon would
+  double-run cycles. `install.sh` stops existing units before enabling
+  new ones; if you ran `python3 loop.py --daemon` manually, kill it first.
+
+Alternatives:
 
 - **cron** (default): `*/15 * * * *` one cycle, `flock`-guarded against
   overlap. Remove: `crontab -e`, delete the `# >>> iolite agentic-loop` block.
 - **systemd timer**: oneshot service every N minutes (`Persistent=true`
   catches up missed runs). Disable: `systemctl --user disable --now agentic-loop.timer`.
-- **systemd daemon**: continuous `--daemon` service with restart-on-failure;
-  exhaustion backoff happens inside the loop. Disable:
-  `systemctl --user disable --now agentic-loop-daemon.service`.
+- **manual**: `python3 loop.py --daemon` (dies with the terminal/session).
 
 Templates live in [`deploy/`](deploy/); `install.sh` renders real paths.
 

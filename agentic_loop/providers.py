@@ -23,7 +23,7 @@ EXHAUSTION_RE = re.compile(
     r"rate.?limit|too many requests|\b429\b|quota|insufficient (credit|balance|funds|tokens?)|"
     r"exceeded your current quota|billing|payment required|\b402\b|free (usage )?limit|"
     r"usage limit|limit exceeded|tokens? exhausted|no credits?|out of (credits|tokens|quota)|"
-    r"tokens per minute|\btpm\b",
+    r"tokens per minute|\btpm\b|usage_limit|payment required|credits required|add credits",
     re.IGNORECASE,
 )
 DEAD_RE = re.compile(
@@ -68,8 +68,18 @@ def _fetch_crowllm_models(base_url: str) -> list[str]:
     return [str(m.get("id")) for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
 
 
+_CROWLLM_FREE_HINTS = ("nemotron-3.5-super-vl", "deepseek", "nemotron-3-ultra",
+                       "kimi", "glm", "qwen")
+_CROWLLM_PAID_HINTS = ("claude-sonnet", "gpt-5", "gemini", "deepseek", "llama", "qwen", "kimi")
+
+
 def resolve_crowllm_model(base_url: str, fetcher=None) -> str:
-    """Pick a sensible chat model id from CrowLLM's anonymous catalogue."""
+    """Pick a sensible chat model id from CrowLLM's catalogue.
+
+    Free models first: operator keys are typically free-tier, and paid
+    models come back as "This API key is not valid" (verified 2026-12-30
+    — the key itself is fine for the `:free` shelf).
+    """
     try:
         raw = (fetcher or _fetch_crowllm_models)(base_url)
         ids = [str(x.get("id")) if isinstance(x, dict) else str(x) for x in raw if x]
@@ -77,12 +87,13 @@ def resolve_crowllm_model(base_url: str, fetcher=None) -> str:
         return ""
     if not ids:
         return ""
-    hints = ("claude-sonnet", "gpt-5", "gemini", "deepseek", "llama", "qwen", "kimi")
+    free = [i for i in ids if i.lower().endswith(":free")]
+    pool, hints = (free, _CROWLLM_FREE_HINTS) if free else (ids, _CROWLLM_PAID_HINTS)
     for hint in hints:
-        for mid in ids:
+        for mid in pool:
             if hint in mid.lower():
                 return mid
-    return ids[0]
+    return pool[0]
 
 
 # name, cli, source key in .env, env vars to inject {target: source_key},
@@ -123,6 +134,10 @@ _SPECS = [
      {"GEMINI_API_KEY": "GEMINI_API_KEY", "GOOGLE_API_KEY": "GEMINI_API_KEY",
       "GOOGLE_GENERATIVE_AI_API_KEY": "GEMINI_API_KEY"}, "GOOGLE",
      f"google/{_GOOGLE_MODEL}", None),
+    # Kilo's own gateway: needs `kilo auth login`, no .env key. Paid models
+    # need credits; on a $0 balance only the :free model works (verified).
+    ("kilo-gateway", "kilo", "", {}, "KILO_GATEWAY",
+     "kilo/~recursive/flint-latest:free", None),
     # Key currently exhausted ($0 per-key limit) — kept for when it's topped up.
     ("opencode-openrouter", "opencode", "OPENROUTER_API_KEY",
      {"OPENROUTER_API_KEY": "OPENROUTER_API_KEY"}, "OPENROUTER",
@@ -194,9 +209,8 @@ def build_providers(settings: Settings, env: dict[str, str],
     for name, cli, key_source, inject, model_key, default_model, custom in _SPECS:
         if cli not in cli_paths:
             continue
-        secret = env.get(key_source, "").strip()
-        if not secret:
-            continue
+        if key_source and not env.get(key_source, "").strip():
+            continue  # key-backed provider without its key
         custom = dict(custom) if custom else None
         model = settings.models.get(model_key, "") or default_model
         if custom and not model:

@@ -53,7 +53,7 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
     check("agent provider chain", len(providers) > 0,
           f"{len(providers)} providers: " + ", ".join(f"{p.name} ({p.model})" for p in providers) if providers
           else "none — check .env keys + CLIs above")
-    key_sources = sorted({spec[2] for spec in _SPECS})
+    key_sources = sorted({spec[2] for spec in _SPECS if spec[2]})
     missing = [k for k in key_sources if not env.get(k, "").strip()]
     present = [k for k in key_sources if env.get(k, "").strip()]
     check("provider API keys in .env", len(present) > 0,
