@@ -1130,5 +1130,50 @@ class TestMoveOn(unittest.TestCase):
         self.assertFalse(any("moving on" in a and "#10" in a for a in result["actions"]))
 
 
+class TestOnItDedupe(unittest.TestCase):
+    def test_no_duplicate_on_it_when_github_already_has_it(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        # State is fresh (no on_it_commented), but GitHub already shows the
+        # on-it comment (e.g. posted by another instance).
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "900", "author": "loop-bot", "body": "On it!",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        wf.run_cycle()
+        on_it_comments = [c for c in gh.calls_of("comment_issue") if c[3] == "On it!"]
+        self.assertEqual(len(on_it_comments), 0, on_it_comments)
+        self.assertTrue(wf.state.issue_record(f"{repo}#42").get("on_it_commented"))
+        # Work still proceeded (PR opened), proving only the comment was deduped.
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_on_it_posted_when_not_present(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        gh.issue_comments_map[(repo, 42)] = []  # nothing posted yet
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        wf.run_cycle()
+        on_it_comments = [c for c in gh.calls_of("comment_issue") if c[3] == "On it!"]
+        self.assertEqual(len(on_it_comments), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

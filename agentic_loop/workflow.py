@@ -765,6 +765,20 @@ class Workflow:
             return issue
         return None
 
+    def _on_it_already_posted(self, repo: str, n: int, me: str, on_it: str) -> bool:
+        """True if we already posted this exact on-it comment on GitHub.
+
+        Guards against duplicate "On it!" comments when local state drifts
+        (e.g. a second loop instance elsewhere processed the issue first).
+        """
+        try:
+            comments = self.gh.issue_comments(repo, n)
+        except Exception:
+            return False
+        target = (on_it or "").strip()
+        return any(c.get("author") == me and (c.get("body") or "").strip() == target
+                   for c in comments)
+
     # -- deferral -------------------------------------------------------------------
     def _process_defer_commands(self, repo: str, me: str, dry: bool) -> list[str]:
         """Handle /defer and /undefer commands in issue comments (agents & humans)."""
@@ -860,8 +874,13 @@ class Workflow:
                 self.s.messages, "kickoff", "on_it", "On it!",
                 issue=f"#{n}", title=issue.get("title", ""), branch=branch,
                 milestone=milestone_title, author=issue.get("author") or me, repo=repo)
-            self.gh.comment_issue(repo, n, on_it)
-            self.state.record_issue(key, on_it_commented=True)
+            if self._on_it_already_posted(repo, n, me, on_it):
+                # GitHub-side dedupe: another instance (or an earlier run with
+                # drifted state) already posted it — don't double-comment.
+                self.state.record_issue(key, on_it_commented=True)
+            else:
+                self.gh.comment_issue(repo, n, on_it)
+                self.state.record_issue(key, on_it_commented=True)
         ensure_priority_labels(self.gh, repo)
         self.gh.ensure_label(repo, self.s.label_working, "5319e7", "Agentic loop is working on this")
         self.gh.ensure_label(repo, self.s.label_needs_info, "d93f0b", "Agentic loop needs more detail from a human")
