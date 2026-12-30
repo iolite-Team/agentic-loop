@@ -1,0 +1,9 @@
+[Unit]
+Description=iolite-Team agentic loop (one cycle)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_DIR__
+ExecStart=__PYTHON__ __REPO_DIR__/loop.py --once

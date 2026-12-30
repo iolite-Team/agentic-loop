@@ -1,0 +1,5 @@
+# Example cron line (install.sh generates this with real paths — prefer it).
+# One cycle every 15 minutes, flock-guarded so runs never overlap.
+# >>> iolite agentic-loop (managed by install.sh) >>>
+*/15 * * * * cd /home/you/iolite-Team/agentic-loop && flock -n /home/you/iolite-Team/agentic-loop/runtime/loop.lock /usr/bin/python3 /home/you/iolite-Team/agentic-loop/loop.py --once >> /home/you/iolite-Team/agentic-loop/runtime/logs/cron.log 2>&1
+# <<< iolite agentic-loop <<<

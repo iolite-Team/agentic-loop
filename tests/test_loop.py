@@ -1,0 +1,429 @@
+"""Offline tests for the agentic loop. No network, no API keys spent.
+
+Run: python3 -m unittest discover -s tests -v
+"""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agentic_loop.config import Settings, parse_env_text
+from agentic_loop.providers import (
+    AgentResult, Provider, build_providers, classify_failure, run_provider, scrub,
+)
+from agentic_loop.state import State
+from agentic_loop.workflow import (
+    Workflow, branch_name, detect_type, discover_test_command,
+    next_milestone_title, pick_milestone, score_issue,
+)
+import agentic_loop.workflow as workflow_mod
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+class FakeGitHub:
+    def __init__(self, org="iolite-Team"):
+        self.org = org
+        self.repos = ["testrepo"]
+        self.issues: dict[str, list[dict]] = {}
+        self.milestones: dict[str, list[dict]] = {}
+        self.prs: dict[str, list[dict]] = {}
+        self.reviews: dict[tuple, list[dict]] = {}
+        self.comments: dict[tuple, list[dict]] = {}
+        self.calls: list[tuple] = []
+        self.next_pr = 100
+
+    def current_user(self):
+        return "loop-bot"
+
+    def org_repos(self):
+        return list(self.repos)
+
+    def repo_default_branch(self, repo):
+        return "development"
+
+    def latest_tag(self, repo):
+        return ""
+
+    def clone_repo(self, name, dest):
+        dest.mkdir(parents=True, exist_ok=True)
+
+    def list_open_issues(self, repo):
+        return [dict(i) for i in self.issues.get(repo, [])]
+
+    def list_open_milestones(self, repo):
+        return list(self.milestones.get(repo, []))
+
+    def create_milestone(self, repo, title, due_on):
+        m = {"number": 77, "title": title, "due_on": due_on}
+        self.milestones.setdefault(repo, []).append(m)
+        self.calls.append(("create_milestone", repo, title))
+        return m
+
+    def set_issue_milestone(self, repo, number, milestone_number):
+        self.calls.append(("set_milestone", repo, number, milestone_number))
+
+    def assign_issue(self, repo, number, user):
+        self.calls.append(("assign", repo, number, user))
+        for i in self.issues.get(repo, []):
+            if i["number"] == number:
+                i["assignees"] = [user]
+
+    def unassign_issue(self, repo, number):
+        self.calls.append(("unassign", repo, number))
+        for i in self.issues.get(repo, []):
+            if i["number"] == number:
+                i["assignees"] = []
+
+    def ensure_label(self, repo, name, color="5319e7", description="Agentic loop"):
+        self.calls.append(("ensure_label", repo, name))
+
+    def _issue(self, repo, number):
+        return next(i for i in self.issues[repo] if i["number"] == number)
+
+    def add_labels(self, repo, number, labels):
+        self.calls.append(("add_labels", repo, number, tuple(labels)))
+        cur = self._issue(repo, number)["labels"]
+        for l in labels:
+            if l not in cur:
+                cur.append(l)
+
+    def remove_label(self, repo, number, label):
+        self.calls.append(("remove_label", repo, number, label))
+        cur = self._issue(repo, number)["labels"]
+        if label in cur:
+            cur.remove(label)
+
+    def comment_issue(self, repo, number, body):
+        self.calls.append(("comment_issue", repo, number, body))
+
+    def comment_pr(self, repo, number, body):
+        self.calls.append(("comment_pr", repo, number, body))
+        self.comments.setdefault((repo, number), []).append(
+            {"id": f"loop-{len(self.comments.get((repo, number), []))}", "author": "loop-bot", "body": body})
+
+    def list_open_prs(self, repo):
+        return list(self.prs.get(repo, []))
+
+    def pr_reviews(self, repo, number):
+        return list(self.reviews.get((repo, number), []))
+
+    def pr_comments(self, repo, number):
+        return [c for c in self.comments.get((repo, number), []) if c["author"] != "loop-bot"]
+
+    def create_pr(self, repo, title, body, head, base, draft=False, cwd=None, reviewers=None):
+        self.next_pr += 1
+        self.calls.append(("create_pr", repo, title, head, base, draft, tuple(reviewers or [])))
+        return {"number": self.next_pr, "url": f"https://example.test/{repo}/pull/{self.next_pr}"}
+
+    def request_reviewers(self, repo, number, teams):
+        self.calls.append(("request_reviewers", repo, number, tuple(teams)))
+
+    def merge_pr(self, repo, number, cwd=None):
+        self.calls.append(("merge_pr", repo, number))
+
+    def calls_of(self, kind):
+        return [c for c in self.calls if c[0] == kind]
+
+
+def make_issue(number=42, title="Add counter widget", body=None, labels=None, author="alice"):
+    body = body if body is not None else (
+        "The counter widget should live in the ui module and persist its value.\n\n"
+        "Acceptance criteria:\n- [ ] widget renders current count\n- [ ] button increments\n\n"
+        "Context: see `src/ui.py` and related issue #7 for patterns."
+    )
+    return {"number": number, "title": title, "body": body, "author": author,
+            "labels": labels or [], "assignees": [], "milestone": None,
+            "created_at": "2026-01-01T00:00:00Z", "html_url": ""}
+
+
+def fake_agent(prompt, cwd):
+    cwd = Path(cwd)
+    if "tests FAIL" in prompt:  # repair run
+        (cwd / "feature.txt").write_text("fixed\n")
+    elif "left feedback that must be addressed" in prompt:  # PR feedback run
+        (cwd / "feedback_fix.txt").write_text("addressed\n")
+    else:  # initial coding run: write broken code + a real test expecting fixed
+        (cwd / "feature.txt").write_text("broken\n")
+        tests = cwd / "tests"
+        tests.mkdir(exist_ok=True)
+        (tests / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertEqual(Path('feature.txt').read_text(), 'fixed\\n')\n")
+    return SimpleNamespace(ok=True, provider_name="fake-opencode", classification=None,
+                           returncode=0, output_tail="fake agent ran")
+
+
+def git(cwd, *args):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def make_temp_repo(home: Path) -> Path:
+    repo = home / "testrepo"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-b", "development")
+    git(repo, "config", "user.name", "Tester")
+    git(repo, "config", "user.email", "tester@example.test")
+    (repo / "README.md").write_text("seed\n")
+    (repo / "Makefile").write_text("test:\n\tpython3 -m unittest discover -s tests -v\n")
+    tests = repo / "tests"
+    tests.mkdir()
+    (tests / "test_seed.py").write_text("import unittest\nclass S(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "seed")
+    return repo
+
+
+# ---------------------------------------------------------------------------
+# Unit tests
+# ---------------------------------------------------------------------------
+
+class TestConfigAndProviders(unittest.TestCase):
+    def test_parse_env_text(self):
+        env = parse_env_text('# c\nexport A=1\nB="two"\nC=\nA=last\nbadline\n')
+        self.assertEqual(env, {"A": "last", "B": "two", "C": ""})
+
+    def test_build_providers_filters_and_orders(self):
+        env = {"OPENROUTER_API_KEY": "sk-or-x", "GROQ_API_KEY": "gsk-x",
+               "GEMINI_API_KEY": "gem-x", "OPENCODE_API_KEY": "oc-x",
+               "buildNvidia": "nvapi-x", "crowllm": "sk-crow-x"}
+        settings = Settings(repo_root=Path("/tmp"), env=env)
+        providers = build_providers(
+            settings, env,
+            which=lambda c: f"/fake/{c}",
+            prober=lambda cli, path: "--standalone --auto",
+            crowllm_fetcher=lambda base: [{"id": "some-model"}],
+        )
+        names = [p.name for p in providers]
+        self.assertIn("opencode-openrouter", names)
+        self.assertIn("opencode-nvidia", names)
+        self.assertLess(names.index("opencode-openrouter"), names.index("opencode-groq"))
+        by_name = {p.name: p for p in providers}
+        self.assertEqual(by_name["opencode-nvidia"].inject_values["NVIDIA_API_KEY"], "nvapi-x")
+        self.assertEqual(by_name["opencode-crowllm"].model, "crowllm/some-model")
+        self.assertTrue(by_name["opencode-openrouter"].supports_standalone)
+        cmd = by_name["opencode-openrouter"].command("hi")
+        self.assertIn("--standalone", cmd)
+        self.assertIn("--auto", cmd)
+
+    def test_build_providers_skips_missing_keys_and_clis(self):
+        env = {"GROQ_API_KEY": "gsk-x"}
+        settings = Settings(repo_root=Path("/tmp"), env=env)
+        providers = build_providers(
+            settings, env,
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        self.assertEqual([p.name for p in providers], ["opencode-groq"])
+
+    def test_classify_and_scrub(self):
+        self.assertEqual(classify_failure("Error 429: rate limit exceeded"), "exhausted")
+        self.assertEqual(classify_failure("insufficient credit balance"), "exhausted")
+        self.assertEqual(classify_failure("401 Unauthorized: invalid api key"), "dead")
+        self.assertIsNone(classify_failure("all tests passed"))
+        self.assertEqual(scrub("key is sekret123 ok", ["sekret123"]), "key is *** ok")
+
+    def test_run_provider_exhaustion(self):
+        p = Provider(name="opencode-x", cli="opencode", cli_path="/fake/opencode",
+                     model="m/x", inject_values={"K": "sekret123"})
+        res = run_provider(p, "hi", Path("/tmp"), {}, 60,
+                           runner=lambda cmd, cwd, env, t: (1, "429 quota exceeded sekret123", ""))
+        self.assertFalse(res.ok)
+        self.assertEqual(res.classification, "exhausted")
+        self.assertNotIn("sekret123", res.output_tail)
+
+
+class TestPureHelpers(unittest.TestCase):
+    def test_score_issue(self):
+        good = make_issue()
+        score, missing = score_issue(good)
+        self.assertGreaterEqual(score, 4, missing)
+        bad = make_issue(title="fix", body="fix it")
+        score, missing = score_issue(bad)
+        self.assertLess(score, 4)
+        self.assertTrue(missing)
+
+    def test_branch_and_type(self):
+        self.assertEqual(detect_type(make_issue(labels=["bug"])), "fix")
+        self.assertEqual(detect_type(make_issue(title="docs: update readme")), "docs")
+        self.assertTrue(branch_name(make_issue()).startswith("feat/42-add-counter-widget"))
+
+    def test_milestone_helpers(self):
+        self.assertEqual(next_milestone_title(""), "v0.1.0")
+        self.assertEqual(next_milestone_title("v1.2.3"), "v1.2.4")
+        ms = [{"number": 3, "title": "b", "due_on": "2026-05-01T00:00:00Z"},
+              {"number": 2, "title": "a", "due_on": "2026-01-01T00:00:00Z"}]
+        self.assertEqual(pick_milestone(ms)["title"], "a")
+        self.assertIsNone(pick_milestone([]))
+
+    def test_discover_test_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            self.assertIsNone(discover_test_command(p))
+            (p / "Makefile").write_text("test:\n\ttrue\n")
+            self.assertEqual(discover_test_command(p), ["make", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"}}))
+            self.assertEqual(discover_test_command(p), ["npm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "tests").mkdir()
+            self.assertIn("unittest", " ".join(discover_test_command(p)))
+
+
+class TestProviderRotation(unittest.TestCase):
+    def _provider(self, name):
+        return Provider(name=name, cli="opencode", cli_path="/fake/opencode", model="m/x")
+
+    def test_rotation_marks_exhausted_and_succeeds_on_next(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "org"
+            home.mkdir()
+            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot")
+            state = State(Path(td) / "state.json")
+            wf = Workflow(settings, FakeGitHub(), [self._provider("p1"), self._provider("p2")],
+                          state, log=lambda *a: None)
+
+            def fake_run(provider, prompt, cwd, env, timeout):
+                if provider.name == "p1":
+                    return AgentResult(False, "p1", 1, "exhausted", "429 rate limit")
+                return AgentResult(True, "p2", 0, None, "done")
+
+            with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
+                res = wf._run_agent("prompt", home)
+            self.assertEqual(res.provider_name, "p2")
+            self.assertFalse(state.provider_available("p1"))
+
+    def test_all_exhausted_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "org"
+            home.mkdir()
+            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot")
+            wf = Workflow(settings, FakeGitHub(), [self._provider("p1")],
+                          State(Path(td) / "state.json"), log=lambda *a: None)
+
+            def fake_run(provider, prompt, cwd, env, timeout):
+                return AgentResult(False, "p1", 1, "exhausted", "quota")
+
+            with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
+                with self.assertRaises(workflow_mod.AllProvidersExhausted):
+                    wf._run_agent("prompt", home)
+
+
+# ---------------------------------------------------------------------------
+# Workflow integration tests (temp git repo, fake GitHub + agent)
+# ---------------------------------------------------------------------------
+
+class TestWorkflow(unittest.TestCase):
+    def _setup(self, merge_mode="approved"):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", merge_mode=merge_mode)
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed: list[str] = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_insufficient_issue_pings_author_and_skips_agent(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        called = []
+        wf.agent_runner = lambda prompt, cwd: called.append(prompt)
+        result = wf.run_cycle()
+        self.assertEqual(called, [])
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("@alice" in c and "needs-info" in c or "Missing" in c for c in comments), comments)
+        labels = [c for c in gh.calls_of("add_labels")]
+        self.assertTrue(any("agent:needs-info" in str(c) for c in labels))
+        self.assertTrue(result["actions"])
+
+    def test_coding_happy_path_repairs_then_opens_pr(self):
+        wf, gh, repo_path, _s = self._setup()
+        result = wf.run_cycle()
+        pr_calls = gh.calls_of("create_pr")
+        self.assertEqual(len(pr_calls), 1, gh.calls)
+        _kind, _repo, title, head, base, draft, _reviewers = pr_calls[0]
+        self.assertFalse(draft)  # tests passed after repair -> ready PR
+        self.assertIn("(#42)", title)
+        self.assertEqual(base, "development")
+        self.assertTrue(head.startswith("feat/42-"))
+        # agent really wrote broken code, test failed, repair fixed it, all committed on branch
+        log = subprocess.run(["git", "log", "--oneline", head], cwd=repo_path,
+                             capture_output=True, text=True).stdout
+        self.assertIn("(#42)", log)
+        content = subprocess.run(["git", "show", f"{head}:feature.txt"], cwd=repo_path,
+                                 capture_output=True, text=True).stdout
+        self.assertEqual(content, "fixed\n")
+        self.assertEqual(gh.calls_of("merge_pr"), [])  # approved mode: no self-merge
+        self.assertTrue(any("PR opened" in c[3] for c in gh.calls_of("comment_issue")))
+        self.assertFalse(result["exhausted"])
+
+    def test_admin_bypass_merges_after_green_tests(self):
+        wf, gh, _repo, _s = self._setup(merge_mode="admin-bypass")
+        wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("merge_pr")), 1)
+
+    def test_approved_pr_merges(self):
+        wf, gh, repo_path, _s = self._setup()
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("fixed\n")
+        (repo_path / "tests" / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertEqual(Path('feature.txt').read_text(), 'fixed\\n')\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: work")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 101, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "", "issue_number": 101,
+        }]
+        gh.reviews[("iolite-Team/testrepo", 101)] = [
+            {"id": "r1", "author": "maintainer", "state": "APPROVED", "body": "lgtm"}]
+        gh.issues["iolite-Team/testrepo"] = []  # no new issue work; PR merge path only
+        wf.state.data["prs"] = {"iolite-Team/testrepo#101": {"issue_number": 42, "branch": head}}
+        wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("merge_pr")), 1)
+
+    def test_feedback_triggers_agent_fix_and_reply(self):
+        wf, gh, repo_path, _s = self._setup()
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("fixed\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: work")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 102, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "", "issue_number": 102,
+        }]
+        gh.reviews[("iolite-Team/testrepo", 102)] = [
+            {"id": "r9", "author": "maintainer", "state": "CHANGES_REQUESTED",
+             "body": "please add the missing guard"}]
+        gh.issues["iolite-Team/testrepo"] = []
+        wf.state.data["prs"] = {"iolite-Team/testrepo#102": {"issue_number": 42, "branch": head}}
+        wf.run_cycle()
+        self.assertTrue((repo_path / "feedback_fix.txt").exists())
+        replies = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("Addressed feedback" in r for r in replies), replies)
+
+
+if __name__ == "__main__":
+    unittest.main()

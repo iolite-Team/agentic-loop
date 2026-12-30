@@ -1,0 +1,589 @@
+"""The agentic loop cycle.
+
+sync all org repos → handle feedback on loop PRs → pick an issue from
+any repo → milestone → assign self → sufficiency check (ping author if
+too vague) → agent codes (+ writes tests) → tests must pass → commit,
+push, PR → merge gate (approved, or explicit admin-bypass mode).
+
+GitHub and the agent runner are injected, so the whole cycle is
+unit-testable offline with fakes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+from . import prompts
+from .config import Settings
+from .github import GitHub, sync_repos
+from .providers import Provider, run_provider
+from .state import State
+
+BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
+
+
+class WorkflowError(RuntimeError):
+    pass
+
+
+class AllProvidersExhausted(RuntimeError):
+    def __init__(self, tried: list[str]):
+        super().__init__(f"all agent providers exhausted: {', '.join(tried) or 'none available'}")
+        self.tried = tried
+
+
+# --------------------------------------------------------------------------
+# Pure helpers (unit-tested)
+# --------------------------------------------------------------------------
+
+def slugify(title: str, max_len: int = 40) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    slug = slug[:max_len].rstrip("-")
+    return slug or "task"
+
+
+def detect_type(issue: dict) -> str:
+    labels = {str(l).lower() for l in issue.get("labels", [])}
+    if labels & {"bug", "fix"}:
+        return "fix"
+    if labels & {"documentation", "docs"}:
+        return "docs"
+    if labels & {"chore"}:
+        return "chore"
+    if labels & {"enhancement", "feature", "feat"}:
+        return "feat"
+    m = re.match(r"\s*\[?(feat|fix|docs|chore|agent|refactor)\s*(?:\]|:)", issue.get("title", ""), re.I)
+    if m:
+        t = m.group(1).lower()
+        return "fix" if t == "bug" else t
+    if re.match(r"\s*\[?(bug|fix)\b", issue.get("title", ""), re.I):
+        return "fix"
+    return "feat"
+
+
+def branch_name(issue: dict) -> str:
+    return f"{detect_type(issue)}/{issue['number']}-{slugify(issue.get('title', 'task'))}"
+
+
+def clean_title(title: str, max_len: int = 60) -> str:
+    t = re.sub(r"^\s*\[?(feat|fix|bug|docs|chore|agent|refactor)\s*(?:\]|:)\s*", "", title, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip().rstrip(".")
+    return t[:max_len].strip() or "task"
+
+
+def score_issue(issue: dict) -> tuple[int, list[str]]:
+    """Rate how codable an issue is. Returns (score, missing-detail list)."""
+    body = (issue.get("body") or "").strip()
+    title = issue.get("title", "")
+    low = body.lower()
+    score = 0
+    missing: list[str] = []
+    if len(body) >= 200:
+        score += 2
+    elif len(body) >= 80:
+        score += 1
+    else:
+        missing.append(f"issue body is only {len(body)} chars — add context (what, where, why)")
+    if "- [ ]" in body or "- [x]" in body:
+        score += 3
+    else:
+        missing.append("no acceptance-criteria checklist (`- [ ]` items)")
+    if "acceptance" in low or "criteria" in low or "expected" in low:
+        score += 1
+    if re.search(r"https?://|#\d+|`[^`]+`|\b[\w./-]+\.(py|ts|js|md|rs|go|json|toml)\b", body):
+        score += 1
+    else:
+        missing.append("no links, file references, or related issues for context")
+    if len(title) >= 15:
+        score += 1
+    else:
+        missing.append("title is too vague — say what should exist")
+    if re.search(r"\b(tbd|todo|lorem|placeholder|asdf)\b", low):
+        score -= 3
+        missing.append("body contains TBD/placeholder text instead of detail")
+    is_bug = detect_type(issue) == "fix"
+    if is_bug:
+        if ("repro" in low or "steps" in low) and "expected" in low:
+            score += 2
+        else:
+            missing.append("bug report lacks reproduction steps / expected behaviour")
+    return score, missing
+
+
+def pick_milestone(milestones: list[dict]) -> dict | None:
+    if not milestones:
+        return None
+    return sorted(milestones, key=lambda m: (m.get("due_on") is None, m.get("due_on") or "", m["number"]))[0]
+
+
+def next_milestone_title(latest_tag: str) -> str:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", latest_tag or "")
+    if m:
+        return f"v{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3)) + 1}"
+    return "v0.1.0"
+
+
+def milestone_due_iso(today: date) -> str:
+    return f"{(today + timedelta(days=14)).isoformat()}T23:59:59Z"
+
+
+def discover_test_command(path: Path) -> list[str] | None:
+    makefile = path / "Makefile"
+    if makefile.exists() and re.search(r"^test\s*:", makefile.read_text(errors="replace"), re.M):
+        return ["make", "test"]
+    pkg = path / "package.json"
+    if pkg.exists():
+        try:
+            scripts = json.loads(pkg.read_text(errors="replace")).get("scripts", {})
+        except ValueError:
+            scripts = {}
+        if isinstance(scripts, dict) and scripts.get("test"):
+            return ["npm", "test"]
+    if (path / "go.mod").exists():
+        return ["go", "test", "./..."]
+    if (path / "Cargo.toml").exists():
+        return ["cargo", "test"]
+    if any((path / n).exists() for n in ("pytest.ini", "pyproject.toml", "setup.cfg")) and \
+            (path / "tests").exists():
+        return [sys.executable, "-m", "pytest", "-q"]
+    if (path / "tests").is_dir():
+        return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+    if (path / "run_tests.sh").exists():
+        return ["./run_tests.sh"]
+    return None
+
+
+def test_command_str(cmd: list[str] | None) -> str | None:
+    return shlex.join(cmd) if cmd else None
+
+
+def only_docs_changed(paths: list[str]) -> bool:
+    if not paths:
+        return False
+    doc_suffixes = (".md", ".rst", ".txt")
+    for p in paths:
+        if p.startswith("docs/") or p.endswith(doc_suffixes) or Path(p).name == "LICENSE":
+            continue
+        return False
+    return True
+
+
+def scope_for_paths(paths: list[str]) -> str:
+    for p in paths:
+        part = Path(p).parts[0] if Path(p).parts else ""
+        if part in ("docs", "tests"):
+            return part
+        if part == ".github":
+            return "workflow"
+        if re.fullmatch(r"[a-z][a-z0-9-]{1,19}", part or ""):
+            return part
+    return "core"
+
+
+# --------------------------------------------------------------------------
+# Workflow
+# --------------------------------------------------------------------------
+
+class Workflow:
+    def __init__(self, settings: Settings, gh: GitHub, providers: list[Provider],
+                 state: State, agent_runner=None, test_runner=None, log=print):
+        self.s = settings
+        self.gh = gh
+        self.providers = providers
+        self.state = state
+        self.agent_runner = agent_runner  # callable(prompt, cwd) -> result w/ .ok/.provider_name
+        self.test_runner = test_runner    # callable(cmd, cwd) -> (ok, output)
+        self.log = log
+
+    # -- git helpers -----------------------------------------------------------
+    def _git(self, cwd: Path, *args: str, check: bool = True) -> str:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+        out = (r.stdout or "") + (r.stderr or "")
+        if check and r.returncode != 0:
+            raise WorkflowError(f"git {' '.join(args[:3])} failed in {cwd}: {out.strip()[-500:]}")
+        return r.stdout or ""
+
+    def _changed_paths(self, cwd: Path) -> list[str]:
+        out = self._git(cwd, "status", "--porcelain")
+        paths = []
+        for line in out.splitlines():
+            p = line[3:].strip().strip('"')
+            if " -> " in p:
+                p = p.split(" -> ")[-1]
+            if p:
+                paths.append(p)
+        return paths
+
+    def _checkout_branch(self, cwd: Path, branch: str, base: str) -> None:
+        self._git(cwd, "fetch", "origin", check=False)
+        exists = self._git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}", check=False)
+        if exists.strip():
+            self._git(cwd, "checkout", branch)
+        else:
+            if self._git(cwd, "rev-parse", "--verify", f"origin/{base}", check=False).strip():
+                self._git(cwd, "checkout", "-b", branch, f"origin/{base}")
+            else:
+                self._git(cwd, "checkout", "-b", branch)
+
+    def _commit_all(self, cwd: Path, message: str) -> str | None:
+        # Drop a leftover loop-generated CrowLLM provider config (untracked
+        # opencode.json containing our crowllm provider) before committing.
+        cfg = cwd / "opencode.json"
+        if cfg.exists() and not self._git(cwd, "ls-files", "--", "opencode.json", check=False).strip():
+            try:
+                if '"crowllm"' in cfg.read_text(encoding="utf-8", errors="replace"):
+                    cfg.unlink()
+            except OSError:
+                pass
+        changed = self._changed_paths(cwd)
+        for p in changed:
+            if Path(p).name == ".env" or (p.endswith(".env") and not p.endswith(".env.example")):
+                raise WorkflowError(f"refusing to commit env file: {p}")
+        if not changed:
+            return None
+        self._git(cwd, "add", "-A")
+        staged = self._git(cwd, "diff", "--cached", "--name-only")
+        if ".env" in [ln.strip() for ln in staged.splitlines()]:
+            self._git(cwd, "reset", check=False)
+            raise WorkflowError("refusing to commit .env")
+        self._git(cwd, "commit", "-m", message)
+        return self._git(cwd, "rev-parse", "--short", "HEAD").strip()
+
+    def push_branch(self, cwd: Path, branch: str) -> None:
+        self._git(cwd, "push", "-u", "origin", branch)
+
+    # -- agent execution -----------------------------------------------------------
+    def _run_agent(self, prompt: str, cwd: Path):
+        if self.agent_runner is not None:
+            return self.agent_runner(prompt, cwd)
+        base_env = dict(os.environ)
+        base_env.update(self.s.env)
+        tried: list[str] = []
+        last = None
+        for p in self.providers:
+            if not self.state.provider_available(p.name):
+                self.log(f"provider {p.name}: in cooldown, skipping")
+                continue
+            self.log(f"agent run via {p.name} (model {p.model}) in {cwd}")
+            res = run_provider(p, prompt, cwd, base_env, self.s.agent_timeout_seconds)
+            last = res
+            if res.ok:
+                return res
+            tried.append(p.name)
+            if res.classification in ("exhausted", "dead"):
+                self.state.mark_provider_exhausted(
+                    p.name, self.s.provider_cooldown_seconds,
+                    f"{res.classification}: {res.output_tail[-160:]}")
+                self.log(f"provider {p.name} {res.classification} — rotating to next")
+            else:
+                self.log(f"provider {p.name} failed ({res.classification}), trying next")
+        raise AllProvidersExhausted(tried or [p.name for p in self.providers])
+
+    def _run_tests(self, cmd: list[str] | None, cwd: Path) -> tuple[bool | None, str]:
+        if cmd is None:
+            return None, "no test command discovered"
+        if self.test_runner is not None:
+            return self.test_runner(cmd, cwd)
+        try:
+            r = subprocess.run(cmd, cwd=cwd, timeout=self.s.test_timeout_seconds,
+                               capture_output=True, text=True)
+            return r.returncode == 0, ((r.stdout or "") + (r.stderr or ""))[-3000:]
+        except subprocess.TimeoutExpired:
+            return False, "[loop] test command timed out"
+
+    def _agent_and_test(self, cwd: Path, prompt: str, repair_context: dict) -> dict:
+        """Run agent, then tests, with repair attempts. Returns outcome dict."""
+        res = self._run_agent(prompt, cwd)
+        if not res.ok:
+            return {"agent_ok": False, "provider": res.provider_name,
+                    "classification": getattr(res, "classification", None),
+                    "tests_ok": None, "test_cmd": None, "test_output": res.output_tail,
+                    "changed": self._changed_paths(cwd)}
+        tests_ok: bool | None = None
+        test_output = ""
+        cmd = discover_test_command(cwd)
+        for attempt in range(self.s.max_repair_attempts + 1):
+            tests_ok, test_output = self._run_tests(cmd, cwd)
+            if tests_ok is not False:
+                break
+            if attempt >= self.s.max_repair_attempts:
+                break
+            self.log(f"tests failed (attempt {attempt + 1}); asking agent to repair")
+            repair = prompts.build_repair_prompt(
+                repair_context["repo"], repair_context["issue"], repair_context["branch"],
+                test_command_str(cmd) or "?", test_output)
+            res2 = self._run_agent(repair, cwd)
+            if not res2.ok:
+                return {"agent_ok": False, "provider": res2.provider_name,
+                        "classification": getattr(res2, "classification", None),
+                        "tests_ok": False, "test_cmd": cmd,
+                        "test_output": test_output + "\n[repair agent failed]",
+                        "changed": self._changed_paths(cwd)}
+            res = res2
+        return {"agent_ok": True, "provider": res.provider_name, "classification": None,
+                "tests_ok": tests_ok, "test_cmd": cmd, "test_output": test_output,
+                "changed": self._changed_paths(cwd)}
+
+    # -- main cycle ------------------------------------------------------------------
+    def run_cycle(self, only_repo: str | None = None, only_issue: int | None = None,
+                  dry_run: bool = False) -> dict:
+        actions: list[str] = []
+        me = self.s.operator
+        if not me:
+            try:
+                me = self.gh.current_user()
+            except Exception:
+                me = "loop-bot"
+        names = [only_repo] if only_repo else self.gh.org_repos()
+        actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)
+        try:
+            for name in names:
+                full = f"{self.s.org}/{name}"
+                for pr in self.gh.list_open_prs(full):
+                    if pr["author"] != me:
+                        continue
+                    if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
+                        continue
+                    act = self._handle_pr(full, name, pr, me, dry_run)
+                    if act:
+                        actions.append(act)
+            processed = 0
+            for name in names:
+                if processed >= self.s.max_issues_per_cycle:
+                    break
+                full = f"{self.s.org}/{name}"
+                issue = self._pick_issue(full, me, only_issue)
+                if issue is None:
+                    continue
+                act = self._process_issue(full, name, issue, me, dry_run)
+                if act:
+                    actions.append(act)
+                    processed += 1
+        except AllProvidersExhausted as e:
+            actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
+            return {"actions": actions, "exhausted": True, "me": me}
+        return {"actions": actions, "exhausted": False, "me": me}
+
+    def _pick_issue(self, repo: str, me: str, only_issue: int | None) -> dict | None:
+        issues = self.gh.list_open_issues(repo)
+        if only_issue is not None:
+            return next((i for i in issues if i["number"] == only_issue), None)
+
+        def sort_key(i: dict):
+            mine = 0 if me in i.get("assignees", []) else 1
+            return (mine, i.get("created_at", ""))
+
+        for issue in sorted(issues, key=sort_key):
+            labels = set(issue.get("labels", []))
+            if self.s.label_needs_info in labels:
+                continue  # waiting on a human after our ping
+            if self.s.label_working in labels and me not in issue.get("assignees", []):
+                continue  # someone else's agent is on it
+            assignees = issue.get("assignees", [])
+            if assignees and me not in assignees:
+                continue  # assigned to a human/other
+            rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
+            if rec.get("pr_opened"):
+                continue  # handled by PR-feedback path
+            return issue
+        return None
+
+    # -- issue processing ---------------------------------------------------------------
+    def _process_issue(self, repo: str, repo_name: str, issue: dict, me: str, dry: bool) -> str:
+        n = issue["number"]
+        key = f"{repo}#{n}"
+        branch = branch_name(issue)
+        # milestone: earliest open, else create next version milestone
+        milestones = self.gh.list_open_milestones(repo)
+        picked = pick_milestone(milestones)
+        score, missing = score_issue(issue)
+        if dry:
+            ms = picked["title"] if picked else next_milestone_title(self.gh.latest_tag(repo))
+            return (f"[dry-run] {key} '{issue['title']}' score={score} milestone={ms} "
+                    f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}")
+        if picked is None:
+            picked = self.gh.create_milestone(repo, next_milestone_title(self.gh.latest_tag(repo)),
+                                              milestone_due_iso(date.today()))
+        self.gh.ensure_label(repo, self.s.label_working, "5319e7", "Agentic loop is working on this")
+        self.gh.ensure_label(repo, self.s.label_needs_info, "d93f0b", "Agentic loop needs more detail from a human")
+        self.gh.set_issue_milestone(repo, n, picked["number"])
+        self.gh.assign_issue(repo, n, me)
+        self.gh.add_labels(repo, n, [self.s.label_working])
+        self.state.record_issue(key, branch=branch, milestone=picked["title"], score=score)
+
+        if score < self.s.min_issue_score:
+            author = issue.get("author") or me
+            self.gh.comment_issue(repo, n, prompts.needs_info_comment(author, missing, repo, n))
+            self.gh.add_labels(repo, n, [self.s.label_needs_info])
+            self.gh.remove_label(repo, n, self.s.label_working)
+            self.gh.unassign_issue(repo, n)
+            self.state.record_issue(key, needs_info=True, pinged_author=author)
+            return f"{key}: insufficient detail (score {score}) — pinged @{author}, labelled {self.s.label_needs_info}"
+
+        cwd = self.s.home / repo_name
+        if not cwd.exists():
+            return f"{key}: ERROR checkout missing at {cwd} (sync failed?)"
+        base = self.s.default_branch
+        try:
+            base = self.gh.repo_default_branch(repo) or base
+        except Exception:
+            pass
+        rec = self.state.issue_record(key)
+        if not rec.get("kicked"):
+            test_cmd = discover_test_command(cwd)
+            self.gh.comment_issue(repo, n, prompts.kickoff_comment(branch, picked["title"], test_command_str(test_cmd), n))
+            self.state.record_issue(key, kicked=True)
+        self._checkout_branch(cwd, branch, base)
+        test_cmd = discover_test_command(cwd)
+        prompt = prompts.build_coding_prompt(repo, issue, branch, base,
+                                             test_command_str(test_cmd), picked["title"])
+        outcome = self._agent_and_test(cwd, prompt,
+                                       {"repo": repo, "issue": issue, "branch": branch})
+        if not outcome["agent_ok"]:
+            self.gh.comment_issue(repo, n,
+                f"🤖 Agent run failed via {outcome['provider']} ({outcome.get('classification')}). "
+                f"Details are in the loop log. I removed myself; a later cycle may retry.")
+            self.gh.remove_label(repo, n, self.s.label_working)
+            self.gh.unassign_issue(repo, n)
+            return f"{key}: agent failed via {outcome['provider']} ({outcome.get('classification')})"
+
+        changed = outcome["changed"]
+        if not changed:
+            self.gh.comment_issue(repo, n,
+                "🤖 Agent finished but made no changes (it judged the issue unimplementable as written). "
+                "Please add detail, then remove `agent:needs-info`... actually just comment `/loop retry` — "
+                "or update the issue and I'll re-check next cycle.")
+            self.gh.add_labels(repo, n, [self.s.label_needs_info])
+            self.gh.remove_label(repo, n, self.s.label_working)
+            return f"{key}: agent made no changes — flagged needs-info"
+
+        docs_only = only_docs_changed(changed)
+        blocked = None
+        if self.s.require_tests and not docs_only:
+            if outcome["test_cmd"] is None:
+                blocked = "no test harness exists and none was left passing (agent must bootstrap tests/)"
+            elif outcome["tests_ok"] is False:
+                blocked = "tests are failing"
+        scope = scope_for_paths(changed)
+        title = f"{detect_type(issue)}({scope}): {clean_title(issue['title'])} (#{n})"
+        sha = self._commit_all(cwd, title)
+        self.push_branch(cwd, branch)
+        test_evidence = test_command_str(outcome["test_cmd"]) or "none discovered"
+        test_result = "PASS" if outcome["tests_ok"] else ("FAIL" if outcome["tests_ok"] is False else "waived (docs-only / no harness)")
+        pr_body = (
+            f"Closes #{n}\n\n## What changed / why\n\n"
+            f"Implements {repo}#{n} ({picked['title']}): {issue['title']}\n\n"
+            f"🤖 Agent: {outcome['provider']} · Operator: @{me}\n\n"
+            f"## Test evidence\n\n```\n{test_evidence} -> {test_result}\n{outcome['test_output'][-1500:]}\n```\n"
+        )
+        if blocked:
+            pr_body += f"\n⚠️ **Draft — not mergeable:** {blocked}. Tests must pass first (see CONTRIBUTING §5/§6).\n"
+        pr = self.gh.create_pr(repo, title, pr_body, branch, base,
+                               draft=blocked is not None, cwd=cwd,
+                               reviewers=[f"{self.s.org}/maintainers"])
+        self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr["url"])
+        self.state.data.setdefault("prs", {})[f"{repo}#{pr['number']}"] = {"issue_number": n, "branch": branch}
+        self.state.save()
+        self.gh.comment_issue(repo, n,
+            f"🤖 PR opened: {pr['url']} (commit {sha or '?'}, tests: {test_result})"
+            + (f" — **draft, blocked: {blocked}**" if blocked else ""))
+        if blocked:
+            self.gh.add_labels(repo, n, [self.s.label_needs_info])
+            self.gh.remove_label(repo, n, self.s.label_working)
+            return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})"
+        if self.s.merge_mode == "admin-bypass":
+            try:
+                self.gh.merge_pr(repo, pr["number"], cwd=cwd)
+                self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr['url']}")
+                return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)"
+            except Exception as e:
+                self.gh.comment_pr(repo, pr["number"],
+                    f"🤖 Merge failed ({e}); @{self.s.org}/maintainers please review/merge manually.")
+                return f"{key}: PR #{pr['number']} open, merge failed — maintainer action needed"
+        # approved mode: a later cycle merges once a reviewer approves
+        self.gh.comment_pr(repo, pr["number"],
+            f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
+            f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
+        return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)"
+
+    # -- PR feedback / merge handling ------------------------------------------------------
+    def _handle_pr(self, repo: str, repo_name: str, pr: dict, me: str, dry: bool) -> str | None:
+        n = pr["number"]
+        key = f"{repo}#{n}"
+        tracked = self.state.data.get("prs", {}).get(key, {})
+        issue_number = tracked.get("issue_number", pr["number"])
+        reviews = self.gh.pr_reviews(repo, n)
+        comments = self.gh.pr_comments(repo, n)
+        seen = self.state.seen_comments(key)
+        feedback: list[str] = []
+        new_ids: list[str] = []
+        for r in reviews:
+            rid = f"review-{r['id']}"
+            if r["author"] == me or rid in seen:
+                continue
+            if r["state"] in ("CHANGES_REQUESTED", "COMMENTED") and r["body"].strip():
+                feedback.append(f"Review by @{r['author']} ({r['state']}): {r['body']}")
+                new_ids.append(rid)
+        for c in comments:
+            if c["author"] == me or c["id"] in seen:
+                continue
+            if c["body"].strip():
+                feedback.append(f"Comment by @{c['author']}: {c['body']}")
+                new_ids.append(c["id"])
+        approved = any(r["state"] == "APPROVED" and r["author"] != me for r in reviews)
+        if dry:
+            if feedback:
+                return f"[dry-run] {key}: would address {len(feedback)} new feedback item(s)"
+            if approved:
+                return f"[dry-run] {key}: approved — would re-run tests and merge"
+            return None
+        if feedback:
+            cwd = self.s.home / repo_name
+            self._checkout_branch(cwd, pr["head_ref"], pr["base_ref"])
+            pr_for_prompt = dict(pr, issue_number=issue_number)
+            prompt = prompts.build_feedback_prompt(repo, pr_for_prompt, feedback)
+            issue_lite = {"number": issue_number, "title": pr["title"]}
+            outcome = self._agent_and_test(cwd, prompt,
+                                           {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]})
+            all_ids = [f"review-{r['id']}" for r in reviews] + [c["id"] for c in comments]
+            self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
+            if not outcome["agent_ok"] or outcome["tests_ok"] is False:
+                self.gh.comment_pr(repo, n,
+                    f"🤖 I saw the feedback but couldn't get a passing fix "
+                    f"(agent: {outcome.get('provider')}, tests_ok={outcome.get('tests_ok')}). "
+                    f"Maintainer help needed.")
+                return f"{key}: feedback seen, agent could not address it"
+            btype = pr["head_ref"].split("/")[0]
+            sha = self._commit_all(cwd, f"{btype}(review): address PR feedback (#{issue_number})")
+            if sha:
+                self.push_branch(cwd, pr["head_ref"])
+            test_cmd = test_command_str(outcome["test_cmd"]) or "none (docs-only)"
+            self.gh.comment_pr(repo, n,
+                f"🤖 Addressed feedback in {sha or '(no new commit)'}; tests: `{test_cmd}` -> {outcome['tests_ok']}. "
+                f"Re-review requested.")
+            self.gh.request_reviewers(repo, n, [f"{self.s.org}/maintainers", f"{self.s.org}/reviewers"])
+            return f"{key}: addressed {len(feedback)} feedback item(s), pushed {sha or 'no-change'}"
+        if approved:
+            cwd = self.s.home / repo_name
+            self._checkout_branch(cwd, pr["head_ref"], pr["base_ref"])
+            cmd = discover_test_command(cwd)
+            changed = self._changed_paths(cwd)
+            ok, out = self._run_tests(cmd, cwd)
+            docs_only = only_docs_changed(changed) if changed else False
+            passed = (ok is True) or (ok is None and (docs_only or not self.s.require_tests))
+            if not passed:
+                self.gh.comment_pr(repo, n,
+                    f"🤖 Approved, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
+                return f"{key}: approved but tests failing — not merging"
+            self.gh.merge_pr(repo, n, cwd=cwd)
+            self.gh.comment_issue(repo, issue_number,
+                                  f"🤖 PR #{n} approved + tests passed — merged (squash).")
+            self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n)
+            return f"{key}: merged after approval + green tests"
+        return None

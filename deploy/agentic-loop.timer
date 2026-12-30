@@ -1,0 +1,10 @@
+[Unit]
+Description=Run iolite-Team agentic loop every __INTERVAL_MINUTES__ minutes
+
+[Timer]
+OnCalendar=*:0/__INTERVAL_MINUTES__
+Persistent=true
+Unit=agentic-loop.service
+
+[Install]
+WantedBy=timers.target

@@ -7,3 +7,8 @@ build/
 .env
 *.env
 !.env.example
+runtime/
+__pycache__/
+*.pyc
+# loop-generated CrowLLM provider config (deleted after each agent run)
+opencode.json

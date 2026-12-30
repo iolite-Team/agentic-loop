@@ -1,0 +1,147 @@
+"""Entry point: doctor / once / daemon / dry-run modes."""
+from __future__ import annotations
+
+import argparse
+import logging
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .config import Settings
+from .github import GitHub
+from .providers import _SPECS, build_providers
+from .state import State
+from .workflow import Workflow
+
+log = logging.getLogger("agentic-loop")
+
+
+def _version_of(cmd: str) -> str:
+    try:
+        r = subprocess.run([cmd, "--version"], capture_output=True, text=True, timeout=15)
+        first = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        return first[0].strip()[:60] if first else "?"
+    except Exception:
+        return "?"
+
+
+def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
+    checks: list[tuple[str, bool, str, bool]] = []  # name, ok, detail, critical
+
+    def check(name, ok, detail="", critical=True):
+        checks.append((name, bool(ok), detail, critical))
+
+    check("python >= 3.9", sys.version_info >= (3, 9), f"{sys.version_info.major}.{sys.version_info.minor}")
+    check("git", shutil.which("git"), shutil.which("git") or "missing")
+    user = ""
+    try:
+        user = gh.current_user()
+    except Exception as e:
+        check("gh auth", False, str(e)[:120])
+    if user:
+        check("gh auth", True, f"@{user}")
+    try:
+        repos = gh.org_repos()
+        check(f"org {settings.org} reachable", True, f"{len(repos)} repos: {', '.join(repos)}")
+    except Exception as e:
+        check(f"org {settings.org} reachable", False, str(e)[:120])
+    check("opencode CLI", shutil.which("opencode"), _version_of("opencode") if shutil.which("opencode") else "missing — run ./install.sh")
+    check("kilo CLI", shutil.which("kilo") or shutil.which("kilocode"),
+          _version_of(shutil.which("kilo") or shutil.which("kilocode") or "kilo") if (shutil.which("kilo") or shutil.which("kilocode")) else "missing — run ./install.sh", critical=False)
+    check("agent provider chain", len(providers) > 0,
+          f"{len(providers)} providers: " + ", ".join(f"{p.name} ({p.model})" for p in providers) if providers
+          else "none — check .env keys + CLIs above")
+    key_sources = sorted({spec[2] for spec in _SPECS})
+    missing = [k for k in key_sources if not env.get(k, "").strip()]
+    present = [k for k in key_sources if env.get(k, "").strip()]
+    check("provider API keys in .env", len(present) > 0,
+          f"present: {', '.join(present) or 'none'}" + (f" | missing: {', '.join(missing)}" if missing else ""))
+    env_path = settings.repo_root / ".env"
+    if env_path.exists():
+        mode = env_path.stat().st_mode & 0o777
+        check(".env permissions", mode == 0o600, f"{oct(mode)} (want 0o600)", critical=False)
+    else:
+        check(".env exists", False, "cp .env.example .env and fill values")
+    check("LOOP_HOME", settings.home.exists(), str(settings.home)
+          + (f" ({len([p for p in settings.home.iterdir() if p.is_dir()])} repo dirs)" if settings.home.exists() else " — install.sh clones repos here"))
+    tools = [t for t in ("flock", "crontab", "systemctl") if shutil.which(t)]
+    check("scheduler tools", len(tools) > 0, ", ".join(tools) or "none of flock/crontab/systemctl found", critical=False)
+    check("merge mode", settings.merge_mode in ("approved", "admin-bypass"),
+          f"{settings.merge_mode}" + (" ⚠️ solo mode: loop merges its own PRs after green tests" if settings.merge_mode == "admin-bypass" else " (merge only after a reviewer approves)"),
+          critical=False)
+
+    for name, ok, detail, _crit in checks:
+        log.info("[%s] %s%s", "OK " if ok else "FAIL", name, f" — {detail}" if detail else "")
+    failed_critical = [c for c in checks if not c[1] and c[3]]
+    if failed_critical:
+        log.error("doctor: %d critical check(s) failed", len(failed_critical))
+        return 1
+    log.info("doctor: all critical checks passed")
+    return 0
+
+
+def _setup_logging(settings: Settings) -> None:
+    settings.log_dir.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(fmt)
+    fileh = logging.FileHandler(settings.log_dir / "agentic-loop.log", encoding="utf-8")
+    fileh.setFormatter(fmt)
+    root = logging.getLogger()
+    root.handlers = [console, fileh]
+    root.setLevel(logging.INFO)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="agentic-loop", description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--once", action="store_true", help="run one cycle and exit (cron/timer mode; default)")
+    group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
+    group.add_argument("--doctor", action="store_true", help="check environment and exit")
+    parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
+    parser.add_argument("--repo", help="limit to one repo name in the org")
+    parser.add_argument("--issue", type=int, help="force a specific issue number")
+    args = parser.parse_args(argv)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    settings = Settings.from_env(repo_root)
+    _setup_logging(settings)
+    env = settings.env
+    providers = build_providers(settings, env)
+    gh = GitHub(settings.org)
+    wf = Workflow(settings, gh, providers, State(settings.state_path), log=log.info)
+
+    if args.doctor:
+        return doctor(settings, env, gh, providers)
+
+    if args.daemon and not args.dry_run:
+        log.info("agentic-loop daemon started (org=%s home=%s providers=%d merge_mode=%s)",
+                 settings.org, settings.home, len(providers), settings.merge_mode)
+        try:
+            while True:
+                result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
+                for a in result["actions"]:
+                    log.info("cycle: %s", a)
+                if result["exhausted"]:
+                    wf.state.clear_provider_cooldowns()
+                    log.warning("all providers exhausted — sleeping %ss then retrying",
+                                settings.retry_after_seconds)
+                    time.sleep(settings.retry_after_seconds)
+                else:
+                    time.sleep(settings.poll_seconds)
+        except KeyboardInterrupt:
+            log.info("daemon stopped by user")
+            return 0
+
+    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+    for a in result["actions"]:
+        log.info("cycle: %s", a)
+    if not result["actions"]:
+        log.info("cycle: nothing to do (no eligible issues, no PR feedback)")
+    return 2 if result["exhausted"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

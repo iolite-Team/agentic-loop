@@ -1,0 +1,235 @@
+"""GitHub access via the `gh` CLI (no REST tokens / deps to manage).
+
+Every method shells out to `gh`; the workflow depends only on this
+surface, which makes it fakeable in tests.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from urllib.parse import quote
+
+
+class GhError(RuntimeError):
+    def __init__(self, message: str, output: str = ""):
+        super().__init__(message)
+        self.output = output
+
+
+def _run(args: list[str], cwd: Path | None = None, input_text: str | None = None) -> str:
+    r = subprocess.run(args, cwd=cwd, input=input_text, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise GhError(f"command failed ({r.returncode}): {' '.join(args[:4])}...",
+                      output=(r.stderr or r.stdout or "").strip()[-2000:])
+    return r.stdout or ""
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    return _run(["git", *args], cwd=cwd)
+
+
+class GitHub:
+    def __init__(self, org: str):
+        self.org = org
+
+    # -- identity / discovery ---------------------------------------------------
+    def current_user(self) -> str:
+        return _run(["gh", "api", "user", "--jq", ".login"]).strip()
+
+    def org_repos(self) -> list[str]:
+        out = _run(["gh", "api", "--paginate", f"orgs/{self.org}/repos",
+                    "--jq", ".[].name"])
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def repo_default_branch(self, repo: str) -> str:
+        return _run(["gh", "api", f"repos/{repo}", "--jq", ".default_branch"]).strip() or "development"
+
+    def latest_tag(self, repo: str) -> str:
+        try:
+            return _run(["gh", "api", f"repos/{repo}/tags?per_page=5",
+                         "--jq", ".[0].name"]).strip()
+        except GhError:
+            return ""
+
+    # -- JSON REST helpers --------------------------------------------------------
+    def _api_json(self, method: str, path: str, payload: dict | None = None):
+        args = ["gh", "api", "--method", method, path]
+        input_text = None
+        if payload is not None:
+            args += ["--input", "-"]
+            input_text = json.dumps(payload)
+        out = _run(args, input_text=input_text)
+        return json.loads(out) if out.strip() else {}
+
+    def _api_list(self, path: str) -> list[dict]:
+        out = _run(["gh", "api", path])
+        data = json.loads(out) if out.strip() else []
+        return data if isinstance(data, list) else []
+
+    # -- issues ---------------------------------------------------------------------
+    def list_open_issues(self, repo: str) -> list[dict]:
+        items = self._api_list(f"repos/{repo}/issues?state=open&per_page=100")
+        issues = []
+        for it in items:
+            if "pull_request" in it:
+                continue
+            issues.append({
+                "number": it["number"], "title": it.get("title", ""),
+                "body": it.get("body") or "",
+                "author": (it.get("user") or {}).get("login", ""),
+                "labels": [l.get("name", "") for l in it.get("labels", [])],
+                "assignees": [a.get("login", "") for a in it.get("assignees", [])],
+                "milestone": (it.get("milestone") or {}).get("title"),
+                "created_at": it.get("created_at", ""),
+                "html_url": it.get("html_url", ""),
+            })
+        return sorted(issues, key=lambda i: i["created_at"])
+
+    def patch_issue(self, repo: str, number: int, payload: dict) -> None:
+        self._api_json("PATCH", f"repos/{repo}/issues/{number}", payload)
+
+    def assign_issue(self, repo: str, number: int, user: str) -> None:
+        self.patch_issue(repo, number, {"assignees": [user]})
+
+    def unassign_issue(self, repo: str, number: int) -> None:
+        self.patch_issue(repo, number, {"assignees": []})
+
+    def set_issue_milestone(self, repo: str, number: int, milestone_number: int) -> None:
+        self.patch_issue(repo, number, {"milestone": milestone_number})
+
+    def comment_issue(self, repo: str, number: int, body: str) -> None:
+        self._api_json("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})
+
+    def comment_pr(self, repo: str, number: int, body: str) -> None:
+        # PR conversation comments live on the issue thread endpoint.
+        self.comment_issue(repo, number, body)
+
+    def ensure_label(self, repo: str, name: str, color: str = "5319e7",
+                     description: str = "Agentic loop") -> None:
+        try:
+            self._api_json("POST", f"repos/{repo}/labels",
+                           {"name": name, "color": color, "description": description})
+        except GhError as e:
+            if "already_exists" not in (e.output or "") and "already exists" not in (e.output or "").lower():
+                raise
+
+    def add_labels(self, repo: str, number: int, labels: list[str]) -> None:
+        self._api_json("POST", f"repos/{repo}/issues/{number}/labels", {"labels": labels})
+
+    def remove_label(self, repo: str, number: int, label: str) -> None:
+        try:
+            _run(["gh", "api", "--method", "DELETE",
+                  f"repos/{repo}/issues/{number}/labels/{quote(label, safe='')}"])
+        except GhError:
+            pass  # label may not be present; removal is best-effort
+
+    # -- milestones -------------------------------------------------------------------
+    def list_open_milestones(self, repo: str) -> list[dict]:
+        items = self._api_list(f"repos/{repo}/milestones?state=open&per_page=100")
+        return [{"number": m["number"], "title": m.get("title", ""),
+                 "due_on": m.get("due_on")} for m in items]
+
+    def create_milestone(self, repo: str, title: str, due_on_iso: str) -> dict:
+        m = self._api_json("POST", f"repos/{repo}/milestones",
+                           {"title": title, "due_on": due_on_iso})
+        return {"number": m["number"], "title": m.get("title", title), "due_on": due_on_iso}
+
+    # -- pull requests ------------------------------------------------------------------
+    def list_open_prs(self, repo: str) -> list[dict]:
+        items = self._api_list(f"repos/{repo}/pulls?state=open&per_page=100")
+        return [{
+            "number": p["number"], "title": p.get("title", ""),
+            "author": (p.get("user") or {}).get("login", ""),
+            "head_ref": (p.get("head") or {}).get("ref", ""),
+            "base_ref": (p.get("base") or {}).get("ref", ""),
+            "html_url": p.get("html_url", ""),
+            "issue_number": p["number"],  # PRs share the issue numbering; filled by workflow if tracked
+        } for p in items]
+
+    def pr_reviews(self, repo: str, number: int) -> list[dict]:
+        items = self._api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        return [{"id": str(r.get("id")), "author": (r.get("user") or {}).get("login", ""),
+                 "state": r.get("state", ""), "body": r.get("body") or ""} for r in items]
+
+    def pr_comments(self, repo: str, number: int) -> list[dict]:
+        convo = self._api_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        inline = self._api_list(f"repos/{repo}/pulls/{number}/comments?per_page=100")
+        out = []
+        for c in convo:
+            out.append({"id": f"issue-{c.get('id')}",
+                        "author": (c.get("user") or {}).get("login", ""),
+                        "body": c.get("body") or ""})
+        for c in inline:
+            out.append({"id": f"review-{c.get('id')}",
+                        "author": (c.get("user") or {}).get("login", ""),
+                        "body": c.get("body") or ""})
+        return out
+
+    def create_pr(self, repo: str, title: str, body: str, head: str, base: str,
+                  draft: bool = False, cwd: Path | None = None,
+                  reviewers: list[str] | None = None) -> dict:
+        args = ["gh", "pr", "create", "-R", repo, "--base", base, "--head", head,
+                "--title", title, "--body", body]
+        if draft:
+            args.append("--draft")
+        for r in (reviewers or []):
+            args += ["--reviewer", r]
+        out = _run(args, cwd=cwd).strip()
+        url = out.splitlines()[-1].strip() if out else ""
+        try:
+            number = int(url.rstrip("/").split("/")[-1])
+        except (ValueError, IndexError):
+            number = 0
+        return {"number": number, "url": url}
+
+    def request_reviewers(self, repo: str, number: int, teams: list[str]) -> None:
+        slugs = [t.split("/")[-1] for t in teams]
+        try:
+            self._api_json("POST", f"repos/{repo}/pulls/{number}/requested_reviewers",
+                           {"team_reviewers": slugs})
+        except GhError:
+            pass  # best-effort; CODEOWNERS auto-requests maintainers anyway
+
+    def merge_pr(self, repo: str, number: int, cwd: Path | None = None) -> None:
+        _run(["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch"],
+             cwd=cwd)
+
+    def clone_repo(self, name: str, dest: Path) -> None:
+        _run(["gh", "repo", "clone", f"{self.org}/{name}", str(dest)],
+             cwd=dest.parent)
+
+
+def sync_repos(home: Path, org: str, client: GitHub, dry_run: bool, log) -> list[str]:
+    """Clone missing org repos into home; fast-forward pull clean ones."""
+    actions: list[str] = []
+    for name in client.org_repos():
+        path = home / name
+        label = f"{org}/{name}"
+        if dry_run:
+            actions.append(f"sync {label} ({'clone' if not path.exists() else 'pull'}) [dry-run]")
+            continue
+        if not path.exists():
+            log(f"cloning {label} -> {path}")
+            client.clone_repo(name, path)
+            actions.append(f"cloned {label}")
+            continue
+        # existing checkout: pull only when clean and a remote exists
+        try:
+            dirty = _git(["status", "--porcelain"], path).strip()
+            _git(["remote", "get-url", "origin"], path)
+        except GhError:
+            actions.append(f"skip {label} (not a git checkout with origin)")
+            continue
+        if dirty:
+            actions.append(f"skip {label} (dirty worktree)")
+            continue
+        branch = client.repo_default_branch(f"{org}/{name}")
+        _git(["fetch", "origin"], path)
+        try:
+            _git(["checkout", branch], path)
+        except GhError:
+            _git(["checkout", "-b", branch, f"origin/{branch}"], path)
+        _git(["pull", "--ff-only"], path)
+        actions.append(f"updated {label}")
+    return actions

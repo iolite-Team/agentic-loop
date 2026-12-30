@@ -1,77 +1,193 @@
 # Agentic Loop
 
-**Issue → branch → agent → PR → review → merge → verify. Repeat.**
+**Issue → branch → agent → tests → PR → review → merge → verify. Repeat,
+across every repo in the org, rotating through all your API providers
+until they're exhausted — then backing off and retrying.**
 
-This repository holds the agentic workflow for the `iolite-Team` org: the
-loop that AI agents (and their human operators) follow to change code in
-the [iolite](https://github.com/iolite-Team/iolite) language repo and here. It contains the loop's
-docs, templates, and environment contract — no agent runner code yet.
+This repo is the autonomous worker for `iolite-Team`: a stdlib-only
+Python loop (plus `git`/`gh`/agent CLIs) that syncs all org repos,
+picks up issues, codes them with [OpenCode](https://opencode.ai) and
+[Kilo Code](https://kilo.ai) in rotation, writes and runs tests, opens
+PRs under the same ruleset as every org repo, answers review feedback,
+and merges when the gate allows. Sibling repo:
+[iolite](https://github.com/iolite-Team/iolite) — the language this loop
+exists to build; new language work arrives as ordinary issues there and
+the loop picks it up like any other repo.
 
-> **Status: Phase 0 — scaffold.** Rules, templates, and env contract are
-> in place. The automated runner that drives the loop is a later phase
-> (see the roadmap in the iolite repo, `docs/ROADMAP.md`).
-
-## The loop
-
-Canonical rules live in [CONTRIBUTING.md](CONTRIBUTING.md); the short
-version:
-
-1. **Issue** — open an issue with acceptance criteria → `#<id>`
-2. **Branch** — `<type>/<id>-<slug>` off fresh `development`
-3. **Agent** — works only inside the issue's scope; commits as
-   `<type>(<scope>): summary (#<id>)`
-4. **PR** — target `development`, `Closes #<id>`, agent attribution,
-   test evidence pasted in
-5. **Review** — ≥1 approval (never the author), threads resolved,
-   fresh approval after new pushes
-6. **Merge** — squash by a reviewer/maintainer; branch auto-deletes
-7. **Verify** — issue auto-closed; loop back to 1
-
-`development` is protected by the same PR-required ruleset on every repo
-in this org: no direct pushes (org admins emergency-bypass only), no
-force-push, linear history, squash/rebase merges only.
-
-## Roles (same on every org repo)
-
-| Team | Permission | Who |
-| --- | --- | --- |
-| `@iolite-Team/maintainers` | maintain | Approve/merge, manage issues & settings |
-| `@iolite-Team/agent-operators` | push (write) | People who run agents; open PRs, never merge own |
-| `@iolite-Team/reviewers` | triage | Review and manage issues, no code pushes |
-
-Add people via the commands in CONTRIBUTING.md §1.
-
-## Environment
-
-There is exactly **one** env file: `.env` in this folder.
-
-- `.env` — real keys, local only. **Gitignored — never commit it.**
-- `.env.example` — every key name with a blank value. Committed.
-
-Setup on a new machine:
+## Deploy on a new PC (one script)
 
 ```sh
-cp .env.example .env   # then fill in real values locally
+git clone https://github.com/iolite-Team/agentic-loop ~/iolite-Team/agentic-loop
+cd ~/iolite-Team/agentic-loop
+./install.sh            # deps + clone/sync all org repos + .env + cron every 15 min
+# fill your keys:
+$EDITOR .env            # chmod 600, never committed
+gh auth login           # as an iolite-Team member (agent-operators or above)
+python3 loop.py --doctor
 ```
 
-The keys were consolidated from the operator's earlier local env files
-into this single `.env` (6 keys, no duplicates). If a future tool needs
-a new key, add its name to `.env.example` in the same PR that starts
-using it — example first, secret locally, never the other way around.
+`install.sh` is idempotent (re-run to sync repos/update schedules):
+
+```sh
+./install.sh --schedule systemd          # systemd user timer (15 min)
+./install.sh --schedule systemd-daemon   # continuous daemon service
+./install.sh --schedule none --home ~/iolite-Team --interval 30
+./install.sh --skip-clone                # manage checkouts yourself
+```
+
+It installs missing `git`/`gh`/OpenCode/Kilo where it can (brew/apt/npm/
+official OpenCode installer), creates `.env` from `.env.example`,
+installs the schedule, and ends with `doctor`.
+
+## Run it manually
+
+```sh
+python3 loop.py --doctor                  # env, CLIs, keys, org access
+python3 loop.py --dry-run                 # plan a cycle, change nothing
+python3 loop.py --once                    # one cycle (cron/timer mode)
+python3 loop.py --daemon                  # continuous until Ctrl-C
+python3 loop.py --once --repo iolite --issue 42   # force one issue
+make test                                 # offline unit/integration tests
+```
+
+Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
+`runtime/state.json` (provider cooldowns, PR comment cursors, issue records).
+
+## What a cycle does
+
+1. **Sync** — list org repos via the API; clone any new one into
+   `LOOP_HOME` (default: this repo's parent, `~/iolite-Team/`), pull
+   clean checkouts fast-forward. Dirty trees are skipped, never clobbered.
+2. **PR feedback first** — for each open loop PR: unseen review/comment
+   feedback → agent addresses it on the PR branch, tests, pushes, replies
+   on the PR. Approved PRs → tests re-run → merge (see merge modes).
+3. **Pick an issue** from any repo: loop-assigned issues first, then
+   oldest open ones. Skips `agent:needs-info`, other people's in-progress
+   (`agent:working`) or human-assigned issues.
+4. **Milestone + assign** — issue joins the earliest open milestone (or a
+   new `vX.Y.Z` milestone is created, patch-bumped from the latest tag),
+   loop assigns itself, labels `agent:working`, comments the plan.
+5. **Sufficiency check** — scores the issue (detail length, acceptance
+   checklist, context/links, placeholders). Too thin → comments
+   `@<author>` with exactly what's missing, labels `agent:needs-info`,
+   unassigns itself, moves on. When the author fixes the issue and
+   comments, a later cycle re-checks and proceeds.
+6. **Code** — creates `<type>/<id>-<slug>` off `development` and runs an
+   agent CLI headless with a prompt built from the issue + CONTRIBUTING
+   rules. The prompt mandates: tests written/updated with the code, run
+   until green, smallest correct diff, never touch `.env`.
+7. **Test gate** — the loop independently runs the repo's discovered
+   test command (`make test` → `npm test` → `go test` → `cargo test` →
+   pytest → unittest → `./run_tests.sh`). Failures feed back to the
+   agent for repair (default ≤2 rounds). No harness yet? The agent must
+   bootstrap one; code changes without passing tests only ever become a
+   **draft** PR (docs-only changes are waived, and say so).
+8. **PR + merge gate** — commits as `<type>(<scope>): summary (#<id>)`
+   (the loop commits, never the agent — and refuses to stage `.env`),
+   pushes, opens the PR against `development` with `Closes #<id>`, agent
+   attribution, and test evidence; requests `@iolite-Team/maintainers`.
+   Merge modes below.
+
+### Merge modes (`LOOP_MERGE_MODE`)
+
+| Mode | Behaviour |
+| --- | --- |
+| `approved` (default) | PR waits for a human/reviewer approval (GitHub forbids author self-approval; ruleset requires 1). Loop merges on a later cycle once approved + tests green. |
+| `admin-bypass` | Solo-operator mode: loop merges its own PR right after green tests, using the org-admin bypass on the ruleset. Powerful — only for a trusted single-operator setup. |
+
+Recommended production shape: the loop identity is a **bot account in
+`agent-operators`**; humans in `maintainers`/`reviewers` approve. Merge
+still needs a second identity under `approved` mode — that's the point.
+
+## Providers: keys → opencode/kilo rotation
+
+Keys come from the single gitignored `.env` (see `.env.example`).
+A provider joins the chain only if its key is present **and** its CLI
+is installed. Each run tries the next provider on quota/rate-limit/
+auth failure, marks it exhausted in `runtime/state.json` for
+`LOOP_PROVIDER_COOLDOWN_SECONDS`, and rotates. In `--daemon`, when
+**every** provider is exhausted it sleeps `LOOP_RETRY_AFTER_SECONDS`
+(default 1h), clears cooldowns, and retries — indefinitely, until
+killed. In `--once` (cron) it exits `2` and the next scheduled tick
+retries naturally.
+
+Default chain (`LOOP_PROVIDER_ORDER` overrides):
+
+| Provider | CLI | Key in `.env` | Default model (override via `LOOP_MODEL_*`) |
+| --- | --- | --- | --- |
+| `opencode-openrouter`, `kilo-openrouter` | opencode / kilo | `OPENROUTER_API_KEY` | `openrouter/auto` |
+| `opencode-groq`, `kilo-groq` | opencode / kilo | `GROQ_API_KEY` | `groq/llama-3.3-70b-versatile` |
+| `opencode-google`, `kilo-google` | opencode / kilo | `GEMINI_API_KEY` | `google/gemini-2.5-flash` |
+| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/claude-sonnet-5` |
+| `opencode-nvidia` | opencode | `buildNvidia` → injected as `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` |
+| `opencode-crowllm` | opencode | `crowllm` | auto-resolved from `https://crowllm.com/v1/models` (or `LOOP_MODEL_CROWLLM`) |
+
+Commands used (probed against `--help` at build time):
+
+```sh
+opencode run --standalone --auto --archived --model <provider/model> "<prompt>"
+kilo     run --auto --model <provider/model> "<prompt>"
+```
+
+CrowLLM is an OpenAI-compatible gateway: the loop writes a temporary
+`opencode.json` registering it as a custom provider for that run only,
+then deletes it (and refuses to commit one). Agent output is scrubbed
+of key values before logging.
+
+## Configuration (`LOOP_*` in `.env`)
+
+Org/home: `LOOP_ORG=iolite-Team`, `LOOP_HOME` (default: parent of this
+repo), `LOOP_OPERATOR_GITHUB` (ping target; default your `gh` user).
+Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
+`LOOP_AGENT_TIMEOUT_SECONDS=1800`, `LOOP_TEST_TIMEOUT_SECONDS=600`,
+`LOOP_RETRY_AFTER_SECONDS=3600`, `LOOP_POLL_SECONDS=300`,
+`LOOP_PROVIDER_COOLDOWN_SECONDS=3600`, `LOOP_REQUIRE_TESTS=true`,
+`LOOP_MIN_ISSUE_SCORE=4`, `LOOP_PROVIDER_ORDER=…`,
+`LOOP_MERGE_MODE=approved`, `LOOP_CRON_INTERVAL_MINUTES=15`.
+Full annotated list: [`.env.example`](.env.example).
+
+## Scheduling
+
+- **cron** (default): `*/15 * * * *` one cycle, `flock`-guarded against
+  overlap. Remove: `crontab -e`, delete the `# >>> iolite agentic-loop` block.
+- **systemd timer**: oneshot service every N minutes (`Persistent=true`
+  catches up missed runs). Disable: `systemctl --user disable --now agentic-loop.timer`.
+- **systemd daemon**: continuous `--daemon` service with restart-on-failure;
+  exhaustion backoff happens inside the loop. Disable:
+  `systemctl --user disable --now agentic-loop-daemon.service`.
+
+Templates live in [`deploy/`](deploy/); `install.sh` renders real paths.
+
+## Safety rules baked in
+
+- `.env` is gitignored, `chmod 600`, never staged (commit guard aborts),
+  provider output scrubbed of secrets in logs.
+- Agents run headless with `--auto` inside the target repo only; prompt
+  forbids touching secrets, `development`, commits/PRs (loop owns those).
+- No force-push, no direct `development` pushes by non-admins (org
+  ruleset), squash/rebase only, branches auto-delete on merge.
+- One issue at a time by default; dirty checkouts are skipped, not reset.
 
 ## Layout
 
 ```
-README.md            this file — the loop at a glance
-CONTRIBUTING.md      full rules: roles, branches, commits, PRs, agent rules
-CODEOWNERS           maintainers auto-review every PR
-.github/             PR + issue templates (blank issues disabled)
-.env.example         env contract: all key names, no values
-.env                 real keys — gitignored, local only, never commit
+loop.py                  entry shim
+agentic_loop/
+  config.py              .env parsing + Settings
+  providers.py           opencode/kilo chain, exhaustion detection, scrubbing
+  github.py              gh-based GitHub client + org repo sync
+  workflow.py            the cycle: PR feedback, issues, tests, PRs, merges
+  prompts.py             agent prompts + GitHub comments
+  state.py               runtime/state.json (cooldowns, cursors)
+  main.py                --doctor/--once/--daemon/--dry-run
+install.sh               one-script deploy (deps, clone, env, schedule, doctor)
+deploy/                  systemd + cron templates
+tests/test_loop.py       offline tests (fakes + temp git repos, no keys spent)
+.env.example             provider keys + every LOOP_* setting
+.env                     real keys — gitignored, local only
+runtime/                 state + logs — gitignored
+CONTRIBUTING.md          rules for humans and agents (same on every org repo)
 ```
-
-Sibling repo: [`https://github.com/iolite-Team/iolite`](https://github.com/iolite-Team/iolite) — the token-efficient language
-this loop exists to build.
 
 ## License
 
