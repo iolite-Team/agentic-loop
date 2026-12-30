@@ -1123,13 +1123,13 @@ class Workflow:
                                            {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]},
                                            activity="pr_feedback")
             all_ids = [f"review-{r['id']}" for r in reviews] + [c["id"] for c in comments]
-            self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             if not outcome["agent_ok"] or outcome["tests_ok"] is False:
                 self.gh.comment_pr(repo, n,
                     f"🤖 I saw the feedback but couldn't get a passing fix "
                     f"(agent: {outcome.get('provider')}, tests_ok={outcome.get('tests_ok')}). "
                     f"Maintainer help needed.")
                 return f"{key}: feedback seen, agent could not address it"
+            self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             btype = pr["head_ref"].split("/")[0]
             sha = self._commit_all(cwd, f"{btype}(review): address PR feedback (#{issue_number})")
             if sha:
