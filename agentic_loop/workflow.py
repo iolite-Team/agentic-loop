@@ -993,7 +993,7 @@ class Workflow:
             return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})", "worked"
         if self.s.merge_mode == "admin-bypass":
             try:
-                self.gh.merge_pr(repo, pr["number"], cwd=cwd)
+                self.gh.merge_pr(repo, pr["number"], cwd=cwd, admin=True)
                 self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr['url']}")
                 return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)", "worked"
             except Exception as e:
@@ -1047,11 +1047,17 @@ class Workflow:
                 feedback.append(f"Comment by @{c['author']}: {c['body']}")
                 new_ids.append(c["id"])
         approved = any(r["state"] == "APPROVED" and r["author"] != me for r in reviews)
+        # Solo mode: no approval needed — merge any non-draft PR of ours once
+        # its tests are green (the ruleset admin bypass covers the gate).
+        bypass_merge = (self.s.merge_mode == "admin-bypass"
+                        and not pr.get("draft") and pr["author"] == me)
         if dry:
             if feedback:
                 return f"[dry-run] {key}: would address {len(feedback)} new feedback item(s)"
             if approved:
                 return f"[dry-run] {key}: approved — would re-run tests and merge"
+            if bypass_merge:
+                return f"[dry-run] {key}: admin-bypass — would re-run tests and merge (no approval)"
             return None
         if feedback:
             has_changes = any(r["state"] == "CHANGES_REQUESTED" for r in reviews)
@@ -1095,7 +1101,8 @@ class Workflow:
                 f"Re-review requested.")
             self.gh.request_reviewers(repo, n, [f"{self.s.org}/maintainers", f"{self.s.org}/reviewers"])
             return f"{key}: addressed {len(feedback)} feedback item(s), pushed {sha or 'no-change'}"
-        if approved:
+        if approved or bypass_merge:
+            why = "approved" if approved else "admin-bypass (tests green, no approval needed)"
             cwd = self.s.home / repo_name
             self._checkout_branch(cwd, pr["head_ref"], pr["base_ref"])
             cmd = discover_test_command(cwd)
@@ -1105,11 +1112,11 @@ class Workflow:
             passed = (ok is True) or (ok is None and (docs_only or not self.s.require_tests))
             if not passed:
                 self.gh.comment_pr(repo, n,
-                    f"🤖 Approved, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
-                return f"{key}: approved but tests failing — not merging"
-            self.gh.merge_pr(repo, n, cwd=cwd)
+                    f"🤖 {why.capitalize()}, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
+                return f"{key}: {why} but tests failing — not merging"
+            self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
             self.gh.comment_issue(repo, issue_number,
-                                  f"🤖 PR #{n} approved + tests passed — merged (squash).")
+                                  f"🤖 PR #{n} {why} + tests passed — merged (squash).")
             self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n)
-            return f"{key}: merged after approval + green tests"
+            return f"{key}: merged via {why}"
         return None
