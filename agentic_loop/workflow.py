@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -26,12 +27,36 @@ from .messages import render_message
 from .github import GitHub, sync_repos
 from .providers import Provider, extract_reply_text, providers_for_activity, run_provider
 from .state import State
+from .targeting import Selection, TargetError, build_selection
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
 
 
 class WorkflowError(RuntimeError):
     pass
+
+
+@dataclass
+class Gate:
+    """One eligibility check for a manually targeted issue (#9)."""
+
+    name: str
+    ok: bool
+    detail: str
+    hard: bool = True  # hard gates block processing; soft gates only advise
+
+
+@dataclass
+class TargetEligibility:
+    gates: list[Gate] = field(default_factory=list)
+
+    @property
+    def blockers(self) -> list[str]:
+        return [f"{g.name} — {g.detail}" for g in self.gates if not g.ok and g.hard]
+
+    @property
+    def eligible(self) -> bool:
+        return not self.blockers
 
 
 class AllProvidersExhausted(RuntimeError):
@@ -481,8 +506,32 @@ class Workflow:
                 "agent_text": getattr(res, "text", "") or "",
                 "changed": self._changed_paths(cwd)}
 
+    # -- target resolution (#9) -------------------------------------------------------
+    def resolve_selection(self, only_repo: str | None,
+                          only_issue: "str | int | None") -> Selection:
+        """Parse/validate the manual selectors against the live org repo list."""
+        return build_selection(only_repo, only_issue, self.s.org, self.gh.org_repos())
+
+    def _find_open_issue_matches(self, names: list[str], number: int
+                                 ) -> list[tuple[str, str, dict]]:
+        """All open issues with this number across the given bare repo names."""
+        matches: list[tuple[str, str, dict]] = []
+        for name in names:
+            full = f"{self.s.org}/{name}"
+            for issue in self.gh.list_open_issues(full):
+                if issue["number"] == number:
+                    matches.append((full, name, issue))
+        return matches
+
+    def _find_open_issue(self, names: list[str], number: int
+                         ) -> tuple[str, str, dict] | None:
+        """Locate an open issue by number across the given bare repo names."""
+        matches = self._find_open_issue_matches(names, number)
+        return matches[0] if matches else None
+
     # -- main cycle ------------------------------------------------------------------
-    def run_cycle(self, only_repo: str | None = None, only_issue: int | None = None,
+    def run_cycle(self, only_repo: str | None = None,
+                  only_issue: "str | int | None" = None,
                   dry_run: bool = False) -> dict:
         actions: list[str] = []
         me = self.s.operator
@@ -491,7 +540,32 @@ class Workflow:
                 me = self.gh.current_user()
             except Exception:
                 me = "loop-bot"
-        names = [only_repo] if only_repo else self.gh.org_repos()
+        # Resolve and validate manual targeting BEFORE sync or any mutation:
+        # malformed, cross-org, unknown-repo, or missing-issue targets abort.
+        selection = self.resolve_selection(only_repo, only_issue)
+        names = selection.names
+        manual_target = bool(selection.repo_arg or selection.issue_arg)
+        if selection.issue_number is not None:
+            matches = self._find_open_issue_matches(names, selection.issue_number)
+            if not matches:
+                raise TargetError(
+                    f"issue #{selection.issue_number} not found among OPEN issues in "
+                    f"{selection.scope_text()} — check the number/repo (it may be closed)")
+            if selection.pinned_name is None and len(matches) > 1:
+                candidates = ", ".join(f"{full}#{selection.issue_number}"
+                                        for full, _n, _i in matches)
+                raise TargetError(
+                    f"issue #{selection.issue_number} is ambiguous — open issues with "
+                    f"that number exist in several repos: {candidates}. Re-run with "
+                    "--repo NAME or an OWNER/REPO#N / issue URL to pick one")
+            if selection.pinned_name is None:
+                # Bare number matched exactly one repo: focus the whole cycle on it.
+                _full, resolved_name, _issue = matches[0]
+                selection.pinned_name = resolved_name
+                selection.names = [resolved_name]
+                names = selection.names
+        if manual_target:
+            actions.append(f"target: {selection.describe()}")
         actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)
         pr_actioned = False
         try:
@@ -509,6 +583,14 @@ class Workflow:
             # Honor /defer and /undefer commands before picking work.
             for name in names:
                 actions += self._process_defer_commands(f"{self.s.org}/{name}", me, dry_run)
+            now = datetime.now(timezone.utc)
+            if selection.issue_number is not None:
+                # Explicit issue target: evaluate the SAME safeguards as normal
+                # selection (labels, assignment, deferral, merge state,
+                # sufficiency) and process it at most once — never fall back to
+                # priority picking another issue.
+                actions += self._run_pinned_issue(selection, me, now, dry_run)
+                return {"actions": actions, "exhausted": False, "me": me}
             # Pick issues and work them. If one can't be done right now
             # (agent failure, no changes, deferred, needs-info), record why
             # and MOVE ON to the next issue instead of ending the cycle —
@@ -517,11 +599,10 @@ class Workflow:
             worked = 0
             attempts = 0
             attempted: set[str] = set()
-            now = datetime.now(timezone.utc)
             while attempts < self.s.max_attempts_per_cycle:
                 picked = None
                 for name in names:
-                    issue = self._pick_issue(f"{self.s.org}/{name}", me, only_issue,
+                    issue = self._pick_issue(f"{self.s.org}/{name}", me,
                                              now=now, skip_keys=attempted)
                     if issue is not None:
                         picked = (name, issue)
@@ -552,7 +633,8 @@ class Workflow:
                 if self.s.housekeeping:
                     for name in names:
                         actions += self._housekeeping_repo(f"{self.s.org}/{name}", name, me, dry_run)
-                if self.s.backlog and (only_repo is None or only_repo == self.s.backlog_repo):
+                if self.s.backlog and (selection.pinned_name is None
+                                       or selection.pinned_name == self.s.backlog_repo):
                     act = self._seed_backlog(dry_run)
                     if act:
                         actions.append(act)
@@ -560,6 +642,143 @@ class Workflow:
             actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
             return {"actions": actions, "exhausted": True, "me": me}
         return {"actions": actions, "exhausted": False, "me": me}
+
+    # -- forced-target eligibility (#9) ------------------------------------------------
+    def _pr_links_issue(self, pr: dict, number: int) -> bool:
+        if number in parse_closes_refs(pr.get("body", "") or ""):
+            return True
+        head = pr.get("head_ref", "") or ""
+        return bool(re.match(rf"^(?:{'|'.join(BRANCH_TYPES)})/{number}(?:-|$)", head))
+
+    def _linked_pr_state(self, repo: str, number: int, rec: dict) -> str | None:
+        """Why an issue already has PR/merge work in flight, else None."""
+        if rec.get("merged_pr"):
+            return f"already merged via PR #{rec['merged_pr']}"
+        if rec.get("pr_opened"):
+            return f"open loop PR #{rec.get('pr_number') or '?'} tracks it (PR feedback path)"
+        for pr in self.gh.list_open_prs(repo):
+            if self._pr_links_issue(pr, number):
+                return f"open PR #{pr['number']} ({pr.get('head_ref', '')}) already references it"
+        for pr in self.gh.list_merged_prs(repo):
+            if self._pr_links_issue(pr, number):
+                return f"merged PR #{pr['number']} already references/closes it"
+        return None
+
+    def _evaluate_target(self, repo: str, issue: dict, me: str,
+                         now: datetime) -> TargetEligibility:
+        """Read-only safety evaluation for an explicitly targeted issue.
+
+        Mirrors the gates in ``_pick_issue`` plus merge-state and
+        sufficiency reporting, so forcing a target never bypasses the
+        loop's assignment/defer/duplicate-work safeguards.
+        """
+        s = self.s
+        n = issue["number"]
+        key = f"{repo}#{n}"
+        labels = set(issue.get("labels", []))
+        assignees = list(issue.get("assignees", []))
+        mine = me in assignees
+        stale = is_stale_assignment(issue, now, s.stale_assignee_days)
+        gates: list[Gate] = []
+
+        if assignees and not mine and not stale:
+            gates.append(Gate(
+                "assignee", False,
+                f"assigned to {', '.join('@' + a for a in assignees)} and untouched "
+                f"< {s.stale_assignee_days}d"))
+        elif assignees and not mine and stale:
+            gates.append(Gate(
+                "assignee", True,
+                f"assigned to {', '.join('@' + a for a in assignees)} but stale "
+                f"≥ {s.stale_assignee_days}d — takeover allowed"))
+        else:
+            gates.append(Gate("assignee", True, "unassigned or already assigned to the loop"))
+
+        if s.label_working in labels and not mine and not stale:
+            gates.append(Gate(
+                "working label", False,
+                f"{s.label_working} present and assignment is not stale — another agent is on it"))
+        else:
+            gates.append(Gate("working label", True, "no active foreign-agent claim"))
+
+        if s.label_needs_info in labels:
+            rec = self.state.issue_record(key)
+            pinged = rec.get("needs_info_pinged", "") or issue.get("updated_at", "")
+            comments = self.gh.issue_comments(repo, n)
+            author = issue.get("author", "")
+            if pinged and author_replied_since(comments, author, pinged):
+                gates.append(Gate(
+                    "needs-info", True, "author replied — loop will clear the label and proceed"))
+            else:
+                gates.append(Gate(
+                    "needs-info", False,
+                    f"{s.label_needs_info}: waiting on @{author or 'author'} to supply detail"))
+        else:
+            gates.append(Gate("needs-info", True, "no detail request pending"))
+
+        rec = self.state.issue_record(key)
+        deferred_raw = rec.get("deferred_until", "")
+        deferred_dt = _parse_dt(deferred_raw)
+        if deferred_dt is not None and deferred_dt.tzinfo is None:
+            deferred_dt = deferred_dt.replace(tzinfo=timezone.utc)
+        if deferred_dt is not None and deferred_dt > now:
+            gates.append(Gate("deferral", False, f"deferred until {deferred_raw}"))
+        elif s.label_deferred in labels and not (deferred_dt is not None and deferred_dt <= now):
+            gates.append(Gate(
+                "deferral", False,
+                f"{s.label_deferred} label present — deferred (comment /undefer to resume)"))
+        elif deferred_dt is not None and deferred_dt <= now:
+            gates.append(Gate("deferral", True, "deferral expired — loop will clear it"))
+        else:
+            gates.append(Gate("deferral", True, "not deferred"))
+
+        merge_reason = self._linked_pr_state(repo, n, rec)
+        if merge_reason:
+            gates.append(Gate("merge state", False, merge_reason))
+        else:
+            gates.append(Gate("merge state", True, "no linked open/merged PR"))
+
+        score, missing = score_issue(issue)
+        if score >= s.min_issue_score:
+            gates.append(Gate("sufficiency", True, f"score {score} ≥ {s.min_issue_score}",
+                              hard=False))
+        else:
+            gates.append(Gate(
+                "sufficiency", False,
+                f"score {score} < {s.min_issue_score} — {'; '.join(missing[:2])}",
+                hard=False))
+        return TargetEligibility(gates)
+
+    def _run_pinned_issue(self, selection: Selection, me: str, now: datetime,
+                          dry_run: bool) -> list[str]:
+        """Resolve one explicit issue target, report eligibility, process once."""
+        number = selection.issue_number
+        located = self._find_open_issue(selection.names, number)
+        if located is None:
+            # It was open at cycle start; the PR phase may have merged+closed it.
+            return [f"target {selection.scope_text()}#{number}: no longer open "
+                    "(likely closed by a PR merged this cycle) — nothing to do"]
+        full, name, issue = located
+        eligibility = self._evaluate_target(full, issue, me, now)
+        prefix = "[dry-run] " if dry_run else ""
+        lines = [f"{prefix}resolved target {full}#{number}: {issue.get('title', '')!r}"]
+        for g in eligibility.gates:
+            mark = "ok" if g.ok else ("warn" if not g.hard else "blocked")
+            lines.append(f"{prefix}  [{mark}] {g.name}: {g.detail}")
+        if eligibility.blockers:
+            lines.append(
+                f"{prefix}{full}#{number}: NOT eligible — "
+                + "; ".join(eligibility.blockers))
+            return lines
+        # Soft gates (sufficiency) are enforced inside _process_issue, which
+        # runs the existing detail-ping triage flow for thin issues.
+        act, kind = self._process_issue(full, name, issue, me, dry_run)
+        if act:
+            lines.append(act)
+        if kind == "failed" and not dry_run:
+            retry_at = now + timedelta(seconds=self.s.failed_retry_seconds)
+            self.state.record_issue(f"{full}#{number}", failed_until=retry_at.isoformat())
+        return lines
 
     # -- idle housekeeping ---------------------------------------------------------
     def _housekeeping_repo(self, repo: str, repo_name: str, me: str, dry: bool) -> list[str]:
@@ -699,12 +918,12 @@ class Workflow:
             return f"backlog: created {repo}#{created['number']}: {title[:60]}"
         return None
 
-    def _pick_issue(self, repo: str, me: str, only_issue: int | None,
+    def _pick_issue(self, repo: str, me: str,
                     now: datetime | None = None,
                     skip_keys: set[str] | None = None) -> dict | None:
+        # Priority/eligibility selection only. Explicit --issue targets go
+        # through _run_pinned_issue + _evaluate_target (same gates, no bypass).
         issues = self.gh.list_open_issues(repo)
-        if only_issue is not None:
-            return next((i for i in issues if i["number"] == only_issue), None)
         now = now or datetime.now(timezone.utc)
 
         def sort_key(i: dict):

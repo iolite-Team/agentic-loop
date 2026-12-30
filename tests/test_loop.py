@@ -27,6 +27,9 @@ from agentic_loop.defer import (
 )
 from agentic_loop.github import GhError, GitHub
 from agentic_loop.messages import parse_messages_text, render_message
+from agentic_loop.targeting import (
+    TargetError, build_selection, parse_issue_arg, parse_repo_arg,
+)
 from agentic_loop.workflow import (
     Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
     discover_test_command, is_stale_assignment, item_covered, next_milestone_title,
@@ -691,13 +694,13 @@ class TestPriorityStaleAndMessages(unittest.TestCase):
         gh.issues[repo] = [low_old, high_new, crit_recent_other, mine_low]
         wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"), log=lambda *a: None)
         # mine first (resume), despite low priority
-        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 4)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 4)
         gh.issues[repo] = [low_old, high_new, crit_recent_other]
         # high beats low; critical skipped (assigned to bob 1 day ago, not stale)
-        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
         # critical untouched 15 days -> stale steal wins
         crit_recent_other["updated_at"] = "2026-01-05T00:00:00Z"
-        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 3)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 3)
 
     def test_messages_parse_and_render(self):
         msgs = parse_messages_text("[kickoff]\non_it = On it {issue}!\n")
@@ -931,9 +934,9 @@ class TestDefer(unittest.TestCase):
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
-        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None))
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
         wf.state.record_issue(f"{repo}#42", deferred_until="2020-01-01T00:00:00Z")
-        picked = wf._pick_issue(repo, "loop-bot", None)
+        picked = wf._pick_issue(repo, "loop-bot")
         self.assertIsNotNone(picked)
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""), "")
 
@@ -1038,10 +1041,10 @@ class TestMoveOn(unittest.TestCase):
         wf.agent_runner = failing_agent
         wf.run_cycle()
         # Cooldown active -> not pickable anymore.
-        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None))
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
         # Cooldown expired -> pickable again.
         wf.state.record_issue(f"{repo}#10", failed_until="2020-01-01T00:00:00Z")
-        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot", None))
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
 
     def test_attempts_cap_limits_failures_per_cycle(self):
         wf, gh, _repo, _s = self._setup(max_attempts_per_cycle=2)
@@ -1128,6 +1131,469 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(wf.state.issue_record(f"{repo}#10").get("deferred_until"))
         self.assertTrue(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
         self.assertFalse(any("moving on" in a and "#10" in a for a in result["actions"]))
+
+
+# ---------------------------------------------------------------------------
+# Issue #9: repository / issue targeting controls
+# ---------------------------------------------------------------------------
+
+ORG = "iolite-Team"
+ORG_REPOS = ["iolite", "agentic-loop", "website"]
+
+
+class TestTargetParsing(unittest.TestCase):
+    """Pure parsing/validation: names, full names, URLs, missing, cross-org."""
+
+    def test_repo_bare_name(self):
+        ref = parse_repo_arg("iolite")
+        self.assertIsNone(ref.owner)
+        self.assertEqual(ref.name, "iolite")
+
+    def test_repo_owner_repo(self):
+        ref = parse_repo_arg("iolite-Team/agentic-loop")
+        self.assertEqual(ref.owner, "iolite-Team")
+        self.assertEqual(ref.name, "agentic-loop")
+
+    def test_repo_url_and_git_suffix(self):
+        for text in ("https://github.com/iolite-Team/agentic-loop",
+                     "https://github.com/iolite-Team/agentic-loop.git",
+                     "github.com/iolite-Team/agentic-loop/"):
+            ref = parse_repo_arg(text)
+            self.assertEqual((ref.owner, ref.name), ("iolite-Team", "agentic-loop"), text)
+
+    def test_dotted_bare_repo_is_not_a_url(self):
+        ref = parse_repo_arg("my.repo")
+        self.assertIsNone(ref.owner)
+        self.assertEqual(ref.name, "my.repo")
+
+    def test_issue_bare_numbers(self):
+        self.assertEqual(parse_issue_arg("42").number, 42)
+        self.assertEqual(parse_issue_arg("#42").number, 42)
+        self.assertEqual(parse_issue_arg(42).number, 42)
+        self.assertIsNone(parse_issue_arg("42").repo)
+
+    def test_issue_owner_repo_hash(self):
+        ref = parse_issue_arg("iolite-Team/agentic-loop#9")
+        self.assertEqual((ref.owner, ref.repo, ref.number),
+                         ("iolite-Team", "agentic-loop", 9))
+
+    def test_issue_bare_repo_hash_defaults_owner(self):
+        ref = parse_issue_arg("agentic-loop#9")
+        self.assertIsNone(ref.owner)
+        self.assertEqual(ref.repo, "agentic-loop")
+        self.assertEqual(ref.number, 9)
+
+    def test_issue_url(self):
+        ref = parse_issue_arg(
+            "https://github.com/iolite-Team/agentic-loop/issues/9?x=1#issuecomment-2")
+        self.assertEqual((ref.owner, ref.repo, ref.number),
+                         ("iolite-Team", "agentic-loop", 9))
+
+    def test_issue_pr_url_is_rejected_as_out_of_scope(self):
+        with self.assertRaises(TargetError):
+            parse_issue_arg("https://github.com/iolite-Team/agentic-loop/pull/9")
+
+    def test_issue_malformed(self):
+        for bad in ("not-an-issue", "owner/repo#abc", "0", "-3"):
+            with self.assertRaises(TargetError, msg=bad):
+                parse_issue_arg(bad)
+
+    def test_default_selection_is_org_wide(self):
+        sel = build_selection(None, None, ORG, ORG_REPOS)
+        self.assertIsNone(sel.pinned_name)
+        self.assertIsNone(sel.issue_number)
+        self.assertEqual(sel.names, ORG_REPOS)
+
+    def test_selection_by_repo_name(self):
+        sel = build_selection("iolite", None, ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["iolite"])
+        self.assertEqual(sel.pinned_repo, "iolite-Team/iolite")
+
+    def test_selection_by_full_repo_name_canonicalizes_case(self):
+        sel = build_selection("IOLITE-TEAM/Agentic-Loop", None, ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])  # canonical casing from org list
+
+    def test_selection_issue_url_pins_repo_and_number(self):
+        sel = build_selection(
+            None, "https://github.com/iolite-Team/agentic-loop/issues/9",
+            ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])
+        self.assertEqual(sel.pinned_name, "agentic-loop")
+        self.assertEqual(sel.issue_number, 9)
+        self.assertEqual(sel.describe(), "iolite-Team/agentic-loop#9")
+
+    def test_selection_owner_repo_hash(self):
+        sel = build_selection(None, "iolite-Team/website#3", ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["website"])
+        self.assertEqual(sel.issue_number, 3)
+
+    def test_bare_issue_number_searches_all_repos(self):
+        sel = build_selection(None, "42", ORG, ORG_REPOS)
+        self.assertIsNone(sel.pinned_name)
+        self.assertEqual(sel.names, ORG_REPOS)
+        self.assertEqual(sel.issue_number, 42)
+        self.assertIn("all 3 repo(s)", sel.describe())
+
+    def test_repo_plus_bare_issue_number(self):
+        sel = build_selection("agentic-loop", "9", ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])
+        self.assertEqual(sel.issue_number, 9)
+
+    def test_missing_repo_rejected(self):
+        with self.assertRaises(TargetError) as ctx:
+            build_selection("does-not-exist", None, ORG, ORG_REPOS)
+        self.assertIn("not in organization", str(ctx.exception))
+        self.assertIn("agentic-loop", str(ctx.exception))  # lists known repos
+
+    def test_missing_repo_in_issue_ref_rejected(self):
+        with self.assertRaises(TargetError):
+            build_selection(None, "iolite-Team/nope#1", ORG, ORG_REPOS)
+
+    def test_cross_org_repo_rejected(self):
+        with self.assertRaises(TargetError) as ctx:
+            build_selection("other-org/agentic-loop", None, ORG, ORG_REPOS)
+        self.assertIn("outside LOOP_ORG", str(ctx.exception))
+
+    def test_cross_org_issue_url_rejected(self):
+        with self.assertRaises(TargetError):
+            build_selection(None, "https://github.com/evil-corp/r/issues/1",
+                            ORG, ORG_REPOS)
+
+    def test_conflicting_repo_and_issue_rejected(self):
+        with self.assertRaises(TargetError):
+            build_selection("iolite", "agentic-loop#9", ORG, ORG_REPOS)
+
+    def test_consistent_repo_and_full_issue_ref_accepted(self):
+        sel = build_selection("agentic-loop", "iolite-Team/agentic-loop#9",
+                              ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])
+        self.assertEqual(sel.issue_number, 9)
+
+    def test_cli_parser_keeps_target_strings_and_documents_precedence(self):
+        from agentic_loop.main import build_parser
+        parser = build_parser()
+        ns = parser.parse_args(["--repo", "iolite-Team/iolite",
+                                "--issue", "https://github.com/o/r/issues/2",
+                                "--dry-run"])
+        self.assertEqual(ns.repo, "iolite-Team/iolite")
+        self.assertEqual(ns.issue, "https://github.com/o/r/issues/2")
+        self.assertTrue(ns.dry_run)
+        help_text = parser.format_help()
+        self.assertIn("OWNER/REPO#N", help_text)
+        self.assertIn("precedence", help_text.lower())
+
+
+class TestTargetEligibility(unittest.TestCase):
+    """The forced-target gate evaluator reuses the loop's safeguards."""
+
+    def _wf(self, gh=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        gh = gh or FakeGitHub()
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      log=lambda *a: None)
+        return wf, gh
+
+    def _now(self):
+        from datetime import datetime, timezone
+        return datetime(2026, 1, 20, tzinfo=timezone.utc)
+
+    def test_clean_issue_is_eligible(self):
+        wf, gh = self._wf()
+        issue = make_issue()
+        gh.issues["iolite-Team/testrepo"] = [issue]
+        elig = wf._evaluate_target("iolite-Team/testrepo", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+        self.assertEqual([g.name for g in elig.gates],
+                         ["assignee", "working label", "needs-info", "deferral",
+                          "merge state", "sufficiency"])
+
+    def test_foreign_active_assignee_blocks(self):
+        wf, gh = self._wf()
+        issue = make_issue(assignees=["bob"], updated_at="2026-01-19T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertFalse(elig.eligible)
+        self.assertTrue(any("assignee" in b for b in elig.blockers))
+
+    def test_stale_foreign_assignment_allows_takeover(self):
+        wf, _gh = self._wf()
+        issue = make_issue(assignees=["bob"], updated_at="2026-01-01T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+
+    def test_foreign_working_label_blocks(self):
+        wf, _gh = self._wf()
+        issue = make_issue(labels=["agent:working"], assignees=["bob"],
+                           updated_at="2026-01-19T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("working label" in b for b in elig.blockers))
+
+    def test_unanswered_needs_info_blocks(self):
+        wf, gh = self._wf()
+        issue = make_issue(labels=["agent:needs-info"])
+        wf.state.record_issue("r#42", needs_info_pinged="2026-01-19T00:00:00Z")
+        gh.issue_comments_map[("r", 42)] = []
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("needs-info" in b for b in elig.blockers))
+
+    def test_answered_needs_info_does_not_block(self):
+        wf, gh = self._wf()
+        issue = make_issue(labels=["agent:needs-info"], author="alice")
+        wf.state.record_issue("r#42", needs_info_pinged="2026-01-10T00:00:00Z")
+        gh.issue_comments_map[("r", 42)] = [
+            {"id": "1", "author": "alice", "body": "added details",
+             "created_at": "2026-01-15T00:00:00Z"}]
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+
+    def test_active_deferral_blocks(self):
+        wf, _gh = self._wf()
+        issue = make_issue()
+        wf.state.record_issue("r#42", deferred_until="2026-02-01T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("deferral" in b for b in elig.blockers))
+
+    def test_deferred_label_blocks_without_local_state(self):
+        wf, _gh = self._wf()  # recovery on a fresh runtime/state
+        issue = make_issue(labels=["agent:deferred"])
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("deferral" in b for b in elig.blockers))
+
+    def test_expired_deferral_does_not_block(self):
+        wf, _gh = self._wf()
+        issue = make_issue(labels=["agent:deferred"])
+        wf.state.record_issue("r#42", deferred_until="2026-01-01T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+
+    def test_open_linked_pr_blocks_duplicate_work(self):
+        wf, gh = self._wf()
+        issue = make_issue()
+        gh.prs["r"] = [{
+            "number": 77, "title": "feat: x (#42)", "body": "Closes #42",
+            "author": "loop-bot", "head_ref": "feat/42-x", "base_ref": "development",
+            "draft": False, "html_url": "", "issue_number": 77}]
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("merge state" in b and "PR #77" in b for b in elig.blockers))
+
+    def test_merged_linked_pr_blocks(self):
+        wf, gh = self._wf()
+        issue = make_issue()
+        gh.merged["r"] = [{
+            "number": 78, "title": "feat: x (#42)", "body": "Implements.\nCloses #42",
+            "author": "loop-bot", "head_ref": "feat/42-x", "base_ref": "development",
+            "draft": False, "html_url": "", "issue_number": 78}]
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("merge state" in b and "merged PR #78" in b
+                            for b in elig.blockers))
+
+    def test_state_tracked_pr_blocks(self):
+        wf, _gh = self._wf()
+        issue = make_issue()
+        wf.state.record_issue("r#42", pr_opened=True, pr_number=99)
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("PR #99" in b for b in elig.blockers))
+
+    def test_low_sufficiency_is_soft_gate_not_hard_block(self):
+        wf, _gh = self._wf()
+        issue = make_issue(title="fix", body="fix it")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        suff = next(g for g in elig.gates if g.name == "sufficiency")
+        self.assertFalse(suff.ok)
+        self.assertFalse(suff.hard)
+        self.assertTrue(elig.eligible)  # triage flow handles thin issues
+
+
+class TestPinnedIssueCycle(unittest.TestCase):
+    """End-to-end cycle behaviour with --repo/--issue selectors."""
+
+    def _setup(self, merge_mode="approved"):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", merge_mode=merge_mode)
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, agent_runner=fake_agent,
+                      log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_dry_run_prints_resolved_target_and_checks_without_writes(self):
+        wf, gh, _repo, _s = self._setup()
+        result = wf.run_cycle(only_issue="42", dry_run=True)
+        joined = "\n".join(result["actions"])
+        self.assertIn("resolved target iolite-Team/testrepo#42", joined)
+        self.assertIn("sufficiency", joined)
+        self.assertIn("assignee", joined)
+        self.assertIn("deferral", joined)
+        self.assertIn("merge state", joined)
+        self.assertIn("[dry-run] iolite-Team/testrepo#42", joined)
+        # No GitHub mutation may happen in dry-run.
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+        self.assertEqual(gh.calls_of("add_labels"), [])
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_number_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        result = wf.run_cycle(only_issue="42")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1, gh.calls)
+        # Bare number uniquely resolves to its repo and is shown up front.
+        self.assertIn("target: iolite-Team/testrepo#42", result["actions"])
+        self.assertTrue(any("resolved target iolite-Team/testrepo#42" in a
+                            for a in result["actions"]))
+
+    def test_ambiguous_bare_number_across_repos_rejected_before_sync(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.repos = ["testrepo", "otherrepo"]
+        gh.issues["iolite-Team/testrepo"] = [make_issue(number=7)]
+        gh.issues["iolite-Team/otherrepo"] = [make_issue(number=7)]
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError) as ctx:
+                wf.run_cycle(only_issue="7")
+            sync_mock.assert_not_called()
+        self.assertIn("ambiguous", str(ctx.exception).lower())
+        self.assertIn("otherrepo", str(ctx.exception))
+        self.assertEqual(gh.calls, [])
+
+    def test_forced_issue_url_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        url = "https://github.com/iolite-Team/testrepo/issues/42"
+        wf.run_cycle(only_issue=url)
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_forced_full_repo_and_number_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.run_cycle(only_repo="iolite-Team/testrepo", only_issue="42")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_forced_owner_repo_hash_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.run_cycle(only_issue="iolite-Team/testrepo#42")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_forced_deferred_issue_is_blocked_without_mutation(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.state.record_issue("iolite-Team/testrepo#42",
+                              deferred_until="2099-01-01T00:00:00Z")
+        result = wf.run_cycle(only_issue="42")
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertIn("deferral", joined)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+
+    def test_forced_foreign_assignee_is_blocked(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(assignees=["bob"], updated_at="2099-01-01T00:00:00Z")]
+        result = wf.run_cycle(only_issue="42")
+        self.assertIn("NOT eligible", "\n".join(result["actions"]))
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_needs_info_is_blocked(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(labels=["agent:needs-info"])]
+        wf.state.record_issue("iolite-Team/testrepo#42",
+                              needs_info_pinged="2099-01-01T00:00:00Z")
+        result = wf.run_cycle(only_issue="42")
+        self.assertIn("NOT eligible", "\n".join(result["actions"]))
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_issue_with_open_pr_is_blocked(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 55, "title": "feat: x (#42)", "body": "Closes #42",
+            "author": "loop-bot", "head_ref": "feat/42-x", "base_ref": "development",
+            "draft": False, "html_url": "", "issue_number": 55}]
+        result = wf.run_cycle(only_issue="42")
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertIn("merge state", joined)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_insufficient_issue_runs_triage_once_no_pr(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        prompts = []
+        wf.agent_runner = lambda prompt, cwd: prompts.append(prompt)
+        result = wf.run_cycle(only_issue="42")
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(len(prompts), 1)  # no repeated triage spam in pinned mode
+        self.assertTrue(all("TEXT ONLY" in p for p in prompts))
+        labels = [c for c in gh.calls_of("add_labels")]
+        self.assertTrue(any("agent:needs-info" in str(c) for c in labels), labels)
+        self.assertTrue(any("insufficient detail" in a for a in result["actions"]))
+
+    def test_missing_issue_raises_before_sync_or_writes(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError):
+                wf.run_cycle(only_issue="999")
+            sync_mock.assert_not_called()
+        self.assertEqual(gh.calls, [])  # no GitHub writes at all
+
+    def test_cross_org_target_raises_before_sync(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError):
+                wf.run_cycle(only_issue="https://github.com/evil-corp/r/issues/1")
+            sync_mock.assert_not_called()
+        self.assertEqual(gh.calls, [])
+
+    def test_missing_repo_raises_before_sync(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError):
+                wf.run_cycle(only_repo="ghost-repo")
+            sync_mock.assert_not_called()
+
+
+class TestMainTargetCli(unittest.TestCase):
+    """main() maps bad targets to exit code 2 without loading the real .env."""
+
+    def _patched_main(self, fake_gh):
+        import agentic_loop.main as main_mod
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        settings = Settings(repo_root=Path(tmp), env={}, home=Path(tmp) / "home",
+                            operator="loop-bot")
+        patches = [
+            mock.patch.object(main_mod.Settings, "from_env", return_value=settings),
+            mock.patch.object(main_mod, "_setup_logging"),
+            mock.patch.object(main_mod, "build_providers", return_value=[]),
+            mock.patch.object(main_mod, "GitHub", return_value=fake_gh),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return main_mod
+
+    def test_cross_org_target_exits_2(self):
+        main_mod = self._patched_main(FakeGitHub())
+        rc = main_mod.main(["--once", "--issue",
+                            "https://github.com/evil-corp/r/issues/1"])
+        self.assertEqual(rc, 2)
+
+    def test_dry_run_valid_target_exits_0(self):
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--dry-run", "--issue", "42"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
 
 
 if __name__ == "__main__":
