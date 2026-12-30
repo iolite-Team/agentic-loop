@@ -141,14 +141,23 @@ retries naturally.
 
 Default chain (`LOOP_PROVIDER_ORDER` overrides):
 
-| Provider | CLI | Key in `.env` | Default model (override via `LOOP_MODEL_*`) |
-| --- | --- | --- | --- |
-| `opencode-openrouter`, `kilo-openrouter` | opencode / kilo | `OPENROUTER_API_KEY` | `openrouter/auto` |
-| `opencode-groq`, `kilo-groq` | opencode / kilo | `GROQ_API_KEY` | `groq/llama-3.3-70b-versatile` |
-| `opencode-google`, `kilo-google` | opencode / kilo | `GEMINI_API_KEY` | `google/gemini-2.5-flash` |
-| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/claude-sonnet-5` |
-| `opencode-nvidia` | opencode | `buildNvidia` → injected as `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` |
-| `opencode-crowllm` | opencode | `crowllm` | auto-resolved from `https://crowllm.com/v1/models` (or `LOOP_MODEL_CROWLLM`) |
+| Provider | CLI | Key in `.env` | Model (override via `LOOP_MODEL_*`) | Health 2026-12-30 |
+| --- | --- | --- | --- | --- |
+| `opencode-nvidia` | opencode | `buildNvidia` → `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | ✅ working |
+| `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ✅ working |
+| `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ✅ working |
+| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ free-tier limit, resets daily |
+| `kilo-google` | kilo | `GEMINI_API_KEY` → `GOOGLE_GENERATIVE_AI_API_KEY` | `google/gemini-3.5-flash-lite` (kilo built-in) | ✅ working |
+| `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
+| `opencode-crowllm` | opencode | `crowllm` | auto-resolved catalogue model (custom provider) | ❌ key invalid (auto-cools; reactivates on replacement) |
+
+Known dead ends (verified, so the chain skips them fast): kilo gateway
+models need interactive `kilo auth login`; kilo's custom-provider schema
+is broken ("Model not found" despite registering); groq via kilo hits
+the free-tier 8k-TPM wall (agent prompts are ~14k tokens) — groq works
+through opencode's custom provider instead. Google retired
+`gemini-2.5-flash` for new users; groq retired
+`llama-3.3-70b-versatile` — the defaults above are the live ids.
 
 Commands used (probed against `--help` at build time):
 

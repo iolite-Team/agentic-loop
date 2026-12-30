@@ -152,15 +152,16 @@ def parse_activities_text(text: str) -> dict[str, list[tuple[str, str]]]:
     return routes
 
 
+# Verified working 2026-12-30 (see README provider-health notes):
+# nvidia, google, groq, zen-free first; openrouter/crowllm keys currently
+# dead (kept last so they auto-reactivate when topped up / replaced).
 DEFAULT_PROVIDER_ORDER = [
-    "opencode-openrouter",
-    "kilo-openrouter",
-    "opencode-groq",
-    "opencode-google",
-    "opencode-opencode",
     "opencode-nvidia",
-    "kilo-groq",
+    "opencode-google",
+    "opencode-groq",
+    "opencode-opencode",
     "kilo-google",
+    "opencode-openrouter",
     "opencode-crowllm",
 ]
 

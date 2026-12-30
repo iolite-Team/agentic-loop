@@ -22,12 +22,15 @@ from .config import Settings
 EXHAUSTION_RE = re.compile(
     r"rate.?limit|too many requests|\b429\b|quota|insufficient (credit|balance|funds|tokens?)|"
     r"exceeded your current quota|billing|payment required|\b402\b|free (usage )?limit|"
-    r"usage limit|tokens? exhausted|no credits?|out of (credits|tokens|quota)",
+    r"usage limit|limit exceeded|tokens? exhausted|no credits?|out of (credits|tokens|quota)|"
+    r"tokens per minute|\btpm\b",
     re.IGNORECASE,
 )
 DEAD_RE = re.compile(
     r"invalid (api )?key|invalid_api_key|unauthorized|\b401\b|\b403\b|authentication failed|"
-    r"provider not found|model not found|no such (provider|model)",
+    r"api key is not valid|key is not valid|api key is missing|key is missing|"
+    r"provider not found|model not found|no such (provider|model)|model unavailable|"
+    r"need to sign in|auth login",
     re.IGNORECASE,
 )
 
@@ -83,29 +86,58 @@ def resolve_crowllm_model(base_url: str, fetcher=None) -> str:
 
 
 # name, cli, source key in .env, env vars to inject {target: source_key},
-# model-settings key, default model, needs custom provider config file
+# model-settings key, default model, custom provider config (or None).
+# Custom configs register OpenAI-compatible providers (opencode.json in the
+# repo) because these CLIs' bundled catalogs don't include every provider —
+# verified 2026-12-30: groq/google/openrouter/crowllm work via custom config;
+# kilo has built-in groq/google but its custom-provider schema is broken.
+# Model IDs verified against live catalogs on 2026-12-30.
+_GOOGLE_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+_GOOGLE_MODEL = "gemini-3.5-flash-lite"  # gemini-2.5-flash retired for new users
+_GROQ_MODEL_ID = "openai/gpt-oss-120b"  # llama-3.3-70b-versatile retired
+
 _SPECS = [
-    ("opencode-openrouter", "opencode", "OPENROUTER_API_KEY",
-     {"OPENROUTER_API_KEY": "OPENROUTER_API_KEY"}, "OPENROUTER", "openrouter/auto", False),
-    ("kilo-openrouter", "kilo", "OPENROUTER_API_KEY",
-     {"OPENROUTER_API_KEY": "OPENROUTER_API_KEY"}, "OPENROUTER", "openrouter/auto", False),
-    ("opencode-groq", "opencode", "GROQ_API_KEY",
-     {"GROQ_API_KEY": "GROQ_API_KEY"}, "GROQ", "groq/llama-3.3-70b-versatile", False),
-    ("opencode-google", "opencode", "GEMINI_API_KEY",
-     {"GEMINI_API_KEY": "GEMINI_API_KEY", "GOOGLE_API_KEY": "GEMINI_API_KEY",
-      "GOOGLE_GENERATIVE_AI_API_KEY": "GEMINI_API_KEY"}, "GOOGLE", "google/gemini-2.5-flash", False),
-    ("opencode-opencode", "opencode", "OPENCODE_API_KEY",
-     {"OPENCODE_API_KEY": "OPENCODE_API_KEY"}, "OPENCODE", "opencode/claude-sonnet-5", False),
+    # (name, cli, key_source, inject, model_key, default_model, custom)
     ("opencode-nvidia", "opencode", "buildNvidia",
      {"NVIDIA_API_KEY": "buildNvidia"}, "NVIDIA",
-     "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", False),
-    ("kilo-groq", "kilo", "GROQ_API_KEY",
-     {"GROQ_API_KEY": "GROQ_API_KEY"}, "GROQ", "groq/llama-3.3-70b-versatile", False),
+     "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", None),
+    ("opencode-google", "opencode", "GEMINI_API_KEY",
+     {"GEMINI_API_KEY": "GEMINI_API_KEY", "GOOGLE_API_KEY": "GEMINI_API_KEY",
+      "GOOGLE_GENERATIVE_AI_API_KEY": "GEMINI_API_KEY"}, "GOOGLE",
+     f"gg/{_GOOGLE_MODEL}",
+     {"config_file": "opencode.json", "provider_key": "gg",
+      "npm": "@ai-sdk/openai-compatible", "name": "Google",
+      "base_url": _GOOGLE_OPENAI_BASE, "api_key_env": "GEMINI_API_KEY",
+      "models": {_GOOGLE_MODEL: {"id": _GOOGLE_MODEL, "name": _GOOGLE_MODEL}}}),
+    ("opencode-groq", "opencode", "GROQ_API_KEY",
+     {"GROQ_API_KEY": "GROQ_API_KEY"}, "GROQ",
+     "gq/gpt-oss-120b",
+     {"config_file": "opencode.json", "provider_key": "gq",
+      "npm": "@ai-sdk/openai-compatible", "name": "Groq",
+      "base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY",
+      "models": {"gpt-oss-120b": {"id": _GROQ_MODEL_ID, "name": _GROQ_MODEL_ID}}}),
+    ("opencode-opencode", "opencode", "OPENCODE_API_KEY",
+     {"OPENCODE_API_KEY": "OPENCODE_API_KEY"}, "OPENCODE",
+     "opencode/deepseek-v4.1-flash-free", None),
     ("kilo-google", "kilo", "GEMINI_API_KEY",
      {"GEMINI_API_KEY": "GEMINI_API_KEY", "GOOGLE_API_KEY": "GEMINI_API_KEY",
-      "GOOGLE_GENERATIVE_AI_API_KEY": "GEMINI_API_KEY"}, "GOOGLE", "google/gemini-2.5-flash", False),
+      "GOOGLE_GENERATIVE_AI_API_KEY": "GEMINI_API_KEY"}, "GOOGLE",
+     f"google/{_GOOGLE_MODEL}", None),
+    # Key currently exhausted ($0 per-key limit) — kept for when it's topped up.
+    ("opencode-openrouter", "opencode", "OPENROUTER_API_KEY",
+     {"OPENROUTER_API_KEY": "OPENROUTER_API_KEY"}, "OPENROUTER",
+     "or/auto",
+     {"config_file": "opencode.json", "provider_key": "or",
+      "npm": "@ai-sdk/openai-compatible", "name": "OpenRouter",
+      "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY",
+      "models": {"auto": {"id": "openrouter/auto", "name": "openrouter/auto"}}}),
+    # Key currently invalid — kept for when it's replaced.
     ("opencode-crowllm", "opencode", "crowllm",
-     {"CROWLLM_API_KEY": "crowllm"}, "CROWLLM", "", True),
+     {"CROWLLM_API_KEY": "crowllm"}, "CROWLLM", "", 
+     {"config_file": "opencode.json", "provider_key": "crowllm",
+      "npm": "@ai-sdk/openai-compatible", "name": "CrowLLM",
+      "base_url": "https://crowllm.com/v1", "api_key_env": "CROWLLM_API_KEY",
+      "models": {}}),
 ]
 
 
@@ -116,9 +148,8 @@ class Provider:
     cli_path: str
     model: str
     inject_values: dict[str, str] = field(default_factory=dict)  # env var -> secret value
-    custom_config: bool = False
+    custom: dict | None = None  # custom OpenAI-compatible provider config
     supports_standalone: bool = False
-    crowllm_base_url: str = "https://crowllm.com/v1"
 
     def command(self, prompt: str) -> list[str]:
         cmd = [self.cli_path, "run"]
@@ -158,7 +189,6 @@ def build_providers(settings: Settings, env: dict[str, str],
             help_cache[cli] = prober(cli, cli_paths.get(cli, cli)) if cli in cli_paths else ""
         return "--standalone" in help_cache[cli]
 
-    crowllm_model = settings.models.get("CROWLLM", "")
     crowllm_resolved = False
     providers: list[Provider] = []
     for name, cli, key_source, inject, model_key, default_model, custom in _SPECS:
@@ -167,23 +197,30 @@ def build_providers(settings: Settings, env: dict[str, str],
         secret = env.get(key_source, "").strip()
         if not secret:
             continue
+        custom = dict(custom) if custom else None
         model = settings.models.get(model_key, "") or default_model
         if custom and not model:
+            # CrowLLM-style: resolve a model id from the gateway catalogue.
             if not crowllm_resolved:
-                base = settings.env.get("LOOP_CROWLLM_BASE_URL", "").strip() or "https://crowllm.com/v1"
+                base = (settings.env.get("LOOP_CROWLLM_BASE_URL", "").strip()
+                        or custom.get("base_url", ""))
                 resolved = resolve_crowllm_model(base, crowllm_fetcher)
                 if resolved:
-                    crowllm_model = f"crowllm/{resolved}"
+                    short = resolved.split("/", 1)[1] if "/" in resolved else resolved
+                    custom["models"][short] = {"id": resolved, "name": resolved}
+                    model = f"{custom['provider_key']}/{short}"
                 crowllm_resolved = True
-            model = crowllm_model
             if not model:
-                continue  # cannot resolve a CrowLLM model; provider unavailable
+                continue  # cannot resolve a model; provider unavailable
+        if custom and custom.get("models") and model:
+            # Keep the config's model entry in sync with an env-overridden model.
+            short = model.split("/", 1)[1] if "/" in model else model
+            custom["models"].setdefault(short, {"id": short, "name": short})
         providers.append(Provider(
             name=name, cli=cli, cli_path=cli_paths[cli], model=model,
             inject_values={tgt: env.get(src, "") for tgt, src in inject.items()},
-            custom_config=custom,
+            custom=custom,
             supports_standalone=supports_standalone(cli),
-            crowllm_base_url=settings.env.get("LOOP_CROWLLM_BASE_URL", "").strip() or "https://crowllm.com/v1",
         ))
     order = {name: i for i, name in enumerate(settings.provider_order)}
     providers.sort(key=lambda p: (order.get(p.name, 1000), p.name))
@@ -278,8 +315,8 @@ def providers_for_activity(activity: str, providers: list[Provider],
             item = p
             if model:
                 m = model
-                if p.custom_config and not m.startswith("crowllm/"):
-                    m = f"crowllm/{m}"
+                if p.custom and "/" not in m:
+                    m = f"{p.custom['provider_key']}/{m}"
                 item = replace(p, model=m)
             key = (item.name, item.model)
             if key not in seen:
@@ -299,24 +336,27 @@ def _subprocess_runner(cmd, cwd, env, timeout):
         return None, out, err + "\n[loop] agent timed out"
 
 
-def _write_crowllm_config(cwd: Path, provider: Provider):
-    """Write a temporary opencode.json registering the CrowLLM provider.
+def _write_custom_provider_config(cwd: Path, provider: Provider):
+    """Write a temporary opencode.json registering a custom OpenAI-compatible
+    provider (groq/google/openrouter/crowllm) for one agent run.
 
     Returns a cleanup callable. Never overwrites an existing config.
     """
-    cfg_path = cwd / "opencode.json"
+    if not provider.custom:
+        return lambda: None
+    custom = provider.custom
+    cfg_path = cwd / custom.get("config_file", "opencode.json")
     if cfg_path.exists():
         return lambda: None
-    bare = provider.model.split("/", 1)[1] if "/" in provider.model else provider.model
     cfg = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
-            "crowllm": {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "CrowLLM",
-                "options": {"baseURL": provider.crowllm_base_url,
-                            "apiKey": "{env:CROWLLM_API_KEY}"},
-                "models": {bare: {"name": bare}},
+            custom["provider_key"]: {
+                "npm": custom.get("npm", "@ai-sdk/openai-compatible"),
+                "name": custom.get("name", provider.name),
+                "options": {"baseURL": custom["base_url"],
+                            "apiKey": "{env:" + custom["api_key_env"] + "}"},
+                "models": custom.get("models", {}),
             }
         },
     }
@@ -336,7 +376,7 @@ def run_provider(provider: Provider, prompt: str, cwd: Path, base_env: dict,
     runner = runner or _subprocess_runner
     env = dict(base_env)
     env.update(provider.inject_values)
-    cleanup = _write_crowllm_config(cwd, provider) if provider.custom_config else (lambda: None)
+    cleanup = _write_custom_provider_config(cwd, provider)
     try:
         rc, out, err = runner(provider.command(prompt), cwd, env, timeout)
     finally:

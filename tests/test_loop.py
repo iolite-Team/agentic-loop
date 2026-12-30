@@ -235,12 +235,19 @@ class TestConfigAndProviders(unittest.TestCase):
             crowllm_fetcher=lambda base: [{"id": "some-model"}],
         )
         names = [p.name for p in providers]
-        self.assertIn("opencode-openrouter", names)
         self.assertIn("opencode-nvidia", names)
-        self.assertLess(names.index("opencode-openrouter"), names.index("opencode-groq"))
+        self.assertIn("opencode-google", names)
+        # working providers first, dead-key providers last
+        self.assertLess(names.index("opencode-nvidia"), names.index("opencode-google"))
+        self.assertLess(names.index("opencode-google"), names.index("opencode-groq"))
+        self.assertLess(names.index("opencode-groq"), names.index("opencode-openrouter"))
         by_name = {p.name: p for p in providers}
         self.assertEqual(by_name["opencode-nvidia"].inject_values["NVIDIA_API_KEY"], "nvapi-x")
         self.assertEqual(by_name["opencode-crowllm"].model, "crowllm/some-model")
+        self.assertIsNotNone(by_name["opencode-groq"].custom)
+        self.assertEqual(by_name["opencode-groq"].model, "gq/gpt-oss-120b")
+        self.assertEqual(by_name["opencode-groq"].custom["models"]["gpt-oss-120b"]["id"],
+                         "openai/gpt-oss-120b")
         self.assertTrue(by_name["opencode-openrouter"].supports_standalone)
         cmd = by_name["opencode-openrouter"].command("hi")
         self.assertIn("--standalone", cmd)
@@ -258,9 +265,48 @@ class TestConfigAndProviders(unittest.TestCase):
     def test_classify_and_scrub(self):
         self.assertEqual(classify_failure("Error 429: rate limit exceeded"), "exhausted")
         self.assertEqual(classify_failure("insufficient credit balance"), "exhausted")
+        self.assertEqual(classify_failure("Key limit exceeded (total limit). $0.00 of $0.00 used"),
+                         "exhausted")
+        self.assertEqual(classify_failure("Request too large ... tokens per minute (TPM): Limit 8000"),
+                         "exhausted")
+        self.assertEqual(classify_failure("Free usage limit reached"), "exhausted")
         self.assertEqual(classify_failure("401 Unauthorized: invalid api key"), "dead")
+        self.assertEqual(classify_failure("Error: This API key is not valid."), "dead")
+        self.assertEqual(classify_failure("Model unavailable: openrouter/auto"), "dead")
+        self.assertEqual(classify_failure("You need to sign in to use this model"), "dead")
         self.assertIsNone(classify_failure("all tests passed"))
         self.assertEqual(scrub("key is sekret123 ok", ["sekret123"]), "key is *** ok")
+
+    def test_write_custom_provider_config(self):
+        from agentic_loop.providers import _write_custom_provider_config
+        p = Provider(name="opencode-groq", cli="opencode", cli_path="/fake/opencode",
+                     model="gq/gpt-oss-120b",
+                     custom={"config_file": "opencode.json", "provider_key": "gq",
+                             "npm": "@ai-sdk/openai-compatible", "name": "Groq",
+                             "base_url": "https://api.groq.com/openai/v1",
+                             "api_key_env": "GROQ_API_KEY",
+                             "models": {"gpt-oss-120b": {"id": "openai/gpt-oss-120b"}}})
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            cleanup = _write_custom_provider_config(cwd, p)
+            cfg = json.loads((cwd / "opencode.json").read_text())
+            self.assertIn("gq", cfg["provider"])
+            self.assertEqual(cfg["provider"]["gq"]["options"]["apiKey"], "{env:GROQ_API_KEY}")
+            self.assertEqual(cfg["provider"]["gq"]["models"]["gpt-oss-120b"]["id"],
+                             "openai/gpt-oss-120b")
+            # existing config is never overwritten; its cleanup is a no-op
+            (cwd / "opencode.json").write_text("{}")
+            cleanup2 = _write_custom_provider_config(cwd, p)
+            self.assertEqual((cwd / "opencode.json").read_text(), "{}")
+            cleanup2()
+            self.assertEqual((cwd / "opencode.json").read_text(), "{}")
+            cleanup()  # first cleanup removes the config file
+            self.assertFalse((cwd / "opencode.json").exists())
+        # no custom -> no file written
+        p2 = Provider(name="x", cli="opencode", cli_path="/fake/opencode", model="m/x")
+        with tempfile.TemporaryDirectory() as td:
+            _write_custom_provider_config(Path(td), p2)
+            self.assertFalse((Path(td) / "opencode.json").exists())
 
     def test_run_provider_exhaustion(self):
         p = Provider(name="opencode-x", cli="opencode", cli_path="/fake/opencode",
