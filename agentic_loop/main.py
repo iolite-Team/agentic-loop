@@ -104,6 +104,18 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
     return 0
 
 
+def earliest_provider_wake(state, cap: int) -> int:
+    """Seconds to sleep after 'all providers exhausted': until the earliest
+    cooldown expires (capped), so transient limits don't cause long rests."""
+    now = time.time()
+    untils = [p.get("exhausted_until", 0)
+              for p in state.data.get("providers", {}).values()
+              if p.get("exhausted_until", 0) > now]
+    if not untils:
+        return max(60, cap)
+    return max(60, min(cap, int(min(untils) - now) + 30))
+
+
 def _setup_logging(settings: Settings) -> None:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -167,10 +179,10 @@ def main(argv: list[str] | None = None) -> int:
                 for a in result["actions"]:
                     log.info("cycle: %s", a)
                 if result["exhausted"]:
-                    wf.state.clear_provider_cooldowns()
-                    log.warning("all providers exhausted — sleeping %ss then retrying",
-                                settings.retry_after_seconds)
-                    time.sleep(settings.retry_after_seconds)
+                    wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
+                    log.warning("all providers exhausted — earliest provider retryable "
+                                "in %ss; sleeping %ss (cooldowns kept)", wake, wake)
+                    time.sleep(wake)
                 else:
                     time.sleep(settings.poll_seconds)
         except KeyboardInterrupt:

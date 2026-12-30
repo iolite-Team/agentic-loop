@@ -21,9 +21,10 @@ from agentic_loop.prompts import (
     build_possible_issues_prompt,
     parse_issue_draft,
 )
+from agentic_loop.main import earliest_provider_wake
 from agentic_loop.providers import (
-    AgentResult, Provider, build_providers, classify_failure, extract_reply_text,
-    providers_for_activity, resolve_crowllm_model, run_provider, scrub,
+    AgentResult, Provider, build_providers, classify_failure, classify_provider_cooldown,
+    extract_reply_text, providers_for_activity, resolve_crowllm_model, run_provider, scrub,
 )
 from agentic_loop.state import State
 import agentic_loop.github as gh_mod
@@ -1204,6 +1205,50 @@ class TestOnItDedupe(unittest.TestCase):
         wf.run_cycle()
         on_it_comments = [c for c in gh.calls_of("comment_issue") if c[3] == "On it!"]
         self.assertEqual(len(on_it_comments), 1)
+
+
+class TestSmartCooldowns(unittest.TestCase):
+    def test_classify_transient_retrydelay(self):
+        # Google's real error: retryDelay 58s -> minutes, not an hour.
+        cd = classify_provider_cooldown(
+            'google.rpc.RetryInfo "retryDelay": "58s"', default=3600)
+        self.assertLessEqual(cd, 300)
+        self.assertGreaterEqual(cd, 60)
+
+    def test_classify_try_again(self):
+        self.assertEqual(
+            classify_provider_cooldown("please try again in 2 minutes", 3600), 240)
+
+    def test_classify_tpm(self):
+        self.assertEqual(
+            classify_provider_cooldown("Request too large ... tokens per minute (TPM): Limit 8000",
+                                       3600), 300)
+
+    def test_classify_daily(self):
+        self.assertEqual(
+            classify_provider_cooldown("Error: Free usage limit reached (daily)", 3600),
+            6 * 3600)
+
+    def test_classify_unknown_keeps_default(self):
+        self.assertEqual(classify_provider_cooldown("quota exceeded", 3600), 3600)
+
+    def test_earliest_provider_wake(self):
+        import time as _t
+        now = _t.time()
+
+        class S:
+            data = {"providers": {
+                "a": {"exhausted_until": now + 120},
+                "b": {"exhausted_until": now + 3600},
+                "c": {"exhausted_until": now - 10},  # expired
+            }}
+        wake = earliest_provider_wake(S(), 3600)
+        self.assertLessEqual(wake, 180)   # wakes for provider 'a' soon
+        self.assertGreaterEqual(wake, 60)
+
+        class Empty:
+            data = {}
+        self.assertEqual(earliest_provider_wake(Empty(), 900), 900)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,10 @@ from .config import Settings
 from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
 from .github import GitHub, sync_repos
-from .providers import Provider, extract_reply_text, providers_for_activity, run_provider
+from .providers import (
+    Provider, classify_provider_cooldown, extract_reply_text,
+    providers_for_activity, run_provider,
+)
 from .state import State
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
@@ -389,10 +392,14 @@ class Workflow:
                 return res
             tried.append(p.name)
             if res.classification in ("exhausted", "dead"):
+                cooldown = (classify_provider_cooldown(
+                    res.output_tail, self.s.provider_cooldown_seconds)
+                    if res.classification == "exhausted"
+                    else self.s.provider_cooldown_seconds)
                 self.state.mark_provider_exhausted(
-                    p.name, self.s.provider_cooldown_seconds,
+                    p.name, cooldown,
                     f"{res.classification}: {res.output_tail[-160:]}")
-                self.log(f"provider {p.name} {res.classification} — rotating to next")
+                self.log(f"provider {p.name} {res.classification} for {cooldown}s — rotating to next")
             else:
                 self.log(f"provider {p.name} failed ({res.classification}), trying next")
         raise AllProvidersExhausted(tried or [p.name for p in chain])

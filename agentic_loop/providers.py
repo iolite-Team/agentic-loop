@@ -44,6 +44,39 @@ def classify_failure(text: str) -> str | None:
     return None
 
 
+_RETRY_DELAY_RE = re.compile(r"retrydelay\D{0,6}(\d+)\s*s", re.IGNORECASE)
+_RETRY_IN_RE = re.compile(
+    r"(?:retry|try again|wait)\D{0,15}(\d+)\s*(second|minute|hour)s?\b", re.IGNORECASE)
+_TRANSIENT_RE = re.compile(
+    r"tokens per minute|\btpm\b|rate.?limit|\b429\b|resource.{0,25}exhausted|temporar",
+    re.IGNORECASE)
+_DAILY_RE = re.compile(
+    r"\bdaily\b|per day|\b24 ?hours?\b|resets? (at|in|tomorrow)|free usage limit reached",
+    re.IGNORECASE)
+
+
+def classify_provider_cooldown(text: str, default: int = 3600) -> int:
+    """Cooldown seconds for an exhausted provider, derived from the error.
+
+    Transient limits (per-minute TPM, an explicit retryDelay) recover in
+    minutes and must not be parked for an hour; daily/free-tier caps wait
+    hours; unknown failures keep the configured default.
+    """
+    text = text or ""
+    m = _RETRY_DELAY_RE.search(text)
+    if m:
+        return max(60, min(int(m.group(1)) * 3, 1800))
+    m = _RETRY_IN_RE.search(text)
+    if m:
+        secs = int(m.group(1)) * {"second": 1, "minute": 60, "hour": 3600}[m.group(2).lower()]
+        return max(60, min(secs * 2, 3600))
+    if _DAILY_RE.search(text):
+        return max(default, 6 * 3600)
+    if _TRANSIENT_RE.search(text):
+        return min(default, 300)
+    return default
+
+
 def scrub(text: str, secrets) -> str:
     out = text
     for s in sorted({s for s in secrets if s and len(s) >= 6}, key=len, reverse=True):
