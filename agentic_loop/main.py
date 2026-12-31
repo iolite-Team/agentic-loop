@@ -14,9 +14,44 @@ from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
 from .providers import _SPECS, build_providers, providers_for_activity
 from .state import State
+from .targeting import TargetError, parse_repo_arg
 from .workflow import Workflow
 
 log = logging.getLogger("agentic-loop")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agentic-loop",
+        description=__doc__,
+        epilog=(
+            "Targeting precedence (#9): an explicit OWNER/REPO inside --issue "
+            "(URL or OWNER/REPO#N) pins the repository; a bare issue number uses "
+            "--repo when given, otherwise every org repo is searched. --repo "
+            "accepts a name or OWNER/REPO. Targets outside LOOP_ORG, unknown "
+            "repos/issues, or conflicting --repo/--issue values fail before any "
+            "mutation. A forced issue still passes label/assignment/defer/merge "
+            "and sufficiency checks; use --dry-run to see the resolved target "
+            "and per-check eligibility reasons. PR URLs are not supported."),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--once", action="store_true", help="run one cycle and exit (cron/timer mode; default)")
+    group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
+    group.add_argument("--doctor", action="store_true", help="check environment and exit")
+    parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
+    parser.add_argument("--repo", metavar="NAME|OWNER/REPO",
+                        help="limit to one repository: a name in LOOP_ORG (e.g. iolite) "
+                             "or OWNER/REPO (e.g. iolite-Team/iolite); a repo URL also works")
+    parser.add_argument("--issue", metavar="N|URL|OWNER/REPO#N",
+                        help="force one issue: number (42, searched in --repo or all org repos), "
+                             "issue URL (https://github.com/OWNER/REPO/issues/42), or "
+                             "OWNER/REPO#42. Safeguards still apply; combine with --dry-run "
+                             "to inspect eligibility")
+    parser.add_argument("--draft-issue", metavar="TEXT",
+                        help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
+    parser.add_argument("--post", action="store_true",
+                        help="with --draft-issue: actually create the issue in --repo (default iolite)")
+    return parser
 
 
 def _version_of(cmd: str) -> str:
@@ -135,18 +170,7 @@ def _setup_logging(settings: Settings) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agentic-loop", description=__doc__)
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--once", action="store_true", help="run one cycle and exit (cron/timer mode; default)")
-    group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
-    group.add_argument("--doctor", action="store_true", help="check environment and exit")
-    parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
-    parser.add_argument("--repo", help="limit to one repo name in the org")
-    parser.add_argument("--issue", type=int, help="force a specific issue number")
-    parser.add_argument("--draft-issue", metavar="TEXT",
-                        help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
-    parser.add_argument("--post", action="store_true",
-                        help="with --draft-issue: actually create the issue in --repo (default iolite)")
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -161,7 +185,18 @@ def main(argv: list[str] | None = None) -> int:
         return doctor(settings, env, gh, providers)
 
     if args.draft_issue:
-        repo_name = args.repo or "iolite"
+        repo_name = "iolite"
+        if args.repo:
+            try:
+                ref = parse_repo_arg(args.repo)
+            except TargetError as e:
+                log.error("invalid --repo target: %s", e)
+                return 2
+            if ref.owner and ref.owner.lower() != settings.org.lower():
+                log.error("invalid --repo target: owner %r is outside LOOP_ORG=%r",
+                          ref.owner, settings.org)
+                return 2
+            repo_name = ref.name
         parsed = wf.draft_issue(args.draft_issue, repo_name)
         if not parsed:
             log.error("could not draft an issue (issue_creation providers unavailable or unparsable output)")
@@ -181,7 +216,12 @@ def main(argv: list[str] | None = None) -> int:
                  settings.org, settings.home, len(providers), settings.merge_mode)
         try:
             while True:
-                result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
+                try:
+                    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
+                except TargetError as e:
+                    # Fixed CLI target is invalid/out-of-org; sleeping won't fix it.
+                    log.error("invalid target — exiting: %s", e)
+                    return 2
                 for a in result["actions"]:
                     log.info("cycle: %s", a)
                 if result["exhausted"]:
@@ -195,7 +235,11 @@ def main(argv: list[str] | None = None) -> int:
             log.info("daemon stopped by user")
             return 0
 
-    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+    try:
+        result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+    except TargetError as e:
+        log.error("invalid target — no changes made: %s", e)
+        return 2
     for a in result["actions"]:
         log.info("cycle: %s", a)
     if not result["actions"]:

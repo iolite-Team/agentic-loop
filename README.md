@@ -117,12 +117,59 @@ python3 loop.py --doctor                  # env, CLIs, keys, org access
 python3 loop.py --dry-run                 # plan a cycle, change nothing
 python3 loop.py --once                    # one cycle (cron/timer mode)
 python3 loop.py --daemon                  # continuous until Ctrl-C
-python3 loop.py --once --repo iolite --issue 42   # force one issue
+python3 loop.py --once --repo iolite --issue 42   # focus one issue
 make test                                 # offline unit/integration tests
 ```
 
 Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
 `runtime/state.json` (provider cooldowns, PR comment cursors, issue records).
+
+### Targeting a specific repo or issue
+
+By default the loop scans **every** repo in `LOOP_ORG` and picks by
+priority. `--repo` and `--issue` narrow that for recovery or focused work:
+
+```sh
+# repository: bare name or owner/repo (a GitHub repo URL also works)
+python3 loop.py --once --repo iolite
+python3 loop.py --once --repo iolite-Team/iolite
+
+# issue: number, owner/repo#N, or a full issue URL
+python3 loop.py --once --repo iolite --issue 42
+python3 loop.py --once --issue iolite-Team/agentic-loop#9
+python3 loop.py --once --issue https://github.com/iolite-Team/agentic-loop/issues/9
+
+# inspect the resolved target + every eligibility check, change nothing
+python3 loop.py --dry-run --issue iolite-Team/agentic-loop#9
+```
+
+**Precedence (unambiguous):**
+
+1. An explicit `OWNER/REPO` inside `--issue` (URL or `OWNER/REPO#N`) pins
+   both repository and issue. If `--repo` is also given and names a
+   *different* repository, the run aborts as a conflicting target.
+2. A bare issue number (`--issue 42`) uses `--repo` when supplied; without
+   `--repo` the number is searched across all org repos. A unique match
+   pins that repo for the cycle; if the same number is open in several
+   repos the target is rejected as ambiguous (re-run with `--repo` or a
+   full `OWNER/REPO#N` / URL).
+3. `--repo` alone restricts the whole cycle (PR feedback, defer commands,
+   issue picking, housekeeping) to that repository; without `--issue` the
+   normal priority/eligibility selection runs inside it.
+4. `--repo` accepts a bare name or `OWNER/REPO`; the owner must equal
+   `LOOP_ORG` (default `iolite-Team`).
+
+**Safety is not bypassed.** A forced issue still passes the same gates as
+priority selection: foreign/active assignees and `agent:working`,
+`agent:needs-info` (unless the author replied), deferral (state or the
+`agent:deferred` label), existing open/merged PRs (merge state), and the
+sufficiency score (thin issues still get the detail-request flow instead
+of an agent run). `--dry-run` prints the resolved target and one line per
+check with the reason it is or isn't eligible. Malformed selectors,
+unknown repos/issues, cross-org owners, and conflicting `--repo`/`--issue`
+values fail **before any sync or GitHub mutation** (exit code 2). Pull-request
+URLs are not accepted as issue targets — PR feedback is handled by the
+normal PR flow.
 
 ## What a cycle does
 
