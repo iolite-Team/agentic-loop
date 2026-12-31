@@ -36,6 +36,7 @@ own machine or server; it is not a hosted service.
 | --- | --- |
 | Install and configure a machine | [`install.sh`](install.sh) and [Deploy on a new PC](#deploy-on-a-new-pc-one-script) |
 | Check credentials and provider routes | [`python3 loop.py --doctor`](#run-it-manually) |
+| Check status without running a cycle | `aloop info` (installed by `install.sh`) |
 | Preview a cycle without making changes | [`python3 loop.py --dry-run`](#run-it-manually) |
 | Learn the issue, test, and merge gates | [What a cycle does](#what-a-cycle-does) and [Safety rules](#safety-rules-baked-in) |
 | Configure providers or task routing | [Provider setup](#providers-keys--opencodekilo-rotation) and [`activities.ini`](#task-routing-activitiesini) |
@@ -617,10 +618,57 @@ on ubuntu-latest, macos-latest and windows-latest on every push and PR.
   ruleset), squash/rebase only, branches auto-delete on merge.
 - One issue at a time by default; dirty checkouts are skipped, not reset.
 
+## Installed CLI: `aloop`
+
+`install.sh` installs an `aloop` command into the user's command path
+(`~/.local/bin/aloop` by default; override with `AL_LOOP_BIN_DIR`).
+The command is a small launcher; the implementation is
+`agentic_loop/cli.py` (also runnable from a checkout: `./aloop info`).
+
+Commands:
+
+- `aloop info` — read-only status report. It reads the
+  machine-readable `status` section of `runtime/state.json`
+  (written by the loop's cycle tracking) and never writes state. It
+  reports:
+  - loop running/idle/stale and the installed version,
+  - active agent/provider, current work, last cycle,
+  - configured agents (from the registry) with their actions and
+    permissions,
+  - configured provider credentials: key names only, with
+    present/missing (never values),
+  - registry validation problems.
+- `aloop version` (or `aloop --version`) — installed version.
+- `aloop help` — usage.
+
+Missing, stale, or unreadable status is reported explicitly; the CLI
+never writes state.
+
+## Agent registry (`agents.ini`)
+
+`agents.ini` is the canonical registry of which agent handles each
+responsibility/action and which permissions that agent has or
+needs. Actions: `issue_triage`, `issue_creation`, `coding`, `repair`,
+`pr_feedback`, `comment_reply`, `merge`, `handoff`. Agents:
+`loop`, `opencode`, `kilo`, `human`. It is cross-checked against the
+per-activity provider routes in `activities.ini` by
+`validate_registry` / `load_registry_checked` (run by `aloop info`
+and `python3 loop.py --doctor`). Keep it updated whenever agents,
+actions, or permissions change.
+
+## Versioning
+
+agentic-loop uses semantic versions. The version lives in
+`agentic_loop/__init__.py` (`__version__`, currently `0.1.0`).
+Bump it in a PR; `aloop version` and `aloop info` report the
+installed version, and `install.sh` prints the version when it
+installs `aloop`. Releases are tagged `v<version>`.
+
 ## Layout
 
 ```
 loop.py                  entry shim
+aloop                   CLI shim (info/version; installed by install.sh)
 agentic_loop/
   config.py              .env parsing + Settings
   messages.py            static comment templates (messages.ini)
@@ -628,13 +676,17 @@ agentic_loop/
   github.py              gh-based GitHub client + org repo sync
   workflow.py            the cycle: PR feedback, issues, tests, PRs, merges
   prompts.py             agent prompts + GitHub comments
-  state.py               runtime/state.json (cooldowns, cursors)
+  state.py               runtime/state.json (cooldowns, cursors, status)
+  status.py              `aloop info`: status collection + rendering
+  cli.py                 aloop CLI entry (info/version)
+  registry.py            agents.ini registry loading + validation
   main.py                --doctor/--once/--daemon/--dry-run
-install.sh               one-script deploy (deps, clone, env, schedule, doctor)
+install.sh               one-script deploy (deps, clone, env, schedule, doctor, aloop)
 deploy/                  systemd + cron templates
 tests/test_loop.py       offline tests (fakes + temp git repos, no keys spent)
 .env.example             provider keys + every LOOP_* setting
 activities.ini           per-activity provider routing (fallback order)
+agents.ini               canonical agent responsibility/action/permission registry
 messages.ini             static comment templates (kickoff "On it!")
 .env                     real keys — gitignored, local only
 runtime/                 state + logs — gitignored

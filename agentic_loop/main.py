@@ -12,6 +12,7 @@ from pathlib import Path
 from .config import ACTIVITY_NAMES, Settings
 from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
+from .registry import load_registry_checked
 from .providers import _SPECS, build_providers, providers_for_activity
 from .secrets import RedactingLogFilter, secret_env_values
 from .state import State
@@ -146,6 +147,15 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
     check("merge mode", settings.merge_mode in ("approved", "admin-bypass"),
           f"{settings.merge_mode}" + (" ⚠️ solo mode: loop merges its own PRs after green tests" if settings.merge_mode == "admin-bypass" else " (merge only after a reviewer approves)"),
           critical=False)
+    # Agent responsibility/action/permission registry (agents.ini).
+    registry, registry_problems = load_registry_checked(
+        settings.repo_root, settings.activity_routes)
+    if registry is None:
+        check("agent registry", False, "; ".join(registry_problems) or "unavailable",
+              critical=False)
+    else:
+        check("agent registry", not registry_problems,
+              "; ".join(registry_problems) or "ok", critical=False)
 
     for name, ok, detail, _crit in checks:
         log.info("[%s] %s%s", "OK " if ok else "FAIL", name, f" — {detail}" if detail else "")

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import prompts
+from . import __version__, prompts
 from .config import Settings
 from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
@@ -584,6 +584,30 @@ class Workflow:
     def push_branch(self, cwd: Path, branch: str) -> None:
         self._git(cwd, "push", "-u", "origin", branch)
 
+    # -- machine-readable status for `aloop info` (best-effort, never fatal) -----
+    def _status_update(self, **fields) -> None:
+        try:
+            self.state.record_status(**fields)
+        except Exception as e:  # status telemetry must never break a cycle
+            self.log(f"status recording failed (continuing): {e}")
+
+    def _status_cycle_started(self, dry_run: bool) -> None:
+        if dry_run:
+            return
+        try:
+            self.state.cycle_started(__version__)
+        except Exception as e:
+            self.log(f"status recording failed (continuing): {e}")
+
+    def _status_cycle_finished(self, actions, dry_run: bool,
+                                exhausted: bool = False) -> None:
+        if dry_run:
+            return
+        try:
+            self.state.finish_cycle(actions, exhausted=exhausted)
+        except Exception as e:
+            self.log(f"status recording failed (continuing): {e}")
+
     # -- agent execution -----------------------------------------------------------
     def _run_agent(self, prompt: str, cwd: Path, activity: str = "coding"):
         if self.agent_runner is not None:
@@ -599,6 +623,7 @@ class Workflow:
                 self.log(f"provider {p.name}: in cooldown, skipping")
                 continue
             self.log(f"agent run via {p.name} (model {p.model}) in {cwd}")
+            self._status_update(activity=activity, provider=p.name)
             res = run_provider(p, prompt, cwd, base_env, self.s.agent_timeout_seconds)
             last = res
             if res.ok:
@@ -766,6 +791,7 @@ class Workflow:
                 names = selection.names
         if manual_target:
             actions.append(f"target: {selection.describe()}")
+        self._status_cycle_started(dry_run)
         actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log,
                               only_repo=only_repo)
         pr_actioned = False
@@ -806,6 +832,7 @@ class Workflow:
                 # sufficiency) and process it at most once — never fall back to
                 # priority picking another issue.
                 actions += self._run_pinned_issue(selection, me, now, dry_run)
+                self._status_cycle_finished(actions, dry_run)
                 return {"actions": actions, "exhausted": False, "me": me}
             # Pick issues and work them. If one can't be done right now
             # (agent failure, no changes, deferred, needs-info), record why
@@ -942,7 +969,9 @@ class Workflow:
                         actions.append(act)
         except AllProvidersExhausted as e:
             actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
+            self._status_cycle_finished(actions, dry_run, exhausted=True)
             return {"actions": actions, "exhausted": True, "me": me}
+        self._status_cycle_finished(actions, dry_run)
         return {"actions": actions, "exhausted": False, "me": me}
 
     # -- forced-target eligibility (#9) ------------------------------------------------
@@ -1773,6 +1802,7 @@ class Workflow:
             return (f"[dry-run] {key} '{issue['title']}' score={score} milestone={ms} "
                     f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}",
                     "skipped")
+        self._status_update(current_work=key)
         # FIRST THING: assign ourselves, then immediately post the static
         # on-it comment from messages.ini (default "On it!") — before
         # milestone, labels, or any model call, so the author sees the
@@ -2015,6 +2045,7 @@ class Workflow:
             if bypass_merge:
                 return f"[dry-run] {key}: admin-bypass — would re-run tests and merge (no approval)"
             return None
+        self._status_update(current_work=key)
         if feedback:
             has_changes = any(r["state"] == "CHANGES_REQUESTED" for r in reviews)
             kind = classify_feedback(feedback, has_changes)
