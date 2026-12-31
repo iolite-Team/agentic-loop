@@ -5,7 +5,8 @@ when their API key is present in .env and their CLI binary exists.
 When an agent run fails with quota/rate-limit/auth errors the provider
 is marked exhausted (see state.py) and the next provider in the chain
 is tried — the daemon keeps going until every provider is exhausted,
-then sleeps LOOP_RETRY_AFTER_SECONDS and retries from the top.
+then sleeps until the earliest provider cooldown expires (capped by
+LOOP_RETRY_AFTER_SECONDS) and retries from the top.
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ def classify_failure(text: str) -> str | None:
 
 _RETRY_DELAY_RE = re.compile(r"retrydelay\D{0,6}(\d+)\s*s", re.IGNORECASE)
 _RETRY_IN_RE = re.compile(
-    r"(?:retry|try again|wait)\D{0,15}(\d+)\s*(second|minute|hour)s?\b", re.IGNORECASE)
+    r"(?:retry|try again|wait)\D{0,15}(\d+)\s*(second|minute|hour|s)s?\b", re.IGNORECASE)
 _TRANSIENT_RE = re.compile(
     r"tokens per minute|\btpm\b|rate.?limit|\b429\b|resource.{0,25}exhausted|temporar",
     re.IGNORECASE)

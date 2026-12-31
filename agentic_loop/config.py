@@ -220,6 +220,9 @@ class Settings:
     # one only after LOOP_FAILED_RETRY_SECONDS.
     max_attempts_per_cycle: int = 5  # issue attempts (incl. failures) per cycle
     failed_retry_seconds: int = 3600  # cooldown before re-picking a failed issue
+    # When false (default), _pick_issue does not skip issues for bookkeeping
+    # reasons (already attempted this cycle, in a failure/deferral cooldown).
+    allow_issue_skip: bool = False
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -311,6 +314,7 @@ class Settings:
             max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
+            allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
             messages_file=messages_file,
             messages=messages,
         )

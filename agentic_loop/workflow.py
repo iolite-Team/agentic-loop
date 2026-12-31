@@ -821,7 +821,8 @@ class Workflow:
             labels = {str(l).lower() for l in issue.get("labels", [])}
             # Excluded ("least-preferred") labels make the issue ineligible for
             # normal selection — it is never forced just because it ranks high.
-            if labels & excluded:
+            # Skippable only when LOOP_ALLOW_ISSUE_SKIP is true.
+            if labels & excluded and self.s.allow_issue_skip:
                 continue
             if self.s.label_needs_info in labels:
                 # Unblock when the author answered our detail request.
@@ -845,9 +846,10 @@ class Workflow:
             if assignees and not mine and not stale:
                 continue  # assigned to a human/other (not stale)
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
-            if skip_keys and f"{repo}#{issue['number']}" in skip_keys:
+            if (skip_keys and f"{repo}#{issue['number']}" in skip_keys
+                    and self.s.allow_issue_skip):
                 continue  # already attempted this cycle — don't retry it now
-            if rec.get("pr_opened"):
+            if rec.get("pr_opened") and self.s.allow_issue_skip:
                 continue  # handled by PR-feedback path
             failed_until = rec.get("failed_until", "")
             if failed_until:
@@ -855,7 +857,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: failed recently, "
                                  f"retry after {failed_until}")
                         continue
@@ -866,7 +868,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: deferred until {deferred}")
                         continue
                     # Deferral expired — resume automatically.
