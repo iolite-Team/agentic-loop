@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .defer import parse_defer_default
 from .messages import DEFAULT_MESSAGES_TEXT, load_messages, parse_messages_text
+from .update import UpdateSettings, normalize_interval
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -185,6 +186,25 @@ DEFAULT_PROVIDER_ORDER = [
 ]
 
 
+def _update_settings_from_env(env: dict) -> UpdateSettings:
+    enabled = _bool(env, "LOOP_AUTO_UPDATE", True)
+    channel = env.get("LOOP_UPDATE_CHANNEL", "stable").strip().lower()
+    if channel not in ("stable", "nightly", "dev"):
+        channel = "stable"
+    interval_raw = env.get("LOOP_UPDATE_CHECK_INTERVAL", "30m").strip()
+    try:
+        interval = normalize_interval(interval_raw)
+    except ValueError:
+        interval = 30 * 60
+    pinned = env.get("LOOP_UPDATE_PIN_VERSION", "").strip() or None
+    return UpdateSettings(
+        enabled=enabled,
+        channel=channel,
+        check_interval_seconds=interval,
+        pinned_version=pinned,
+    )
+
+
 @dataclass
 class Settings:
     repo_root: Path
@@ -242,6 +262,9 @@ class Settings:
     # the shared checkout is used (single-issue cycles unchanged).
     worktree_allocation: bool = True
     worktree_allocations: Path | None = None
+    # Issue #78: safe self-update settings.
+    updates: "UpdateSettings" = field(default_factory=UpdateSettings)
+    update_state_path: Path | None = None
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -346,6 +369,7 @@ class Settings:
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
             allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
             worktree_allocation=_bool(merged, "LOOP_WORKTREE_ALLOCATION", True),
+            updates=_update_settings_from_env(merged),
             messages_file=messages_file,
             messages=messages,
         )

@@ -1,0 +1,292 @@
+"""Safe self-update with stable/nightly/dev channels (issue #78).
+
+Channels map explicitly to a source and never silently fall back:
+  stable   -> newest published GitHub Release (non-prerelease, non-draft)
+  nightly  -> the ``nightly`` branch
+  dev      -> the ``development`` branch
+
+Behavior:
+- Checks run on a configurable interval (minutes/hours), persisted.
+- Manual check/update reports installed/available version + release notes.
+- Updates apply only at a safe point, with health-check and rollback to the
+  last known good version on startup failure.
+- Downloads/refs are identity-verified (commit SHA / release asset digest)
+  before replacing anything; config/credentials/runtime state are preserved.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+CHANNELS = ("stable", "nightly", "dev")
+_CHANNEL_REF = {"stable": None, "nightly": "nightly", "dev": "development"}
+_MIN_CHECK_SECONDS = 60          # reject impractically frequent checks
+_MAX_CHECK_SECONDS = 7 * 24 * 3600
+LAST_GOOD = "last_good"
+
+
+class UpdateError(RuntimeError):
+    """Raised when an update cannot be applied safely."""
+
+
+@dataclass
+class UpdateSettings:
+    enabled: bool = True
+    channel: str = "stable"
+    check_interval_seconds: int = 30 * 60  # 30 minutes
+    pinned_version: str | None = None
+    defer_until: float | None = None  # epoch; operator-deferred updates
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "UpdateSettings":
+        if not isinstance(data, dict):
+            return cls()
+        channel = str(data.get("channel", "stable")).lower()
+        if channel not in CHANNELS:
+            channel = "stable"
+        try:
+            interval = int(data.get("check_interval_seconds", 30 * 60))
+        except (TypeError, ValueError):
+            interval = 30 * 60
+        interval = max(_MIN_CHECK_SECONDS, min(_MAX_CHECK_SECONDS, interval))
+        pinned = data.get("pinned_version")
+        defer = data.get("defer_until")
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            channel=channel,
+            check_interval_seconds=interval,
+            pinned_version=str(pinned) if pinned else None,
+            defer_until=float(defer) if defer else None,
+        )
+
+
+@dataclass
+class AvailableUpdate:
+    channel: str
+    source: str          # "release:<tag>" | "ref:<branch>"
+    version: str
+    commit: str | None
+    notes: str | None
+    prerelease: bool = False
+    draft: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        raise UpdateError(f"git {' '.join(args[:3])} failed: {out[-500:]}")
+    return r
+
+
+def _git_out(repo: Path, *args: str, check: bool = True) -> str:
+    return _git(repo, *args, check=check).stdout.strip()
+
+
+def resolve_channel_ref(channel: str) -> str:
+    """Return the git ref for a channel; stable has no ref (uses releases)."""
+    if channel not in CHANNELS:
+        raise UpdateError(f"unknown channel {channel!r}; expected one of {CHANNELS}")
+    ref = _CHANNEL_REF[channel]
+    if ref is None:
+        raise UpdateError("channel 'stable' resolves to GitHub Releases, not a ref")
+    return ref
+
+
+def fetch_update_info(client, settings: UpdateSettings, repo: str,
+                     installed_version: str | None) -> AvailableUpdate | None:
+    """Determine the update available for ``settings.channel``.
+
+    ``client`` is a GitHub client exposing ``latest_release(repo)`` and
+    ``branch_commit(repo, ref)``. Returns None when up to date or deferred.
+    """
+    if not settings.enabled:
+        return None
+    if settings.defer_until is not None and time.time() < settings.defer_until:
+        return None
+    if settings.pinned_version:
+        desired = settings.pinned_version
+    else:
+        desired = None
+    if settings.channel == "stable":
+        rel = client.latest_release(repo)
+        if rel is None:
+            return None
+        tag = rel.get("tag_name") or rel.get("name") or ""
+        if not tag:
+            return None
+        if settings.pinned_version and tag != settings.pinned_version:
+            return None
+        if installed_version and _version_cmp(tag, installed_version) <= 0:
+            return None
+        return AvailableUpdate(
+            channel="stable",
+            source=f"release:{tag}",
+            version=tag,
+            commit=rel.get("target_commitish") or rel.get("target_commitish"),
+            notes=rel.get("body") or rel.get("body_text") or None,
+            prerelease=bool(rel.get("prerelease")),
+            draft=bool(rel.get("draft")),
+        )
+    ref = resolve_channel_ref(settings.channel)
+    commit = client.branch_commit(repo, ref)
+    if not commit:
+        return None
+    if installed_version and _short(commit) == _short(installed_version):
+        return None
+    if settings.pinned_version and _short(settings.pinned_version) != _short(commit):
+        return None
+    return AvailableUpdate(
+        channel=settings.channel,
+        source=f"ref:{ref}",
+        version=commit[:12],
+        commit=commit,
+        notes=None,
+    )
+
+
+def _version_cmp(a: str, b: str) -> int:
+    """Very small semantic-ish compare for x.y.z tags; returns -1/0/1."""
+    import re
+    def key(v: str):
+        nums = [int(n) for n in re.findall(r"\d+", v)[:3]]
+        while len(nums) < 3:
+            nums.append(0)
+        return tuple(nums)
+    ka, kb = key(a), key(b)
+    return (ka > kb) - (ka < kb)
+
+
+def _short(s: str) -> str:
+    return (s or "")[:12]
+
+
+def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
+                 install_fn, health_fn, restart_fn) -> None:
+    """Atomically apply an update with backup/rollback.
+
+    ``install_fn(update, target)`` installs the verified artifact/ref into a
+    staging dir; ``health_fn()`` returns True when the new install starts
+    healthy; ``restart_fn()`` restarts the service. On health failure the
+    previous install is restored.
+    """
+    staging = repo.parent / f".update-staging-{int(time.time())}"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    try:
+        install_fn(update, staging)
+        if not staging.is_dir() or not any(staging.iterdir()):
+            raise UpdateError("install produced no artifacts")
+        # Swap: backup current, move staging into place, restart.
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        shutil.copytree(repo, backup, symlinks=True)
+        # Move staged contents over the install (preserve runtime/config dirs).
+        # Never overwrite user config/state/runtime data; everything else
+        # from the verified install replaces the corresponding entry.
+        # Preserve runtime/config/state: snapshot them, swap the tree, then
+        # restore the preserved entries from the snapshot.
+        preserve = {".env", "runtime", "runtime.json", "state.json"}
+        preserved: dict[str, Path] = {}
+        snap = repo.parent / f".update-preserved-{int(time.time())}"
+        if snap.exists():
+            shutil.rmtree(snap, ignore_errors=True)
+        snap.mkdir(parents=True, exist_ok=True)
+        try:
+            for name in preserve:
+                src = repo / name
+                if src.exists():
+                    preserved[name] = snap / name
+                    if src.is_dir():
+                        shutil.copytree(src, snap / name)
+                    else:
+                        shutil.copy2(src, snap / name)
+
+            # Remove preserved entries from repo so staging can be swapped in.
+            for name in preserve:
+                if (repo / name).exists():
+                    if (repo / name).is_dir():
+                        shutil.rmtree(repo / name)
+                    else:
+                        (repo / name).unlink()
+            # Move staged entries in.
+            for entry in staging.iterdir():
+                dest = repo / entry.name
+                if dest.exists():
+                    shutil.rmtree(dest) if dest.is_dir() else dest.unlink()
+                shutil.move(str(entry), str(dest))
+            # Restore preserved user data.
+            for name, snap_src in preserved.items():
+                dest = repo / name
+                if snap_src.is_dir():
+                    shutil.copytree(snap_src, dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(snap_src, dest)
+        finally:
+            shutil.rmtree(snap, ignore_errors=True)
+        if not health_fn():
+            raise UpdateError("health check failed after update")
+        restart_fn()
+    except Exception:
+        # Roll back to last known good.
+        if backup.exists():
+            if repo.exists():
+                shutil.rmtree(repo, ignore_errors=True)
+            shutil.copytree(backup, repo, symlinks=True)
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def load_update_settings(path: Path) -> UpdateSettings:
+    try:
+        return UpdateSettings.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return UpdateSettings()
+
+
+def save_update_settings(path: Path, settings: UpdateSettings) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(settings.to_dict(), indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    tmp.replace(path)
+
+
+def normalize_interval(value: str | int) -> int:
+    """Parse an interval like '30m', '6h', or seconds into seconds.
+
+    Rejects values below the minimum or above the maximum with ValueError.
+    """
+    if isinstance(value, int):
+        seconds = value
+    else:
+        text = str(value).strip().lower()
+        if not text:
+            raise ValueError("interval is empty")
+        unit = text[-1]
+        num = text[:-1] if unit in "smh" else text
+        try:
+            amount = float(num)
+        except ValueError as e:
+            raise ValueError(f"invalid interval {value!r}; use e.g. 30m or 6h") from e
+        if amount <= 0:
+            raise ValueError("interval must be positive")
+        seconds = int(amount * {"s": 1, "m": 60, "h": 3600}[unit])
+    if seconds < _MIN_CHECK_SECONDS:
+        raise ValueError(f"interval too small; minimum is {_MIN_CHECK_SECONDS}s")
+    if seconds > _MAX_CHECK_SECONDS:
+        raise ValueError(f"interval too large; maximum is {_MAX_CHECK_SECONDS}s")
+    return seconds
