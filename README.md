@@ -329,9 +329,94 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 | `opencode-together` | opencode | `TOGETHER_API_KEY` | `together/Qwen2.5-Coder-32B-Instruct` (override via `LOOP_MODEL_TOGETHER`) | free credits |
 | `opencode-huggingface` | opencode | `HF_TOKEN` | `hf/Qwen2.5-Coder-32B-Instruct` (override via `LOOP_MODEL_HUGGINGFACE`) | free tier (router) |
 | `opencode-mistral` | opencode | `MISTRAL_API_KEY` | `mistral/codestral-latest` (override via `LOOP_MODEL_MISTRAL`) | free experiment tier |
-| `opencode-deepseek` | opencode | `DEEPSEEK_API_KEY` | `deepseek/deepseek-chat` (override via `LOOP_MODEL_DEEPSEEK`) | cheap (paid) |
+| `opencode-deepseek` | opencode | `DEEPSEEK_API_KEY` | `deepseek/deepseek-flash` (override via `LOOP_MODEL_DEEPSEEK`) | cheap (paid) |
 | `opencode-fireworks` | opencode | `FIREWORKS_API_KEY` | `fireworks/deepseek-v3p1` (override via `LOOP_MODEL_FIREWORKS`) | free trial credits |
 | `opencode-githubmodels` | opencode | `GITHUB_MODELS_TOKEN` | `ghmodels/gpt-4o-mini` (override via `LOOP_MODEL_GITHUB_MODELS`) | free tier (PAT models perm.) |
+| `opencode-siliconflow` | opencode | `SILICONFLOW_API_KEY` | `siliconflow/Qwen3-Coder-30B-A3B-Instruct` (override via `LOOP_MODEL_SILICONFLOW`) | free credits + free-tier models |
+| `opencode-novita` | opencode | `NOVITA_API_KEY` | `novita/deepseek-v4.1-flash` (override via `LOOP_MODEL_NOVITA`) | pay-go credits |
+| `opencode-chutes` | opencode | `CHUTES_API_KEY` | `chutes/Kimi-K2.7-Code` (override via `LOOP_MODEL_CHUTES`) | prepaid credits |
+| `opencode-hyperbolic` | opencode | `HYPERBOLIC_API_KEY` | `hyperbolic/deepseek-v4.1-flash` (override via `LOOP_MODEL_HYPERBOLIC`) | funded account (personal min. $5) |
+
+
+### Getting provider keys (and finding models)
+
+Keys live **only** in your local `.env` (gitignored, mode `0600`) — never
+commit them. A provider whose key is blank is skipped entirely. Model ids
+change often: copy the exact id from each provider's model catalogue
+(linked below) and override with `LOOP_MODEL_<KEY>` (see `.env.example`)
+if a default stops working. Free tiers are rate-limited by design — the
+loop's provider rotation/cooldowns handle that automatically.
+
+**Free tier / no card required**
+
+- **Ollama** (local, no key): install from <https://ollama.com/download>,
+  then e.g. `ollama pull qwen2.5-coder:32b` (or keep the `llama3.2`
+  default). Models: <https://ollama.com/library>.
+- **`kilo-gateway`** (no `.env` key): run `kilo auth login`; on a $0
+  balance only the `:free` model works.
+- **Groq** (`GROQ_API_KEY`): <https://console.groq.com/keys> — free tier,
+  but ~8k TPM fits text replies only, not coding prompts.
+- **Google AI Studio** (`GEMINI_API_KEY`): <https://aistudio.google.com/apikey>
+  — free tier with rate limits (the default `*.flash-lite` model has been
+  flaky; pick a live id from the AI Studio model list).
+- **NVIDIA NIM** (`buildNvidia`): <https://build.nvidia.com> → sign in →
+  open a model page → **Get API Key** (free credits for hosted NIM APIs).
+- **Cerebras** (`CEREBRAS_API_KEY`): <https://cloud.cerebras.ai> → API Keys
+  — free-tier API access with rate limits.
+- **SambaNova** (`SAMBANOVA_API_KEY`): <https://cloud.sambanova.ai> → API
+  Keys — free tier available.
+- **Mistral** (`MISTRAL_API_KEY`): <https://console.mistral.ai/api-keys> —
+  the Experiment plan is free (rate-limited; `codestral-latest` is the
+  coding model).
+- **OpenRouter** (`OPENROUTER_API_KEY`): <https://openrouter.ai/keys> —
+  the key is free; pay only for paid models, or use a `:free` model id
+  (e.g. the `openrouter/free` router) from <https://openrouter.ai/models>.
+- **GitHub Models** (`GITHUB_MODELS_TOKEN`): create a fine-grained PAT
+  with the **Models** read permission at
+  <https://github.com/settings/tokens> (free tier on personal accounts);
+  catalogue: <https://github.com/marketplace/models>.
+- **Hugging Face** (`HF_TOKEN`): <https://huggingface.co/settings/tokens>
+  → create a fine-grained token with the **Make calls to Inference
+  Providers** permission. Pay-as-you-go via one token for many providers;
+  PRO/Team plans include monthly credits. Models:
+  <https://huggingface.co/models?inference_provider=all>.
+
+**Free credits / trial, then pay-as-you-go**
+
+- **Together AI** (`TOGETHER_API_KEY`): <https://api.together.ai/settings/api-keys>
+  — signup credits vary; then prepaid.
+- **Fireworks AI** (`FIREWORKS_API_KEY`): <https://app.fireworks.ai> →
+  API Keys — trial credits on signup.
+- **SiliconFlow** (`SILICONFLOW_API_KEY`): <https://cloud.siliconflow.com/account/ak>
+  — free credits for new accounts and several free-tier models on
+  <https://cloud.siliconflow.com/models> (global `.com` site; the `.cn`
+  site uses separate keys).
+- **Novita AI** (`NOVITA_API_KEY`): <https://novita.ai/settings/key-management>
+  — check credit at <https://novita.ai/billing>; catalogue:
+  <https://novita.ai/models>.
+- **Chutes** (`CHUTES_API_KEY`): <https://chutes.ai/account/access> →
+  create a key with invocation permission, then add credits under
+  Billing. Live model list (public): <https://llm.chutes.ai/v1/models>.
+
+**Cheap pay-as-you-go (small deposit)**
+
+- **DeepSeek** (`DEEPSEEK_API_KEY`): <https://platform.deepseek.com> →
+  API Keys, then top up. Very cheap per-token pricing — see
+  <https://api-docs.deepseek.com/quick_start/pricing> (`deepseek-flash`
+  is the current default model name).
+- **Hyperbolic** (`HYPERBOLIC_API_KEY`): <https://app.hyperbolic.ai> →
+  Settings → API Keys (`sk_live_...` keys only). Personal accounts need
+  a funded balance (minimum $5). Models/prices:
+  <https://app.hyperbolic.ai/models>.
+
+**Existing account keys**
+
+- **OpenCode Zen** (`OPENCODE_API_KEY`): key from your OpenCode Zen
+  account at <https://opencode.ai/zen> (model overridable via
+  `LOOP_MODEL_OPENCODE`, e.g. a current `:free` model id).
+- **CrowLLM** (`crowllm`): key from your <https://crowllm.com> account
+  (stored under the literal env name `crowllm`).
+- **`kilo-google`** uses the same `GEMINI_API_KEY` as Google above.
 
 Known dead ends (verified, so the chain skips them fast): kilo gateway
 **paid** models need credits — only its `:free` model works on a $0
