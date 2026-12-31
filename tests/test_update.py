@@ -422,5 +422,73 @@ class TestStartupHealthRollback(unittest.TestCase):
         self.assertEqual(outcome, "rollback-failed")
 
 
+class TestInterruptedUpdateJournal(unittest.TestCase):
+    """Issue #87 / #78.5: interrupted updates are recoverable."""
+
+    def _journal(self, tmp: Path):
+        from agentic_loop.update import UpdateJournal
+        return UpdateJournal(tmp / "update_state.json")
+
+    def test_clean_when_no_journal(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        j = self._journal(tmp)
+        self.assertEqual(j.recover(health=lambda: True, restore=lambda v: None),
+                         "clean")
+
+    def test_recovers_when_unhealthy(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        j = self._journal(tmp)
+        j.begin({"version": "v2.0.0", "channel": "stable"}, previous_version="v1.0.0")
+        restored = []
+        outcome = j.recover(health=lambda: False,
+                            restore=lambda v: restored.append(v))
+        self.assertEqual(outcome, "recovered")
+        self.assertEqual(restored, ["v1.0.0"])
+        self.assertIsNone(j.pending())
+
+    def test_none_needed_when_healthy_after_crash(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        j = self._journal(tmp)
+        j.begin({"version": "v2.0.0", "channel": "stable"}, previous_version="v1.0.0")
+        outcome = j.recover(health=lambda: True, restore=lambda v: None)
+        self.assertEqual(outcome, "none-needed")
+        self.assertIsNone(j.pending())
+
+    def test_restore_failure_reported(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        j = self._journal(tmp)
+        j.begin({"version": "v2.0.0", "channel": "stable"}, previous_version="v1.0.0")
+        outcome = j.recover(health=lambda: False,
+                            restore=lambda v: (_ for _ in ()).throw(RuntimeError("x")))
+        self.assertEqual(outcome, "restore-failed")
+        self.assertIsNotNone(j.pending())
+
+    def test_apply_update_writes_and_clears_journal(self):
+        from agentic_loop.update import UpdateJournal, apply_update, AvailableUpdate
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        repo = tmp / "install"
+        repo.mkdir()
+        (repo / "core.txt").write_text("old")
+        backup = tmp / "backup"
+        j = UpdateJournal(tmp / "update_state.json")
+
+        def install_fn(u, staging, od=None, oc=None):
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "core.txt").write_text("new")
+
+        u = AvailableUpdate(channel="stable", source="release:v2", version="v2",
+                            commit=None, notes=None, expected_digest="sha256:ok")
+        apply_update(repo=repo, backup=backup, update=u, install_fn=install_fn,
+                     health_fn=lambda: True, restart_fn=lambda: None,
+                     observed_digest="sha256:ok", journal=j)
+        self.assertIsNone(j.pending())
+        self.assertEqual((repo / "core.txt").read_text(), "new")
+
+
 if __name__ == "__main__":
     unittest.main()
