@@ -34,6 +34,9 @@ from agentic_loop.defer import (
 )
 from agentic_loop.github import GhError, GitHub
 from agentic_loop.messages import parse_messages_text, render_message
+from agentic_loop.handoff import (
+    HandoffQueue, parse_handoff_cancel, parse_handoff_command, parse_handoff_reply,
+)
 from agentic_loop.workflow import (
     Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
     discover_test_command, is_stale_assignment, item_covered, next_milestone_title,
@@ -60,6 +63,7 @@ class FakeGitHub:
         self.calls: list[tuple] = []
         self.next_pr = 100
         self.next_issue = 10
+        self.next_comment = 1
 
     def current_user(self):
         return "loop-bot"
@@ -124,6 +128,10 @@ class FakeGitHub:
 
     def comment_issue(self, repo, number, body):
         self.calls.append(("comment_issue", repo, number, body))
+        cid = str(self.next_comment)
+        self.next_comment += 1
+        self.issue_comments_map.setdefault((repo, number), []).append(
+            {"id": cid, "author": "loop-bot", "body": body})
 
     def comment_pr(self, repo, number, body):
         self.calls.append(("comment_pr", repo, number, body))
@@ -991,6 +999,11 @@ class TestPriorityStaleAndMessages(unittest.TestCase):
         settings = Settings(repo_root=Path("/tmp"), env={})
         self.assertEqual(settings.messages[("kickoff", "on_it")], "On it!")
         self.assertEqual(settings.stale_assignee_days, 7)
+        self.assertEqual(settings.handoff_timeout_seconds, 86400)
+        root = Path(tempfile.mkdtemp())
+        (root / ".env").write_text("LOOP_HANDOFF_TIMEOUT_SECONDS=3600\n")
+        env_settings = Settings.from_env(root)
+        self.assertEqual(env_settings.handoff_timeout_seconds, 3600)
 
 
 class TestIssuePreferencePolicy(unittest.TestCase):
@@ -1378,6 +1391,496 @@ class TestDefer(unittest.TestCase):
         # next cycle: deferred -> skipped, no fourth failure
         wf.run_cycle()
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 3)
+
+
+# ---------------------------------------------------------------------------
+# Agent-to-agent handoffs (issue #10)
+# ---------------------------------------------------------------------------
+
+class TestHandoffParsing(unittest.TestCase):
+    def test_agent_issue_operator_and_cross_repo_targets(self):
+        self.assertEqual(
+            parse_handoff_command("/handoff @alice help with parser (iolite-core#17)"),
+            {"target": "alice", "target_type": "agent",
+             "what": "help with parser (iolite-core#17)", "raw": "@alice"})
+        self.assertEqual(parse_handoff_command("/handoff @alice: go fix it")["target"], "alice")
+        self.assertEqual(
+            parse_handoff_command("/handoff #17 need the spec"),
+            {"target": "#17", "target_type": "issue", "what": "need the spec", "raw": "#17"})
+        self.assertEqual(
+            parse_handoff_command("/handoff iolite-Team/iolite-core#42 review this")["target"],
+            "iolite-Team/iolite-core#42")
+        self.assertEqual(parse_handoff_command("/handoff Operator approve the design")["target"],
+                         "operator")
+        self.assertEqual(parse_handoff_command("/handoff Operator approve the design")["target_type"],
+                         "operator")
+
+    def test_invalid_inputs_return_none(self):
+        self.assertIsNone(parse_handoff_command("can you handoff this to alice?"))
+        self.assertIsNone(parse_handoff_command("/handoff"))
+        self.assertIsNone(parse_handoff_command("/handoff @"))
+        self.assertIsNone(parse_handoff_command(""))
+
+    def test_reply_and_cancel_parsing(self):
+        self.assertEqual(
+            parse_handoff_reply("/handoff-reply h-9 done, here it is"),
+            ("h-9", "done, here it is"))
+        self.assertEqual(parse_handoff_reply("/handoff-reply h-9"), ("h-9", ""))
+        self.assertIsNone(parse_handoff_reply("/handoff h-9"))
+        self.assertIsNone(parse_handoff_reply(""))
+        self.assertEqual(parse_handoff_cancel("/handoff-cancel h-9"), "h-9")
+        self.assertIsNone(parse_handoff_cancel("/handoff h-9"))
+
+
+class TestHandoffQueue(unittest.TestCase):
+    def _state(self):
+        return State(Path(tempfile.mkdtemp()) / "state.json")
+
+    def test_create_persists_queued_record(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("iolite-Team/testrepo#42", "alice", "agent", "help", "bob", now=100.0)
+        self.assertEqual(rec["status"], "queued")
+        self.assertEqual(rec["source"], "iolite-Team/testrepo#42")
+        self.assertEqual(rec["target"], "alice")
+        self.assertEqual(rec["target_type"], "agent")
+        self.assertEqual(rec["requester"], "bob")
+        self.assertEqual(rec["what"], "help")
+        self.assertIsNone(rec["delivered_at"])
+        self.assertIsNone(rec["replied_at"])
+        state2 = State(state.path)
+        self.assertEqual(len(state2.data["handoffs"]), 1)
+
+    def test_dedup_returns_existing_open_record(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        first = q.create("r#1", "@a", "agent", "help", "bob")
+        second = q.create("r#1", "@a", "agent", "help", "bob")
+        self.assertIs(second, first)
+        self.assertEqual(len(state.data["handoffs"]), 1)
+
+    def test_terminal_records_are_not_deduped(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "@a", "agent", "help", "bob")
+        q.cancel(rec["id"])
+        again = q.create("r#1", "@a", "agent", "help", "bob")
+        self.assertIsNot(again, rec)
+        self.assertEqual(again["status"], "queued")
+        self.assertEqual(len(state.data["handoffs"]), 2)
+
+    def test_deliver_and_mark_done(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "#2", "issue", "x", "bob")
+        q.deliver(rec["id"], comment_id="c7")
+        rec = q.by_id(rec["id"])
+        self.assertEqual(rec["status"], "delivered")
+        self.assertIn("c7", rec["notified_comment_ids"])
+        q.mark_done(rec["id"], "thanks")
+        rec = q.by_id(rec["id"])
+        self.assertEqual(rec["status"], "done")
+        self.assertEqual(rec["reply"], "thanks")
+        q.mark_done(rec["id"], "nope")  # idempotent
+        self.assertEqual(q.by_id(rec["id"])["reply"], "thanks")
+
+    def test_cancel(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "@a", "agent", "x", "bob")
+        q.cancel(rec["id"])
+        self.assertEqual(q.by_id(rec["id"])["status"], "cancelled")
+        self.assertEqual(q.by_id(rec["id"])["reply"], "cancelled")
+
+    def test_expire_stale(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "@a", "agent", "x", "bob", now=100.0)
+        self.assertEqual(q.expire_stale(3600, now=1000.0), [])
+        self.assertEqual(q.by_id(rec["id"])["status"], "queued")
+        timed_out = q.expire_stale(3600, now=100 + 3600 + 1)
+        self.assertEqual(len(timed_out), 1)
+        self.assertEqual(q.by_id(rec["id"])["status"], "timed_out")
+        state2 = State(state.path)
+        self.assertEqual(state2.data["handoffs"][0]["status"], "timed_out")
+
+    def test_ids_unique_within_same_millisecond(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        a = q.create("r#1", "alice", "agent", "one", "bob", now=100.0)
+        b = q.create("r#1", "carol", "agent", "two", "bob", now=100.0)
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual(len({h["id"] for h in q.handoffs()}), 2)
+
+    def test_terminal_states_do_not_overwrite_each_other(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "alice", "agent", "x", "bob")
+        q.cancel(rec["id"])
+        q.mark_done(rec["id"], "late reply")
+        self.assertEqual(q.by_id(rec["id"])["status"], "cancelled")
+        self.assertEqual(q.by_id(rec["id"])["reply"], "cancelled")
+        rec2 = q.create("r#1", "carol", "agent", "y", "bob")
+        q.mark_done(rec2["id"], "done")
+        q.cancel(rec2["id"])
+        self.assertEqual(q.by_id(rec2["id"])["status"], "done")
+        self.assertEqual(q.by_id(rec2["id"])["reply"], "done")
+
+
+class TestHandoffWorkflow(unittest.TestCase):
+    def _setup(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(number=42, title="Source issue", body="source body"),
+            make_issue(number=11, title="Target issue", body="target body"),
+            make_issue(number=9, title="Bob's issue", assignees=["bob"],
+                       labels=["agent:working"],
+                       updated_at="2026-01-05T00:00:00Z"),
+        ]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh
+
+    def _init_cursor(self, wf, repo, number):
+        wf.gh.issue_comments_map.setdefault((repo, number), [])
+        wf.state.record_issue(f"{repo}#{number}", handoff_comment_cursor=0)
+
+    def test_first_sight_does_not_replay_existing_handoff(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice",
+             "body": "/handoff #11 need the spec",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        # first sight starts the cursor at now: history is not replayed
+        self.assertEqual(wf.queue.by_source(f"{repo}#42"), [])
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("handoff_comment_cursor"), 1)
+        self.assertEqual(
+            [c for c in gh.calls_of("comment_issue") if "Handoff queued" in c[3]], [])
+
+    def test_handoff_command_queues_and_acks(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice",
+             "body": "/handoff @bob help with parser (iolite-core#17)",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        recs = wf.queue.by_source(f"{repo}#42")
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        self.assertEqual(rec["status"], "queued")
+        self.assertEqual(rec["target"], "bob")
+        self.assertEqual(rec["target_type"], "agent")
+        self.assertEqual(rec["requester"], "alice")
+        self.assertIn("iolite-core#17", rec["what"])
+        acks = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks), 1)
+        self.assertIn("@bob", acks[0][3])
+        self.assertIn("iolite-core#17", acks[0][3])
+        self.assertIn("queued", acks[0][3])
+        # cursor advanced: re-scan posts nothing new
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        acks_after = [c for c in gh.calls_of("comment_issue") if c[2] == 42
+                      and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks_after), 1)
+
+    def test_duplicate_handoff_no_duplicate_record_or_ack(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        body = "/handoff @bob help with parser (iolite-core#17)"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice", "body": body, "created_at": "2026-01-01T00:00:00Z"},
+            {"id": "2", "author": "alice", "body": body, "created_at": "2026-01-01T00:01:00Z"},
+        ]
+        self._init_cursor(wf, repo, 42)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(len(wf.queue.by_source(f"{repo}#42")), 1)
+        acks = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks), 1, acks)
+
+    def test_delivery_posts_notification_on_target_thread(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "need the parser spec", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                  and "Handoff" in c[3] and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("need the parser spec", notifs[0][3])
+        self.assertIn("alice asks", notifs[0][3])
+        # delivered -> not redelivered
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        notifs_again = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                        and "Handoff" in c[3] and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs_again), 1)
+
+    def test_delivery_to_agent_with_active_issue(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look at the parser", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 9
+                  and "Handoff" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("@bob", notifs[0][3])
+        self.assertIn("delivered on @bob", notifs[0][3])
+
+    def test_delivery_to_agent_without_active_issue_stays_queued(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        wf.queue.create(f"{repo}#42", "carol", "agent", "help", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_source(f"{repo}#42")[0]["status"], "queued")
+        self.assertEqual(
+            [c for c in gh.calls_of("comment_issue") if "awaiting your reply" in c[3]], [])
+
+    def test_reply_posted_back_on_source(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look at the parser", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        # bob replies on the target thread (#9) after tracking started there
+        self._init_cursor(wf, repo, 9)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)  # init cursors
+        gh.issue_comments_map[(repo, 9)] = [
+            {"id": "5", "author": "bob",
+             "body": "/handoff-reply %s done deal" % rec["id"],
+             "created_at": "2026-01-06T00:00:00Z"}]
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        self.assertEqual(wf.queue.by_id(rec["id"])["reply"], "done deal")
+        replies = [c for c in gh.calls_of("comment_issue") if c[2] == 42
+                   and "is done" in c[3] and "done deal" in c[3]]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("@bob", replies[0][3])
+
+    def test_cancel(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look at the parser", "alice")
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice",
+             "body": "/handoff-cancel %s" % rec["id"],
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        cancels = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "cancelled" in c[3]]
+        self.assertEqual(len(cancels), 1)
+
+    def test_timeout_expires_old_handoff(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        wf.queue.create(f"{repo}#42", "#11", "issue", "need spec", "alice", now=100.0)
+        wf._expire_handoffs("loop-bot", dry=False)
+        recs = wf.queue.by_source(f"{repo}#42")
+        self.assertEqual(recs[0]["status"], "timed_out")
+        notes = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "timed out" in c[3]]
+        self.assertEqual(len(notes), 1)
+        # still persisted, not lost
+        self.assertEqual(len(wf.queue.handoffs()), 1)
+
+    def test_handoff_not_lost_on_provider_exhaustion(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice", "body": "/handoff #11 need help",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+
+        def dying_agent(prompt, cwd):
+            raise workflow_mod.AllProvidersExhausted(["p1"])
+        wf.agent_runner = dying_agent
+        result = wf.run_cycle()
+        self.assertTrue(result["exhausted"])
+        recs = wf.queue.by_source(f"{repo}#42")
+        self.assertTrue(recs, "handoff record must survive provider exhaustion")
+        self.assertIn(recs[0]["status"], ("queued", "delivered"))
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                  and "Handoff" in c[3] and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        # the failed issue itself is not failure-recorded this cycle (the
+        # exhaustion aborts the cycle before the failure bookkeeping), but
+        # the handoff was neither lost nor skipped.
+
+    def test_pr_thread_can_queue_and_receive_reply(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.prs[repo] = [{
+            "number": 55, "title": "feat: parser (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-parser", "base_ref": "development",
+            "html_url": "", "issue_number": 55}]
+        gh.issue_comments_map[(repo, 55)] = [
+            {"id": "1", "author": "alice", "body": "/handoff #11 review this PR",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        wf.state.record_issue(f"{repo}#55", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        recs = wf.queue.by_source(f"{repo}#55")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["source_type"], "pr")
+        acks = [c for c in gh.calls_of("comment_issue") if c[2] == 55
+                and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks), 1)
+        rec = recs[0]
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        gh.issue_comments_map[(repo, 55)].append(
+            {"id": "2", "author": "alice",
+             "body": "/handoff-reply %s reviewed, looks good" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        done = [c for c in gh.calls_of("comment_issue") if c[2] == 55
+                and "looks good" in c[3]]
+        self.assertEqual(len(done), 1)
+
+    def test_delivery_failure_retried_next_cycle(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "need help", "alice")
+        original = gh.comment_issue
+
+        def flaky(repo_, number, body):
+            raise RuntimeError("secondary rate limit")
+        gh.comment_issue = flaky
+        actions = wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertTrue(any("failed" in a for a in actions), actions)
+        gh.comment_issue = original
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                  and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+
+    def test_cancel_from_target_thread_posts_on_source(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self._init_cursor(wf, repo, 9)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        gh.issue_comments_map[(repo, 9)].append(
+            {"id": "5", "author": "bob",
+             "body": "/handoff-cancel %s" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        cancels = [c for c in gh.calls_of("comment_issue") if "cancelled" in c[3]]
+        self.assertEqual(len(cancels), 1)
+        self.assertEqual(cancels[0][2], 42)
+        self.assertIn("cancelled by @bob", cancels[0][3])
+
+    def test_reply_ignored_after_cancel_and_from_unrelated_user(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        # unrelated user cannot answer bob's handoff
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "carol", "body": "/handoff-reply %s hi" % rec["id"]}]
+        wf.state.record_issue(f"{repo}#42", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        # requester can cancel; a later reply must not overwrite cancellation
+        gh.issue_comments_map[(repo, 42)].append(
+            {"id": "2", "author": "alice", "body": "/handoff-cancel %s" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        gh.issue_comments_map[(repo, 42)].append(
+            {"id": "3", "author": "alice", "body": "/handoff-reply %s too late" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        self.assertFalse(any("too late" in c[3] for c in gh.calls_of("comment_issue")))
+
+    def test_issue_target_reply_from_any_commenter(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "need spec", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        gh.issue_comments_map[(repo, 11)] = [
+            {"id": "1", "author": "dave",
+             "body": "/handoff-reply %s here is the spec" % rec["id"]}]
+        wf.state.record_issue(f"{repo}#11", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        self.assertTrue(any("here is the spec" in c[3]
+                            for c in gh.calls_of("comment_issue") if c[2] == 42))
+
+    def test_operator_target_reply_from_any_commenter(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "operator", "operator", "approve the design", "alice")
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "human",
+             "body": "/handoff-reply %s looks good" % rec["id"]}]
+        wf.state.record_issue(f"{repo}#42", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        self.assertEqual(wf.queue.by_id(rec["id"])["reply"], "looks good")
+        done = [c for c in gh.calls_of("comment_issue") if c[2] == 42
+                and "is done" in c[3] and "looks good" in c[3]]
+        self.assertEqual(len(done), 1)
+
+    def test_cross_repo_target_outside_known_repos_stays_queued(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "iolite-Team/other#7", "issue", "need help", "alice")
+        actions = wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertEqual([c for c in gh.calls_of("comment_issue")
+                          if "awaiting your reply" in c[3]], [])
+        self.assertEqual(actions, [])
+
+    def test_handoff_to_pr_number_targets_pr_thread(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.prs[repo] = [{
+            "number": 55, "title": "feat: parser (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-parser", "base_ref": "development",
+            "html_url": "", "issue_number": 55}]
+        rec = wf.queue.create(f"{repo}#42", "#55", "issue", "review this", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 55
+                  and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("review this", notifs[0][3])
+
+    def test_dry_run_writes_nothing(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice", "body": "/handoff #11 need help",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+        actions = wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=True)
+        self.assertEqual(len(wf.queue.by_source(f"{repo}#42")), 0)
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+        self.assertTrue(any("would handoff" in a for a in actions), actions)
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "x", "alice")
+        deliv = wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=True)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+        self.assertTrue(any("would deliver" in a for a in deliv), deliv)
+        # dry-run reply/cancel preview without mutating state or posting
+        wf._handle_handoff_reply(f"{repo}#42", (rec["id"], "done"), "alice",
+                                 "loop-bot", dry=True)
+        wf._handle_handoff_cancel(f"{repo}#42", rec["id"], "alice",
+                                  "loop-bot", dry=True)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertEqual(gh.calls_of("comment_issue"), [])
 
 
 class TestMoveOn(unittest.TestCase):

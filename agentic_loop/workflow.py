@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +25,8 @@ from . import prompts
 from .config import Settings
 from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
+from .handoff import (CANCELLED, DELIVERED, DONE, HandoffQueue, QUEUED,
+                      parse_handoff_cancel, parse_handoff_command, parse_handoff_reply)
 from .github import GitHub, sync_repos
 from .providers import (
     Provider, classify_provider_cooldown, extract_reply_text,
@@ -388,6 +391,7 @@ class Workflow:
         self.gh = gh
         self.providers = providers
         self.state = state
+        self.queue = HandoffQueue(state)
         self.agent_runner = agent_runner  # callable(prompt, cwd) -> result w/ .ok/.provider_name
         self.test_runner = test_runner    # callable(cmd, cwd) -> (ok, output)
         self.log = log
@@ -599,6 +603,14 @@ class Workflow:
             # Honor /defer and /undefer commands before picking work.
             for name in names:
                 actions += self._process_defer_commands(f"{self.s.org}/{name}", me, dry_run)
+            # Scan issue threads for /handoff commands, then deliver or expire
+            # queued handoffs across repos. Handoffs are retried every cycle
+            # instead of being lost when providers are exhausted.
+            all_repos = [f"{self.s.org}/{name}" for name in names]
+            for name in names:
+                actions += self._scan_handoffs_repo(f"{self.s.org}/{name}", name, me, dry_run)
+            actions += self._deliver_handoffs(all_repos, me, dry_run)
+            actions += self._expire_handoffs(me, dry_run)
             # Pick issues and work them. If one can't be done right now
             # (agent failure, no changes, deferred, needs-info), record why
             # and MOVE ON to the next issue instead of ending the cycle —
@@ -988,6 +1000,342 @@ class Workflow:
                     out.append(f"{key}: deferred until {until.isoformat()} by @{author}")
             self.state.record_issue(key, comment_cursor=max(cid(c) for c in new))
         return out
+
+    # -- agent-to-agent handoffs ---------------------------------------------------
+    def _scan_handoffs_repo(self, repo: str, repo_name: str, me: str,
+                            dry: bool) -> list[str]:
+        """Scan this repo's open issue and PR threads for /handoff commands."""
+        actions: list[str] = []
+        threads: list[tuple[int, str]] = [
+            (issue["number"], "issue") for issue in self.gh.list_open_issues(repo)]
+        seen = {n for n, _ in threads}
+        for pr in self.gh.list_open_prs(repo):
+            if pr["number"] not in seen:
+                threads.append((pr["number"], "pr"))
+                seen.add(pr["number"])
+        for n, source_type in threads:
+            key = f"{repo}#{n}"
+            actions += self._scan_handoff_thread(
+                repo, n, key, me, dry, source_type=source_type)
+        return actions
+
+    def _scan_handoff_thread(self, repo: str, number: int, key: str, me: str,
+                             dry: bool, source_type: str = "issue") -> list[str]:
+        """Process new (cursor-tracked) /handoff /handoff-reply /handoff-cancel
+        comments on one issue/PR thread."""
+        actions: list[str] = []
+        rec = self.state.issue_record(key)
+        cursor = rec.get("handoff_comment_cursor")
+        try:
+            comments = self.gh.issue_comments(repo, number)
+        except Exception:
+            return actions
+
+        def cid(c):
+            try:
+                return int(c.get("id", 0))
+            except (TypeError, ValueError):
+                return 0
+
+        if cursor is None:
+            # First sight: start tracking from now, don't replay history.
+            if not dry:
+                cursor = max((cid(c) for c in comments), default=0)
+                self.state.record_issue(key, handoff_comment_cursor=cursor)
+            else:
+                cursor = -1  # dry runs re-preview every time; no state to advance
+        cursor_i = int(cursor)
+        new = [c for c in comments if cid(c) > cursor_i
+               and c.get("author") != me]
+        if not new:
+            return actions
+        new.sort(key=cid)
+        for c in new:
+            body = c.get("body", "")
+            author = c.get("author", "")
+            cmd = parse_handoff_command(body)
+            if cmd:
+                actions += self._handle_handoff_create(
+                    repo, number, key, cmd, author, me, dry,
+                    source_type=source_type)
+                continue
+            reply = parse_handoff_reply(body)
+            if reply:
+                actions += self._handle_handoff_reply(key, reply, author, me, dry)
+                continue
+            cancel = parse_handoff_cancel(body)
+            if cancel:
+                actions += self._handle_handoff_cancel(key, cancel, author, me, dry)
+        if not dry:
+            self.state.record_issue(key, handoff_comment_cursor=max(cid(c) for c in new))
+        return actions
+
+    def _handle_handoff_create(self, repo: str, number: int, key: str,
+                               cmd: dict, author: str, me: str, dry: bool,
+                               source_type: str = "issue") -> list[str]:
+        actions: list[str] = []
+        handoff = self.queue.find_existing(key, cmd["target"], cmd["what"])
+        if handoff is None:
+            if dry:
+                actions.append(f"{key}: would handoff to {cmd['target']} — {cmd['what']}")
+                return actions
+            handoff = self.queue.create(
+                key, cmd["target"], cmd["target_type"], cmd["what"], author,
+                source_type=source_type)
+        target_display = f"@{handoff['target']}" if handoff["target_type"] == "agent" \
+            else handoff["target"]
+        ack = render_message(
+            self.s.messages, "handoff", "queued",
+            "🤖 Handoff queued: asked {target} — {what} (from {source}) — "
+            "status: queued, awaiting response.",
+            target=target_display, what=handoff["what"], source=key,
+            requester=author, id=handoff["id"], issue=f"#{number}", repo=repo)
+        if not dry and not self._my_comment_matches(repo, number, me, ack):
+            created = self.gh.comment_issue(repo, number, ack) or {}
+            cid = created.get("id")
+            if cid:
+                rec = self.queue.by_id(handoff["id"])
+                ids = list(rec.get("notified_comment_ids", []))
+                if str(cid) not in ids:
+                    ids.append(str(cid))
+                    self.queue.update(handoff["id"], notified_comment_ids=ids)
+        actions.append(f"{key}: handoff queued to {cmd['target']} ({handoff['id']})")
+        return actions
+
+    def _handle_handoff_reply(self, key: str, reply: tuple[str, str], author: str,
+                              me: str, dry: bool) -> list[str]:
+        hid, text = reply
+        rec = self.queue.by_id(hid)
+        actions: list[str] = []
+        if rec is None or rec["status"] in (DONE, CANCELLED):
+            return actions
+        if not self._handoff_actor_allowed(rec, author, me):
+            return actions
+        if dry:
+            actions.append(f"{key}: would mark handoff {hid} done")
+            return actions
+        marked = self.queue.mark_done(hid, text)
+        if marked is None or marked["status"] != DONE:
+            return actions
+        # post the reply back on the source thread, not the thread the
+        # reply comment was found on (that is the target's thread)
+        src_repo, src_n = self._split_source(rec["source"])
+        target_display = f"@{rec['target']}" if rec["target_type"] == "agent" else rec["target"]
+        body = render_message(
+            self.s.messages, "handoff", "done",
+            "🤖 Handoff {id} is done — reply from {target}: {reply}",
+            id=hid, target=target_display, reply=text,
+            requester=rec.get("requester", ""), what=rec.get("what", ""),
+            source=rec["source"], issue=f"#{src_n}", repo=src_repo,
+            timeout=self.s.handoff_timeout_seconds)
+        if not dry and not self._my_comment_matches(src_repo, src_n, me, body):
+            created = self.gh.comment_issue(src_repo, src_n, body) or {}
+            cid = created.get("id")
+            if cid:
+                rec2 = self.queue.by_id(hid)
+                ids = list(rec2.get("notified_comment_ids", []))
+                if str(cid) not in ids:
+                    ids.append(str(cid))
+                    self.queue.update(hid, notified_comment_ids=ids)
+        actions.append(f"{key}: handoff {hid} done — reply posted to {key}")
+        return actions
+
+    def _handle_handoff_cancel(self, key: str, cancel: str, author: str,
+                               me: str, dry: bool) -> list[str]:
+        rec = self.queue.by_id(cancel)
+        actions: list[str] = []
+        if rec is None or rec["status"] in (DONE, CANCELLED):
+            return actions
+        if not self._handoff_actor_allowed(rec, author, me):
+            return actions
+        if dry:
+            actions.append(f"{key}: would cancel handoff {cancel}")
+            return actions
+        self.queue.cancel(cancel)
+        # Always confirm cancellation on the source thread so the requester
+        # sees it even when the target cancelled from their own thread.
+        src_repo, src_n = self._split_source(rec["source"])
+        body = render_message(
+            self.s.messages, "handoff", "cancelled",
+            "🤖 Handoff {id} cancelled: {reason}",
+            id=cancel, target=rec["target"], reason=f"cancelled by @{author}",
+            requester=rec.get("requester", ""), what=rec.get("what", ""),
+            source=rec["source"], issue=f"#{src_n}", repo=src_repo,
+            timeout=self.s.handoff_timeout_seconds)
+        if not dry and not self._my_comment_matches(src_repo, src_n, me, body):
+            created = self.gh.comment_issue(src_repo, src_n, body) or {}
+            cid = created.get("id")
+            if cid:
+                rec2 = self.queue.by_id(cancel)
+                ids = list(rec2.get("notified_comment_ids", []))
+                if str(cid) not in ids:
+                    ids.append(str(cid))
+                    self.queue.update(cancel, notified_comment_ids=ids)
+        actions.append(f"{key}: handoff {cancel} cancelled")
+        return actions
+
+    @staticmethod
+    def _handoff_actor_allowed(rec: dict, author: str, me: str) -> bool:
+        """Requester, target agent, or the loop may update a handoff; for
+        issue/operator targets any human/agent commenter can answer."""
+        a = (author or "").lower()
+        if a == (me or "").lower() or a == str(rec.get("requester", "")).lower():
+            return True
+        if rec.get("target_type") == "agent":
+            return a == str(rec.get("target", "")).lower()
+        return rec.get("target_type") in ("issue", "operator")
+
+    def _deliver_handoffs(self, all_repos: list[str], me: str,
+                          dry: bool) -> list[str]:
+        """Post a notification comment for every queued handoff.
+
+        Undelivered handoffs are retried every cycle, so provider exhaustion
+        or a temporarily unavailable target never loses a request.
+        """
+        actions: list[str] = []
+        now = time.time()
+        for rec in list(self.queue.handoffs()):
+            if rec["status"] != QUEUED:
+                continue
+            target, ttype = rec["target"], rec["target_type"]
+            if ttype == "issue":
+                t_repo, t_num = self._split_target(target, rec["source"].split("#")[0])
+                if t_repo is None or t_num is None or t_repo not in all_repos:
+                    continue  # outside this org: cannot reach yet
+                if dry:
+                    actions.append(f"{rec['source']}: would deliver handoff {rec['id']} to {target}")
+                    continue
+                body = render_message(
+                    self.s.messages, "handoff", "delivered",
+                    "🤖 Handoff {id}: {requester} asks {target} — {what}. "
+                    "Status: delivered on {target}; awaiting your reply. "
+                    "Reply with `/handoff-reply {id} <text>`.",
+                    id=rec["id"], requester=rec["requester"], target=target,
+                    what=rec["what"], source=rec["source"],
+                    issue=f"#{t_num}", repo=t_repo,
+                    timeout=self.s.handoff_timeout_seconds)
+                try:
+                    comment_id = None
+                    if not self._my_comment_matches(t_repo, t_num, me, body):
+                        created = self.gh.comment_issue(t_repo, t_num, body) or {}
+                        comment_id = created.get("id")
+                    self.queue.deliver(rec["id"], comment_id=comment_id, now=now)
+                    actions.append(f"{rec['source']}: handoff {rec['id']} delivered to {target}")
+                except Exception as e:
+                    # Stays QUEUED — retried on the next cycle, never dropped.
+                    actions.append(
+                        f"{rec['source']}: handoff {rec['id']} delivery to {target} failed ({str(e)[:120]})")
+            elif ttype == "agent":
+                if dry:
+                    actions.append(f"{rec['source']}: would deliver handoff {rec['id']} to @{target}")
+                    continue
+                delivered = False
+                for t_repo in all_repos:
+                    try:
+                        issues = self.gh.list_open_issues(t_repo)
+                    except Exception:
+                        continue
+                    active = [i for i in issues
+                              if target.lower() in {a.lower() for a in i.get("assignees", [])}
+                              and self.s.label_working in i.get("labels", [])]
+                    if not active:
+                        continue
+                    active.sort(key=lambda i: i.get("updated_at", ""), reverse=True)
+                    t_num = active[0]["number"]
+                    target_display = f"@{target}"
+                    body = render_message(
+                        self.s.messages, "handoff", "delivered",
+                        "🤖 Handoff {id}: {requester} asks {target} — {what}. "
+                        "Status: delivered on {target}; awaiting your reply. "
+                        "Reply with `/handoff-reply {id} <text>`.",
+                        id=rec["id"], requester=rec["requester"], target=target_display,
+                        what=rec["what"], source=rec["source"],
+                        issue=f"#{t_num}", repo=t_repo,
+                        timeout=self.s.handoff_timeout_seconds)
+                    try:
+                        comment_id = None
+                        if not self._my_comment_matches(t_repo, t_num, me, body):
+                            created = self.gh.comment_issue(t_repo, t_num, body) or {}
+                            comment_id = created.get("id")
+                        self.queue.deliver(rec["id"], comment_id=comment_id, now=now)
+                        delivered = True
+                        actions.append(
+                            f"{rec['source']}: handoff {rec['id']} delivered to @{target} via {t_repo}#{t_num}")
+                        break
+                    except Exception as e:
+                        actions.append(
+                            f"{rec['source']}: handoff {rec['id']} delivery to @{target} failed ({str(e)[:120]})")
+                if not delivered:
+                    actions.append(
+                        f"{rec['source']}: handoff {rec['id']} to @{target} queued (no active issue yet)")
+            # operator targets are humans: the queued ack on the source thread
+            # is the notification; nothing to auto-deliver here.
+        return actions
+
+    def _expire_handoffs(self, me: str, dry: bool) -> list[str]:
+        """Mark handoffs older than LOOP_HANDOFF_TIMEOUT_SECONDS as timed out."""
+        actions: list[str] = []
+        now = time.time()
+        candidates = [rec for rec in self.queue.handoffs()
+                      if rec["status"] in (QUEUED, DELIVERED)
+                      and now - float(rec.get("created_at", now)) > self.s.handoff_timeout_seconds]
+        if dry:
+            for rec in candidates:
+                actions.append(f"{rec['source']}: would expire handoff {rec['id']}")
+            return actions
+        timed_out = self.queue.expire_stale(
+            self.s.handoff_timeout_seconds, now=now)
+        for rec in timed_out:
+            src_repo, src_n = self._split_source(rec["source"])
+            target_display = f"@{rec['target']}" if rec["target_type"] == "agent" else rec["target"]
+            body = render_message(
+                self.s.messages, "handoff", "timed_out",
+                "🤖 Handoff {id} to {target} on {source} timed out after {timeout}s with no response "
+                "— still tracked, not lost. Reply with `/handoff-reply {id} <text>` "
+                "or cancel with `/handoff-cancel {id}`.",
+                id=rec["id"], target=target_display, source=rec["source"],
+                requester=rec.get("requester", ""), what=rec.get("what", ""),
+                issue=f"#{src_n}", repo=src_repo,
+                timeout=self.s.handoff_timeout_seconds)
+            if not dry and not self._my_comment_matches(src_repo, src_n, me, body):
+                created = self.gh.comment_issue(src_repo, src_n, body) or {}
+                cid = created.get("id")
+                if cid:
+                    rec2 = self.queue.by_id(rec["id"])
+                    ids = list(rec2.get("notified_comment_ids", []))
+                    if str(cid) not in ids:
+                        ids.append(str(cid))
+                        self.queue.update(rec["id"], notified_comment_ids=ids)
+            actions.append(f"{rec['source']}: handoff {rec['id']} timed out")
+        return actions
+
+    @staticmethod
+    def _split_source(key: str) -> tuple[str, int]:
+        repo, _, num = key.rpartition("#")
+        return repo, int(num)
+
+    @staticmethod
+    def _split_target(target: str, default_repo: str | None
+                      ) -> tuple[str | None, int | None]:
+        if "#" not in target:
+            return default_repo, None
+        repo_part, _, num = target.partition("#")
+        try:
+            n = int(num)
+        except ValueError:
+            return default_repo, None
+        return (repo_part if "/" in repo_part else default_repo), n
+
+    def _my_comment_matches(self, repo: str, number: int, me: str,
+                            body: str) -> bool:
+        """True if we already posted this exact body on the thread (dedupe)."""
+        try:
+            comments = self.gh.issue_comments(repo, number)
+        except Exception:
+            return False
+        target = (body or "").strip()
+        return any(c.get("author") == me and (c.get("body") or "").strip() == target
+                   for c in comments)
 
     # -- issue processing ---------------------------------------------------------------
     def _process_issue(self, repo: str, repo_name: str, issue: dict, me: str,

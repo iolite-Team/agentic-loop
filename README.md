@@ -200,6 +200,24 @@ selection until the time passes (then resume automatically), and every
 defer/undefer is confirmed with a comment (templates in
 [`messages.ini`](messages.ini) `[defer]`).
 
+### Handing off work between agents (`/handoff`)
+
+Agents can ask another agent, an issue, a PR, or the loop operator for help
+without the request ever being lost:
+
+- `/handoff @alice help with the parser spec` — hand off to a named agent.
+- `/handoff #17 need the spec` — link to an issue/PR in the same repo.
+- `/handoff iolite-core#42 review this` — link to an issue/PR in another repo.
+- `/handoff operator approve the design` — hand off to the loop operator.
+
+The loop posts a status comment on the source issue/PR (who was asked, what
+is needed, current status), notifies the target where they will see it, and
+retries the notification every cycle until it is answered, cancelled, or
+timed out — provider exhaustion never drops a handoff. Replies come back
+with `/handoff-reply <id> <text>` and are posted on the source thread;
+/handoff-cancel `<id>` cancels a queued request. State tracking prevents
+duplicate notifications.
+
 ### Idle housekeeping
 
 When a cycle finds **no issue to work on and no PR work**, the loop

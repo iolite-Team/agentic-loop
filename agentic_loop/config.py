@@ -213,6 +213,7 @@ class Settings:
     stale_needs_info_days: int = 14  # close needs-info issues unanswered this long
     label_deferred: str = "agent:deferred"
     defer_default_seconds: int = 86400  # LOOP_DEFER_DEFAULT ("24h")
+    handoff_timeout_seconds: int = 86400  # LOOP_HANDOFF_TIMEOUT_SECONDS: queued handoff TTL
     auto_defer: bool = True  # defer after repeated coding failures
     max_agent_failures: int = 3  # failures before auto-defer kicks in
     # If the picked issue can't be done right now (agent failure, no changes),
@@ -307,6 +308,7 @@ class Settings:
             label_preferred=[l.strip() for l in merged.get("LOOP_LABEL_PREFERRED", "").split(",") if l.strip()],
             label_least_preferred=[l.strip() for l in merged.get("LOOP_LABEL_LEAST_PREFERRED", "").split(",") if l.strip()],
             defer_default_seconds=parse_defer_default(merged.get("LOOP_DEFER_DEFAULT", "24h")),
+            handoff_timeout_seconds=max(60, _int(merged, "LOOP_HANDOFF_TIMEOUT_SECONDS", 86400)),
             auto_defer=_bool(merged, "LOOP_AUTO_DEFER", True),
             max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
