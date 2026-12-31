@@ -243,6 +243,12 @@ def make_temp_repo(home: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 class TestConfigAndProviders(unittest.TestCase):
+    def test_allow_issue_skip_env_parses(self):
+        settings = Settings.from_env(Path("/tmp"), env={"LOOP_ALLOW_ISSUE_SKIP": "true"})
+        self.assertTrue(settings.allow_issue_skip)
+        settings = Settings.from_env(Path("/tmp"), env={})
+        self.assertFalse(settings.allow_issue_skip)
+
     def test_parse_env_text(self):
         env = parse_env_text('# c\nexport A=1\nB="two"\nC=\nA=last\nbadline\n')
         self.assertEqual(env, {"A": "last", "B": "two", "C": ""})
@@ -725,7 +731,7 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(ni, [])
 
     def test_no_changes_is_silent_retry_not_needs_info(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
 
         def idle_agent(prompt, cwd):
             return SimpleNamespace(ok=True, provider_name="p", classification=None,
@@ -1154,7 +1160,7 @@ class TestIssuePreferencePolicy(unittest.TestCase):
     def test_excluded_labels_are_ineligible(self):
         # An excluded ("least-preferred") label makes the issue ineligible even
         # though it has the highest priority.
-        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         crit_excluded = self._issue(1, ["priority: critical", "stale"], "2026-01-01T00:00:00Z")
         low_ok = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
         gh.issues[repo] = [crit_excluded, low_ok]
@@ -1162,7 +1168,7 @@ class TestIssuePreferencePolicy(unittest.TestCase):
         self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
 
     def test_all_excluded_returns_none(self):
-        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         gh.issues[repo] = [self._issue(1, ["priority: critical", "stale"],
                                        "2026-01-01T00:00:00Z")]
         now = datetime(2026, 1, 20, tzinfo=timezone.utc)
@@ -1171,7 +1177,7 @@ class TestIssuePreferencePolicy(unittest.TestCase):
     def test_excluded_issue_skipped_even_when_loop_assigned(self):
         # Excluded labels override resume-my-own: a loop-assigned but excluded
         # issue is not forced; the loop falls to an eligible issue instead.
-        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         mine_excluded = self._issue(1, ["priority: low", "stale"], "2026-01-01T00:00:00Z")
         mine_excluded["assignees"] = ["loop-bot"]
         other_ok = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
@@ -1396,7 +1402,7 @@ class TestDefer(unittest.TestCase):
         self.assertIsNone(extract_agent_defer("all tests passed"))
 
     def test_defer_command_skips_pick_and_confirms(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", comment_cursor=500)
@@ -1431,7 +1437,7 @@ class TestDefer(unittest.TestCase):
         self.assertTrue(any("Undeferred" in c for c in comments), comments)
 
     def test_pick_skips_deferred_and_resumes_when_expired(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
@@ -1442,7 +1448,7 @@ class TestDefer(unittest.TestCase):
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""), "")
 
     def test_agent_defer_marker(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
 
@@ -1460,7 +1466,7 @@ class TestDefer(unittest.TestCase):
                             for c in comments), comments)
 
     def test_auto_defer_after_repeated_failures(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
 
@@ -1995,7 +2001,7 @@ class TestMoveOn(unittest.TestCase):
         return wf, gh, repo_path, settings
 
     def test_failed_issue_moves_to_next_in_same_cycle(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Broken thing"),
                            make_issue(number=11, title="Good thing")]
@@ -2021,7 +2027,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(any("PR #" in a for a in result["actions"]))
 
     def test_failed_issue_is_skipped_during_cooldown(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Broken thing")]
 
@@ -2038,7 +2044,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
 
     def test_attempts_cap_limits_failures_per_cycle(self):
-        wf, gh, _repo, _s = self._setup(max_attempts_per_cycle=2)
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True, max_attempts_per_cycle=2)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=n, title=f"Broken {n}") for n in (10, 11, 12)]
 
@@ -2085,6 +2091,64 @@ class TestMoveOn(unittest.TestCase):
         self.assertEqual(merges, [("merge_pr", "iolite-Team/testrepo", 12, True)])
         self.assertTrue(any("admin-bypass" in c[3] for c in gh.calls_of("comment_issue")))
 
+    def test_admin_bypass_merge_failure_is_reported_not_raised(self):
+        # A conflicting/unmergeable PR must not kill the cycle: merge_pr
+        # raising GhError becomes a reported action, and issue work proceeds.
+        wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("x\n")
+        (repo_path / "tests" / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertTrue(Path('feature.txt').exists())\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: x")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "",
+            "draft": False, "body": "", "issue_number": 42}]
+        gh.issues["iolite-Team/testrepo"] = [make_issue(number=43, title="Other work")]
+        wf.state.data["prs"] = {"iolite-Team/testrepo#12": {"issue_number": 42, "branch": head}}
+
+        def failing_merge(*a, **kw):
+            raise GhError("merge conflict")
+        gh.merge_pr = failing_merge
+        result = wf.run_cycle()  # must not raise
+        self.assertTrue(any("merge failed" in a for a in result["actions"]), result["actions"])
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)  # issue #43 still worked
+
+    def test_run_cycle_survives_handle_pr_crash(self):
+        # Even an unexpected _handle_pr exception is isolated per-PR.
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good thing")]
+        gh.prs[repo] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-add-counter-widget", "base_ref": "development",
+            "html_url": "", "draft": False, "body": "", "issue_number": 42}]
+
+        def boom(*a, **kw):
+            raise RuntimeError("kaboom")
+        wf._handle_pr = boom
+        result = wf.run_cycle()
+        self.assertTrue(any("PR handling failed" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_run_cycle_survives_process_issue_crash(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good thing")]
+
+        def boom(*a, **kw):
+            raise RuntimeError("kaboom")
+        wf._process_issue = boom
+        result = wf.run_cycle()
+        self.assertTrue(any("processing failed" in a for a in result["actions"]),
+                        result["actions"])
+
     def test_admin_bypass_blocks_merge_when_tests_fail(self):
         wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
         head = "feat/42-add-counter-widget"
@@ -2104,7 +2168,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(any("Not merging" in c[3] for c in gh.calls_of("comment_pr")))
 
     def test_agent_defer_also_moves_on(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Needs hardware"),
                            make_issue(number=11, title="Good thing")]
@@ -2722,6 +2786,60 @@ class TestMainTargetCli(unittest.TestCase):
         rc = main_mod.main(["--dry-run", "--issue", "42"])
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+
+class TestAllowIssueSkip(unittest.TestCase):
+    """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = []
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        return wf, gh, repo
+
+    def test_default_allows_excluded_label_issue(self):
+        wf, gh, repo = self._setup(label_least_preferred=["stale"])
+        gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
+        picked = wf._pick_issue(repo, "loop-bot")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["number"], 1)
+
+    def test_default_allows_already_attempted_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        picked = wf._pick_issue(repo, "loop-bot", skip_keys={f"{repo}#42"})
+        self.assertIsNotNone(picked)
+
+    def test_default_allows_pr_opened_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", pr_opened=True)
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_default_allows_failed_cooldown_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", failed_until="2099-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_default_allows_deferred_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_opt_in_flag_skips_excluded_label_issue(self):
+        wf, gh, repo = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
+        gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
+
 
 if __name__ == "__main__":
     unittest.main()

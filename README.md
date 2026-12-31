@@ -189,6 +189,11 @@ normal PR flow.
    `LOOP_LABEL_LEAST_PREFERRED` (labels that make an issue ineligible); the
    critical/high/medium/low priority order is preserved unless a preferred
    label overrides it.
+   By default (`LOOP_ALLOW_ISSUE_SKIP=false`) the loop does **not** skip an
+   issue for bookkeeping reasons — already attempted this cycle, in a
+   failure/deferral cooldown, or with a PR already open: it works on an
+   issue until it is done. Set `LOOP_ALLOW_ISSUE_SKIP=true` to restore the
+   skip behavior.
    **If the picked issue can't be done right now** (agent failure, no
    changes, deferred), the loop records why and **moves on to the next
    issue in the same cycle** — up to `LOOP_MAX_ATTEMPTS_PER_CYCLE` (5)
@@ -500,7 +505,9 @@ Org/home: `LOOP_ORG=iolite-Team`, `LOOP_HOME` (default: parent of this
 repo), `LOOP_OPERATOR_GITHUB` (ping target; default your `gh` user).
 Throughput: `LOOP_MAX_ISSUES_PER_CYCLE=1` (PRs per cycle),
 `LOOP_MAX_ATTEMPTS_PER_CYCLE=5` (issue attempts incl. failures),
-`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown).
+`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown),
+`LOOP_ALLOW_ISSUE_SKIP=false` (don't skip issues in `_pick_issue`;
+set true to skip already-attempted/failed/deferred/open-PR issues).
 Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
 `LOOP_AGENT_TIMEOUT_SECONDS=1800`, `LOOP_TEST_TIMEOUT_SECONDS=600`,
 `LOOP_RETRY_AFTER_SECONDS=3600`, `LOOP_POLL_SECONDS=300`,
