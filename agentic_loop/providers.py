@@ -18,6 +18,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .config import Settings
+from .secrets import redact_text, scrub_known
+
+# Backwards-compatible name; the implementation now lives in secrets.py.
+scrub = scrub_known
 
 EXHAUSTION_RE = re.compile(
     r"rate.?limit|too many requests|\b429\b|quota|insufficient (credit|balance|funds|tokens?)|"
@@ -75,13 +79,6 @@ def classify_provider_cooldown(text: str, default: int = 3600) -> int:
     if _TRANSIENT_RE.search(text):
         return min(default, 300)
     return default
-
-
-def scrub(text: str, secrets) -> str:
-    out = text
-    for s in sorted({s for s in secrets if s and len(s) >= 6}, key=len, reverse=True):
-        out = out.replace(s, "***")
-    return out
 
 
 def default_prober(cli_name: str, cli_path: str) -> str:
@@ -523,7 +520,10 @@ def run_provider(provider: Provider, prompt: str, cwd: Path, base_env: dict,
     if not ok and classification is None:
         classification = "error"
     secrets = list(provider.inject_values.values())
+    # Pattern redaction catches token formats the injected env does not know
+    # about (e.g. a gh token printed by a CLI); known-value scrubbing catches
+    # this provider's own keys in arbitrary shapes.
     return AgentResult(ok=ok, provider_name=provider.name, returncode=rc,
                        classification=None if ok else classification,
-                       output_tail=scrub(combined, secrets)[-4000:],
-                       text=scrub(extract_reply_text(out or ""), secrets)[:8000])
+                       output_tail=redact_text(combined, secrets)[-4000:],
+                       text=redact_text(extract_reply_text(out or ""), secrets)[:8000])

@@ -33,6 +33,10 @@ from .providers import (
     Provider, classify_provider_cooldown, extract_reply_text,
     providers_for_activity, run_provider,
 )
+from .secrets import (
+    SecretFinding, classify_secret_path, format_findings, redact_text,
+    scan_diff, secret_env_values,
+)
 from .state import State
 from .targeting import Selection, TargetError, build_selection
 
@@ -67,6 +71,19 @@ class TargetEligibility:
     @property
     def eligible(self) -> bool:
         return not self.blockers
+
+
+class SecretDetected(WorkflowError):
+    """Raised when the pre-commit secret scan finds credential content.
+
+    Carries safe findings (kind + location only, never the secret value).
+    """
+
+    def __init__(self, findings: list[SecretFinding]):
+        self.findings = findings
+        self.report = format_findings(findings)
+        super().__init__(
+            "refusing to stage/commit secret-bearing content:\n" + self.report)
 
 
 class AllProvidersExhausted(RuntimeError):
@@ -458,6 +475,54 @@ class Workflow:
             else:
                 self._git(cwd, "checkout", "-b", branch)
 
+    def _known_secrets(self) -> list[str]:
+        """Exact secret values to scrub from output (provider keys + env)."""
+        values: list[str] = []
+        for p in getattr(self, "providers", []) or []:
+            values.extend(getattr(p, "inject_values", {}).values())
+        values.extend(secret_env_values(getattr(self.s, "env", {}) or {}))
+        seen: set[str] = set()
+        out: list[str] = []
+        for v in values:
+            if isinstance(v, str) and len(v) >= 6 and v not in seen:
+                seen.add(v)
+                out.append(v)
+        return out
+
+    def _path_secret_findings(self, cwd: Path, paths: list[str]) -> list[SecretFinding]:
+        """Flag secret-bearing file names and symlinks pointing at them.
+
+        Symlinks are inspected with readlink only — the target is never
+        opened/followed, so a link to a file outside the checkout cannot
+        leak its contents into the scan.
+        """
+        findings: list[SecretFinding] = []
+        for p in paths:
+            full = cwd / p
+            try:
+                if full.is_symlink():
+                    target = os.readlink(full)
+                    target_kind = classify_secret_path(target)
+                    if target_kind:
+                        findings.append(SecretFinding(
+                            kind=f"symlink-to-{target_kind}", path=p,
+                            detail=f"link target {target}"))
+                    elif classify_secret_path(p):
+                        # The link itself carries a credential-file name.
+                        findings.append(SecretFinding(
+                            kind=classify_secret_path(p), path=p))
+                    continue
+            except OSError:
+                pass
+            if not full.exists():
+                # Deleted/renamed-away path: removing a secret-bearing file
+                # must not be blocked (scan_diff likewise ignores removals).
+                continue
+            kind = classify_secret_path(p)
+            if kind:
+                findings.append(SecretFinding(kind=kind, path=p))
+        return findings
+
     def _commit_all(self, cwd: Path, message: str) -> str | None:
         # Drop a leftover loop-generated CrowLLM provider config (untracked
         # opencode.json containing our crowllm provider) before committing.
@@ -469,18 +534,52 @@ class Workflow:
             except OSError:
                 pass
         changed = self._changed_paths(cwd)
-        for p in changed:
-            if Path(p).name == ".env" or (p.endswith(".env") and not p.endswith(".env.example")):
-                raise WorkflowError(f"refusing to commit env file: {p}")
+        # 1) Changed paths: env/credential file names + suspicious symlinks,
+        #    checked before anything is staged.
+        findings = self._path_secret_findings(cwd, changed)
+        if findings:
+            raise SecretDetected(findings)
         if not changed:
             return None
         self._git(cwd, "add", "-A")
-        staged = self._git(cwd, "diff", "--cached", "--name-only")
-        if ".env" in [ln.strip() for ln in staged.splitlines()]:
+        staged_names = [ln.strip() for ln in
+                        self._git(cwd, "diff", "--cached", "--name-only").splitlines()
+                        if ln.strip()]
+        # 2) Staged paths (covers untracked directories whose contents only
+        #    become visible after `git add -A`).
+        findings = self._path_secret_findings(cwd, staged_names)
+        # 3) Staged content: scan only added diff lines for token formats,
+        #    private keys, auth headers and credential URLs/query strings.
+        findings.extend(scan_diff(self._git(cwd, "diff", "--cached")))
+        if findings:
+            # Never leave the secret staged: unstage everything, keep the
+            # working tree untouched for the operator to clean.
             self._git(cwd, "reset", check=False)
-            raise WorkflowError("refusing to commit .env")
+            raise SecretDetected(findings)
         self._git(cwd, "commit", "-m", message)
         return self._git(cwd, "rev-parse", "--short", "HEAD").strip()
+
+    def _report_secret_block(self, repo: str, number: int, err: "SecretDetected",
+                             *, pr: bool = False) -> None:
+        """Log + comment a safe warning (kind/location only, no values)."""
+        self.log(f"SECRET SCAN blocked commit for {repo}#{number}:\n{err.report}")
+        body = (
+            "🛑 **Commit blocked by the loop's secret scan.**\n\n"
+            "The loop refused to stage/commit because secret-bearing content or "
+            "credential files were detected in the changes. The secret value is "
+            "not shown here.\n\n"
+            f"```\n{err.report}\n```\n\n"
+            "If this is a real credential, rotate/revoke it, remove it from the "
+            "working tree (and from git history if it was ever committed), then "
+            "comment `/loop retry`."
+        )
+        try:
+            if pr:
+                self.gh.comment_pr(repo, number, body)
+            else:
+                self.gh.comment_issue(repo, number, body)
+        except Exception as e:  # the warning must never crash the cycle
+            self.log(f"secret-block comment failed: {str(e)[:160]}")
 
     def push_branch(self, cwd: Path, branch: str) -> None:
         self._git(cwd, "push", "-u", "origin", branch)
@@ -551,12 +650,17 @@ class Workflow:
     def _run_tests(self, cmd: list[str] | None, cwd: Path) -> tuple[bool | None, str]:
         if cmd is None:
             return None, "no test command discovered"
+        known = self._known_secrets()
         if self.test_runner is not None:
-            return self.test_runner(cmd, cwd)
+            ok, output = self.test_runner(cmd, cwd)
+            # Redact even injected/fake runner output: tests assert on this
+            # boundary and production callers pass real output through it.
+            return ok, redact_text(output or "", known)
         try:
             r = subprocess.run(cmd, cwd=cwd, timeout=self.s.test_timeout_seconds,
                                capture_output=True, text=True)
-            return r.returncode == 0, ((r.stdout or "") + (r.stderr or ""))[-3000:]
+            combined = (r.stdout or "") + (r.stderr or "")
+            return r.returncode == 0, redact_text(combined, known)[-3000:]
         except subprocess.TimeoutExpired:
             return False, "[loop] test command timed out"
 
@@ -1810,7 +1914,14 @@ class Workflow:
                 blocked = "tests are failing"
         scope = scope_for_paths(changed)
         title = f"{detect_type(issue)}({scope}): {clean_title(issue['title'])} (#{n})"
-        sha = self._commit_all(cwd, title)
+        try:
+            sha = self._commit_all(cwd, title)
+        except SecretDetected as e:
+            # Never push secret-bearing changes; warn the operator and let
+            # the failed-issue cooldown stop immediate re-picking.
+            self._report_secret_block(repo, n, e)
+            return (f"{key}: commit blocked by secret scan — operator warned "
+                     f"({len(e.findings)} finding(s))", "failed")
         self.push_branch(cwd, branch)
         test_evidence = test_command_str(outcome["test_cmd"]) or "none discovered"
         test_result = "PASS" if outcome["tests_ok"] else ("FAIL" if outcome["tests_ok"] is False else "waived (docs-only / no harness)")
@@ -1937,7 +2048,12 @@ class Workflow:
                 return f"{key}: feedback seen, agent could not address it"
             self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             btype = pr["head_ref"].split("/")[0]
-            sha = self._commit_all(cwd, f"{btype}(review): address PR feedback (#{issue_number})")
+            try:
+                sha = self._commit_all(
+                    cwd, f"{btype}(review): address PR feedback (#{issue_number})")
+            except SecretDetected as e:
+                self._report_secret_block(repo, n, e, pr=True)
+                return f"{key}: feedback fix commit blocked by secret scan — operator warned"
             if sha:
                 self.push_branch(cwd, pr["head_ref"])
             test_cmd = test_command_str(outcome["test_cmd"]) or "none (docs-only)"

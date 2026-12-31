@@ -13,6 +13,7 @@ from .config import ACTIVITY_NAMES, Settings
 from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
 from .providers import _SPECS, build_providers, providers_for_activity
+from .secrets import RedactingLogFilter, secret_env_values
 from .state import State
 from .targeting import TargetError, parse_issue_arg, parse_repo_arg
 from .workflow import Workflow
@@ -171,10 +172,15 @@ def earliest_provider_wake(state, cap: int) -> int:
 def _setup_logging(settings: Settings) -> None:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    # Scrub credentials from every log record before it reaches stdout or the
+    # persisted loop log file (pattern formats + known .env values).
+    secret_filter = RedactingLogFilter(secret_env_values(settings.env))
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(fmt)
+    console.addFilter(secret_filter)
     fileh = logging.FileHandler(settings.log_dir / "agentic-loop.log", encoding="utf-8")
     fileh.setFormatter(fmt)
+    fileh.addFilter(RedactingLogFilter(secret_env_values(settings.env)))
     root = logging.getLogger()
     root.handlers = [console, fileh]
     root.setLevel(logging.INFO)
