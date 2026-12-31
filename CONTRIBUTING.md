@@ -112,6 +112,17 @@ Enforced by the `development` ruleset where GitHub allows:
 - After merge: confirm the issue auto-closed via `Closes #<id>`. If it
   didn't, close it manually and comment why the link failed.
 
+## 9. CI and supported platforms
+
+- `.github/workflows/ci.yml` runs the offline `make test` suite on a matrix
+  of ubuntu-latest, macos-latest and windows-latest for every push and PR to
+  `development`. It is the gate for this repo and its sibling org repos.
+- The loop supports Linux, macOS and Windows (see the OS matrix in
+  `README.md`). `install.sh` picks the right deps and scheduler per OS:
+  cron/systemd on Linux, launchd on macOS, Task Scheduler on Windows.
+- Keep CI fast: no network-dependent or live-provider integration tests in
+  the matrix — `make test` must run fully offline.
+
 ## 7. Agent-specific rules
 
 - Read this file, the linked issue, and `docs/SPEC.md` before coding.

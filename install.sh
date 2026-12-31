@@ -6,6 +6,8 @@
 #   ./install.sh                      # deps + clone org repos + .env + cron (every 15 min)
 #   ./install.sh --schedule systemd   # systemd user timer instead of cron
 #   ./install.sh --schedule systemd-daemon   # continuous daemon service
+#   ./install.sh --schedule launchd   # macOS LaunchAgent (every 15 min)
+#   ./install.sh --schedule task-scheduler   # Windows Task Scheduler
 #   ./install.sh --schedule none      # no schedule; run manually only
 #
 # Safe parts: installs missing tools it can (git/python3/gh/opencode/kilo),
@@ -16,7 +18,6 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORG="${LOOP_ORG:-iolite-Team}"
-SCHEDULE="cron"
 INTERVAL="${LOOP_CRON_INTERVAL_MINUTES:-15}"
 SKIP_DEPS=0
 SKIP_CLONE=0
@@ -25,6 +26,21 @@ if [ "$(basename "$REPO_DIR")" = "agentic-loop" ]; then
 else
   LOOP_HOME="${LOOP_HOME:-$HOME/iolite-Team}"
 fi
+
+# --- platform -----------------------------------------------------------------
+# Git Bash / MSYS / Cygwin on Windows report uname like MINGW64_NT-10.0...
+case "$(uname)" in
+  *NT*|MINGW*|MSYS*|CYGWIN*) PLATFORM=windows ;;
+  Darwin*) PLATFORM=macos ;;
+  Linux*) PLATFORM=linux ;;
+  *) PLATFORM=linux ;;   # best guess for other Unix-like systems
+esac
+# Default schedule per OS; --schedule overrides.
+case "$PLATFORM" in
+  macos)      SCHEDULE="launchd" ;;
+  windows)    SCHEDULE="task-scheduler" ;;
+  linux|*)    SCHEDULE="cron" ;;
+esac
 
 usage() { grep '^#' "${BASH_SOURCE[0]}" | sed 's/^# //'; }
 while [ $# -gt 0 ]; do
@@ -39,7 +55,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
-case "$SCHEDULE" in cron|systemd|systemd-daemon|none) ;; *) echo "bad --schedule: $SCHEDULE" >&2; exit 2 ;; esac
+case "$SCHEDULE" in cron|systemd|systemd-daemon|launchd|task-scheduler|none) ;; *) echo "bad --schedule: $SCHEDULE" >&2; exit 2 ;; esac
 
 info() { printf '\033[1;34m>>>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!!\033[0m %s\n' "$*" >&2; }
@@ -59,15 +75,24 @@ try_install_pkg() { # $1=brew pkg, $2=apt pkg, $3=binary to re-check
 info "Agentic loop deploy: org=$ORG home=$LOOP_HOME schedule=$SCHEDULE interval=${INTERVAL}min repo=$REPO_DIR"
 
 # --- 1. core deps -------------------------------------------------------------
+if [ "$PLATFORM" = windows ] && [ "$SKIP_DEPS" = 0 ]; then
+  have python3 || winget install -e --id Python.Python.3 >/dev/null 2>&1 || true
+  have git    || winget install -e --id Git.Git >/dev/null 2>&1 || true
+  have gh     || winget install -e --id GitHub.cli >/dev/null 2>&1 || true
+fi
 if ! have python3 || ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info>=(3,9) else 1)'; then
   [ "$SKIP_DEPS" = 0 ] && try_install_pkg python3 python3 python3
-  have python3 || die "python3 >= 3.9 is required"
+  have python3 || die "python3 >= 3.9 is required (python.org, or 'winget install Python.Python.3' on Windows)"
 fi
 PYTHON="$(command -v python3)"
 [ "$SKIP_DEPS" = 0 ] && { have git || try_install_pkg git git git; have gh || try_install_pkg gh gh gh; }
-have git || die "git is required"
-if ! have gh; then warn "gh missing — loop needs it for GitHub ops. Install: https://cli.github.com/"; fi
-have flock || warn "flock missing (cron single-instance guard) — apt: util-linux / brew: util-linux"
+have git || die "git is required (git-scm.com, or 'winget install Git.Git' on Windows)"
+if ! have gh; then warn "gh missing — loop needs it for GitHub ops. Install: https://cli.github.com/ (or 'winget install GitHub.cli' on Windows)"; fi
+if [ "$PLATFORM" = windows ]; then
+  have flock || warn "flock missing on Windows (normal) — task-scheduler serialises runs instead of flock"
+elif ! have flock; then
+  warn "flock missing (cron single-instance guard) — apt: util-linux / brew: util-linux"
+fi
 
 # agent CLIs (optional individually; chain uses whichever exist)
 if ! have opencode && [ "$SKIP_DEPS" = 0 ]; then
@@ -149,6 +174,30 @@ case "$SCHEDULE" in
       systemctl --user enable --now agentic-loop-daemon.service
       info "systemd daemon enabled (continuous; sleeps LOOP_RETRY_AFTER_SECONDS when all providers exhausted)"
     fi
+    ;;
+  launchd)
+    have launchctl || die "launchctl not found — use --schedule cron on macOS, or install manually"
+    units_dir="$HOME/Library/LaunchAgents"
+    mkdir -p "$units_dir" "$REPO_DIR/runtime/logs"
+    render() { sed -e "s#__REPO_DIR__#$REPO_DIR#g" -e "s#__PYTHON__#$PYTHON#g" -e "s#__INTERVAL_SECONDS__#$((INTERVAL * 60))#g" "$1" > "$units_dir/$2"; }
+    render "$REPO_DIR/deploy/agentic-loop.plist" team.iolite.agentic-loop.plist
+    # Best effort: launchctl bootstrap needs an Aqua user session (fails headless/in CI).
+    if launchctl bootstrap "gui/$(id -u)" "$units_dir/team.iolite.agentic-loop.plist" 2>/dev/null; then
+      launchctl enable "gui/$(id -u)/team.iolite.agentic-loop" 2>/dev/null || true
+      info "launchd agent enabled (every ${INTERVAL} min, one cycle per run)"
+    else
+      warn "launchctl bootstrap needs a user session — load manually with:"
+      warn "  launchctl load $units_dir/team.iolite.agentic-loop.plist"
+    fi
+    ;;
+  task-scheduler)
+    if have pwsh; then PSH=pwsh; elif have powershell; then PSH=powershell; else
+      die "powershell/pwsh not found — cannot register a Windows task; use --schedule none"
+    fi
+    "$PSH" -NoProfile -ExecutionPolicy Bypass -File "$REPO_DIR/deploy/agentic-loop-windows.ps1" \
+      -RepoDir "$REPO_DIR" -Python "$PYTHON" -IntervalMinutes "$INTERVAL" >/dev/null 2>&1 \
+      || warn "task-scheduler registration failed — register manually with deploy/agentic-loop-windows.ps1"
+    info "Windows task 'AgenticLoop' registered (every ${INTERVAL} min; skips if already running)"
     ;;
 esac
 

@@ -397,6 +397,50 @@ Alternatives:
 
 Templates live in [`deploy/`](deploy/); `install.sh` renders real paths.
 
+## Supported platforms
+
+The loop targets Linux, macOS and Windows. The table shows what is
+supported on each OS and how `install.sh` / scheduling behave.
+
+| Area | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Install script (`./install.sh`) | apt / brew deps | brew deps | winget deps (manual fallback) |
+| Python / git / gh | package manager | brew | winget / python.org / git-scm |
+| Default schedule | cron (flock-guarded) | launchd LaunchAgent | Task Scheduler |
+| Alternative schedule | systemd user timer/daemon | cron (if `crontab` present) | none / manual |
+| File locking | `flock -n` (util-linux) | `flock -n` (brew util-linux) | none — task-scheduler serialises runs |
+| Line endings in generated files | LF | LF | CRLF |
+| Shell | bash | bash/zsh | Git Bash / PowerShell |
+
+### Prerequisites per OS
+
+- **Linux** — `python3 >= 3.9`, `git`, `gh`. `flock` (util-linux) for the cron
+  single-instance guard; `systemctl --user` for the systemd schedules.
+- **macOS** — `python3`, `git`, `gh` via Homebrew. `launchctl` for the
+  launchd schedule (default). `flock` is optional (`brew install util-linux`).
+- **Windows** — `python3` (python.org or `winget install Python.Python.3`),
+  `git` (git-scm.com or `winget install Git.Git`), `gh`
+  (https://cli.github.com/ or `winget install GitHub.cli`). Run `install.sh`
+  in Git Bash. The default schedule is Task Scheduler (`schtasks` + PowerShell);
+  Git Bash does not ship `flock`, so cron-style locking is not used on Windows.
+
+### Known unsupported behaviour (explicit, not silent)
+
+- Windows has no `flock` by default; `install.sh` warns and relies on the
+  Task Scheduler's "skip if a previous instance is still running" instead of
+  silently dropping the guard.
+- `install.sh --schedule systemd|systemd-daemon` requires `systemctl --user`
+  and is Linux-only; on macOS/Windows it errors with a clear message rather
+  than failing part-way through.
+- macOS `launchctl bootstrap` needs an Aqua user session (it fails headless or
+  in CI); `install.sh` warns and tells you to `launchctl load` the LaunchAgent
+  manually instead of silently succeeding.
+- Any OS other than Linux/macOS/Windows raises a clear error instead of
+  guessing at behaviour.
+
+The CI matrix (`.github/workflows/ci.yml`) runs the offline `make test` suite
+on ubuntu-latest, macos-latest and windows-latest on every push and PR.
+
 ## Safety rules baked in
 
 - `.env` is gitignored, `chmod 600`, never staged (commit guard aborts),
