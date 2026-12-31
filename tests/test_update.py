@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentic_loop.update import (
     CHANNELS, AvailableUpdate, UpdateError, UpdateSettings,
-    apply_update, fetch_update_info, normalize_interval,
+    apply_update, fetch_update_info, normalize_interval, verify_observed,
     save_update_settings, load_update_settings,
 )
 
@@ -142,7 +142,7 @@ class TestApplyUpdateRollback(unittest.TestCase):
         backup = tmp / "backup"
         calls = {"health": 0, "restart": 0}
 
-        def install_fn(u, staging):
+        def install_fn(u, staging, observed_digest=None, observed_commit=None):
             staging.mkdir(parents=True, exist_ok=True)
             (staging / "core.txt").write_text("new")
             (staging / "newmodule.txt").write_text("newmod")
@@ -176,7 +176,7 @@ class TestApplyUpdateRollback(unittest.TestCase):
         (repo / "runtime" / "state.json").write_text("{}")
         backup = tmp / "backup"
 
-        def install_fn(u, staging):
+        def install_fn(u, staging, observed_digest=None, observed_commit=None):
             staging.mkdir(parents=True, exist_ok=True)
             (staging / "core.txt").write_text("new")
             (staging / "newmodule.txt").write_text("newmod")
@@ -191,6 +191,83 @@ class TestApplyUpdateRollback(unittest.TestCase):
                          install_fn=install_fn, health_fn=health_fn,
                          restart_fn=lambda: None)
         self.assertEqual((repo / "core.txt").read_text(), "old")
+
+
+class TestVerificationFailure(unittest.TestCase):
+    """Issue #78.2: no unverified install proceeds."""
+
+    def _update(self, **kw):
+        base = dict(channel="stable", source="release:v2", version="v2",
+                    commit=None, notes=None)
+        base.update(kw)
+        return AvailableUpdate(**base)
+
+    def test_mismatched_digest_aborts(self):
+        u = self._update(expected_digest="sha256:aaaa")
+        with self.assertRaises(UpdateError) as ctx:
+            verify_observed(u, "sha256:bbbb", None)
+        self.assertIn("digest mismatch", str(ctx.exception))
+
+    def test_missing_digest_aborts(self):
+        u = self._update(expected_digest="sha256:aaaa")
+        with self.assertRaises(UpdateError) as ctx:
+            verify_observed(u, None, None)
+        self.assertIn("no artifact digest", str(ctx.exception))
+
+    def test_commit_mismatch_aborts(self):
+        u = self._update(expected_commit="aaaa1111bbbb2222")
+        with self.assertRaises(UpdateError) as ctx:
+            verify_observed(u, None, "cccc3333dddd4444")
+        self.assertIn("commit mismatch", str(ctx.exception))
+
+    def test_matching_digest_passes(self):
+        u = self._update(expected_digest="sha256:AAAA")
+        verify_observed(u, "sha256:aaaa", None)  # case-insensitive, ok
+
+    def test_apply_update_verifies_before_install(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        repo = tmp / "install"
+        repo.mkdir()
+        (repo / "core.txt").write_text("old")
+        backup = tmp / "backup"
+        installed = {"n": 0}
+
+        def install_fn(u, staging, od=None, oc=None):
+            installed["n"] += 1
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "core.txt").write_text("new")
+
+        u = self._update(expected_digest="sha256:aaaa")
+        with self.assertRaises(UpdateError):
+            apply_update(repo=repo, backup=backup, update=u,
+                         install_fn=install_fn,
+                         health_fn=lambda: True, restart_fn=lambda: None,
+                         observed_digest="sha256:bbbb")
+        self.assertEqual(installed["n"], 0)
+        self.assertEqual((repo / "core.txt").read_text(), "old")
+
+    def test_apply_update_installs_when_verified(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        repo = tmp / "install"
+        repo.mkdir()
+        (repo / "core.txt").write_text("old")
+        (repo / "runtime").mkdir()
+        (repo / "runtime" / "state.json").write_text("{}")
+        backup = tmp / "backup"
+
+        def install_fn(u, staging, od=None, oc=None):
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / "core.txt").write_text("new")
+
+        u = self._update(expected_digest="sha256:aaaa")
+        apply_update(repo=repo, backup=backup, update=u,
+                     install_fn=install_fn,
+                     health_fn=lambda: True, restart_fn=lambda: None,
+                     observed_digest="sha256:aaaa")
+        self.assertEqual((repo / "core.txt").read_text(), "new")
+        self.assertTrue((repo / "runtime" / "state.json").exists())
 
 
 if __name__ == "__main__":

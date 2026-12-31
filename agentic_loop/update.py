@@ -78,9 +78,41 @@ class AvailableUpdate:
     notes: str | None
     prerelease: bool = False
     draft: bool = False
+    # Integrity/identity material verified before install (issue #78.2).
+    # For stable: the release asset digest (sha256 hex or GitHub digest
+    # string). For nightly/dev: the exact commit SHA the ref resolved to.
+    expected_digest: str | None = None
+    expected_commit: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def verification_problem(self, observed_digest: str | None,
+                            observed_commit: str | None) -> str | None:
+        """Return a problem string if the observed artifact/ref does not
+        match the expected identity, else None."""
+        if self.expected_digest:
+            if not observed_digest:
+                return "no artifact digest provided for verification"
+            if _norm_digest(self.expected_digest) != _norm_digest(observed_digest):
+                return ("artifact digest mismatch: expected "
+                        f"{_norm_digest(self.expected_digest)} got "
+                        f"{_norm_digest(observed_digest)}")
+        if self.expected_commit:
+            if not observed_commit:
+                return "no commit provided for verification"
+            if _short(self.expected_commit) != _short(observed_commit):
+                return ("commit mismatch: expected "
+                        f"{_short(self.expected_commit)} got "
+                        f"{_short(observed_commit)}")
+        return None
+
+
+def _norm_digest(d: str) -> str:
+    d = (d or "").strip()
+    if d.startswith("sha256:"):
+        d = d[len("sha256:"):]
+    return d.lower()
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -131,14 +163,18 @@ def fetch_update_info(client, settings: UpdateSettings, repo: str,
             return None
         if installed_version and _version_cmp(tag, installed_version) <= 0:
             return None
+        digest = rel.get("digest") or rel.get("asset_digest") or rel.get("checksum")
+        commit = rel.get("target_commitish") or rel.get("target_commitish")
         return AvailableUpdate(
             channel="stable",
             source=f"release:{tag}",
             version=tag,
-            commit=rel.get("target_commitish") or rel.get("target_commitish"),
+            commit=commit,
             notes=rel.get("body") or rel.get("body_text") or None,
             prerelease=bool(rel.get("prerelease")),
             draft=bool(rel.get("draft")),
+            expected_digest=digest,
+            expected_commit=commit,
         )
     ref = resolve_channel_ref(settings.channel)
     commit = client.branch_commit(repo, ref)
@@ -154,6 +190,7 @@ def fetch_update_info(client, settings: UpdateSettings, repo: str,
         version=commit[:12],
         commit=commit,
         notes=None,
+        expected_commit=commit,
     )
 
 
@@ -173,20 +210,35 @@ def _short(s: str) -> str:
     return (s or "")[:12]
 
 
+def verify_observed(update: AvailableUpdate, observed_digest: str | None,
+                   observed_commit: str | None) -> None:
+    """Raise UpdateError unless the observed artifact/ref matches the
+    expected identity (issue #78.2). No unverified install proceeds."""
+    problem = update.verification_problem(observed_digest, observed_commit)
+    if problem:
+        raise UpdateError(f"verification failed: {problem}")
+
+
 def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
-                 install_fn, health_fn, restart_fn) -> None:
+                 install_fn, health_fn, restart_fn,
+                 observed_digest: str | None = None,
+                 observed_commit: str | None = None) -> None:
     """Atomically apply an update with backup/rollback.
 
-    ``install_fn(update, target)`` installs the verified artifact/ref into a
-    staging dir; ``health_fn()`` returns True when the new install starts
-    healthy; ``restart_fn()`` restarts the service. On health failure the
-    previous install is restored.
+    Verification runs BEFORE any install: ``install_fn(update, staging,
+    observed_digest, observed_commit)`` receives the observed identity and
+    must verify it (or the caller verifies up front via ``verify_observed``).
+    ``health_fn()`` returns True when the new install starts healthy;
+    ``restart_fn()`` restarts the service. On health failure the previous
+    install is restored.
     """
+    # Verify first — never install something that doesn't match its source.
+    verify_observed(update, observed_digest, observed_commit)
     staging = repo.parent / f".update-staging-{int(time.time())}"
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
     try:
-        install_fn(update, staging)
+        install_fn(update, staging, observed_digest, observed_commit)
         if not staging.is_dir() or not any(staging.iterdir()):
             raise UpdateError("install produced no artifacts")
         # Swap: backup current, move staging into place, restart.
