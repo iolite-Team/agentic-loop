@@ -11,11 +11,55 @@ from pathlib import Path
 
 from .config import ACTIVITY_NAMES, Settings
 from .github import GitHub
+from .platform import current_platform, is_windows, scheduler_tools
 from .providers import _SPECS, build_providers, providers_for_activity
 from .state import State
+from .targeting import TargetError, parse_issue_arg, parse_repo_arg
 from .workflow import Workflow
 
 log = logging.getLogger("agentic-loop")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agentic-loop",
+        description=__doc__,
+        epilog=(
+            "Targeting precedence (#9): an explicit OWNER/REPO inside --issue "
+            "(URL or OWNER/REPO#N) pins the repository; a bare issue number uses "
+            "--repo when given, otherwise every org repo is searched. --repo "
+            "accepts a name or OWNER/REPO. Targets outside LOOP_ORG, unknown "
+            "repos/issues, or conflicting --repo/--issue values fail before any "
+            "mutation. A forced issue still passes label/assignment/defer/merge "
+            "and sufficiency checks; use --dry-run to see the resolved target "
+            "and per-check eligibility reasons. PR URLs are not supported."),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--once", action="store_true", help="run one cycle and exit (cron/timer mode; default)")
+    group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
+    group.add_argument("--doctor", action="store_true", help="check environment and exit")
+    parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
+    parser.add_argument("--repo", metavar="NAME|OWNER/REPO",
+                        help="limit to one repository: a name in LOOP_ORG (e.g. iolite) "
+                             "or OWNER/REPO (e.g. iolite-Team/iolite); a repo URL also works")
+    parser.add_argument("--issue", metavar="N|URL|OWNER/REPO#N",
+                        help="force one issue: number (42, searched in --repo or all org repos), "
+                             "issue URL (https://github.com/OWNER/REPO/issues/42), or "
+                             "OWNER/REPO#42. Safeguards still apply; combine with --dry-run "
+                             "to inspect eligibility")
+    parser.add_argument("--next-work", nargs="+", metavar="OWNER/REPO#N",
+                        help="queue issue(s) as the loop's next work, in order "
+                             "(consumed before normal priority picking; refs must "
+                             "name a repo, e.g. iolite-Team/agentic-loop#51)")
+    parser.add_argument("--next-work-list", action="store_true",
+                        help="print the queued next-work refs and exit")
+    parser.add_argument("--next-work-clear", action="store_true",
+                        help="clear the next-work queue and exit")
+    parser.add_argument("--draft-issue", metavar="TEXT",
+                        help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
+    parser.add_argument("--post", action="store_true",
+                        help="with --draft-issue: actually create the issue in --repo (default iolite)")
+    return parser
 
 
 def _version_of(cmd: str) -> str:
@@ -34,6 +78,7 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
         checks.append((name, bool(ok), detail, critical))
 
     check("python >= 3.9", sys.version_info >= (3, 9), f"{sys.version_info.major}.{sys.version_info.minor}")
+    check("platform", True, f"{current_platform()} ({sys.platform})")
     check("git", shutil.which("git"), shutil.which("git") or "missing")
     user = ""
     try:
@@ -60,22 +105,29 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
           f"present: {', '.join(present) or 'none'}" + (f" | missing: {', '.join(missing)}" if missing else ""))
     env_path = settings.repo_root / ".env"
     if env_path.exists():
-        mode = env_path.stat().st_mode & 0o777
-        check(".env permissions", mode == 0o600, f"{oct(mode)} (want 0o600)", critical=False)
+        if is_windows():
+            check(".env exists", True, "Windows ACLs protect .env (no 0o600 equivalent)", critical=False)
+        else:
+            mode = env_path.stat().st_mode & 0o777
+            check(".env permissions", mode == 0o600, f"{oct(mode)} (want 0o600)", critical=False)
     else:
         check(".env exists", False, "cp .env.example .env and fill values")
     check("LOOP_HOME", settings.home.exists(), str(settings.home)
           + (f" ({len([p for p in settings.home.iterdir() if p.is_dir()])} repo dirs)" if settings.home.exists() else " — install.sh clones repos here"))
-    tools = [t for t in ("flock", "crontab", "systemctl") if shutil.which(t)]
-    check("scheduler tools", len(tools) > 0, ", ".join(tools) or "none of flock/crontab/systemctl found", critical=False)
+    tools = [t for t in scheduler_tools() if shutil.which(t)]
+    check("scheduler tools", len(tools) > 0,
+          ", ".join(tools) or f"none of {', '.join(scheduler_tools())} found", critical=False)
     # Per-activity routing (activities.ini / LOOP_ACTIVITY_* overrides)
     for act in ACTIVITY_NAMES:
         routed = providers_for_activity(act, providers, settings.activity_routes)
         check(f"activity[{act}]", len(routed) > 0,
               " → ".join(f"{p.name}({p.model})" for p in routed) if routed else "NO provider available",
               critical=(act == "coding"))
-    known_names = {p.name for p in providers}
-    known_suffixes = {p.name.split("-", 1)[-1] for p in providers} | {"gemini"}
+    # A token naming a provider that is merely not built (no key set) is
+    # still valid routing — it activates as soon as its key lands in .env.
+    known_names = {p.name for p in providers} | {spec[0] for spec in _SPECS}
+    known_suffixes = ({p.name.split("-", 1)[-1] for p in providers}
+                      | {spec[0].split("-", 1)[-1] for spec in _SPECS} | {"gemini"})
     unknown = sorted({tok for entries in settings.activity_routes.values() for tok, _m in entries
                       if tok not in known_names and tok.lower() not in known_suffixes})
     check("activity routes valid", not unknown,
@@ -104,6 +156,18 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
     return 0
 
 
+def earliest_provider_wake(state, cap: int) -> int:
+    """Seconds to sleep after 'all providers exhausted': until the earliest
+    cooldown expires (capped), so transient limits don't cause long rests."""
+    now = time.time()
+    untils = [p.get("exhausted_until", 0)
+              for p in state.data.get("providers", {}).values()
+              if p.get("exhausted_until", 0) > now]
+    if not untils:
+        return max(60, cap)
+    return max(60, min(cap, int(min(untils) - now) + 30))
+
+
 def _setup_logging(settings: Settings) -> None:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -117,18 +181,7 @@ def _setup_logging(settings: Settings) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agentic-loop", description=__doc__)
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--once", action="store_true", help="run one cycle and exit (cron/timer mode; default)")
-    group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
-    group.add_argument("--doctor", action="store_true", help="check environment and exit")
-    parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
-    parser.add_argument("--repo", help="limit to one repo name in the org")
-    parser.add_argument("--issue", type=int, help="force a specific issue number")
-    parser.add_argument("--draft-issue", metavar="TEXT",
-                        help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
-    parser.add_argument("--post", action="store_true",
-                        help="with --draft-issue: actually create the issue in --repo (default iolite)")
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -139,11 +192,65 @@ def main(argv: list[str] | None = None) -> int:
     gh = GitHub(settings.org)
     wf = Workflow(settings, gh, providers, State(settings.state_path), log=log.info)
 
+    if args.next_work_clear or args.next_work_list or args.next_work:
+        if args.next_work_clear:
+            wf.state.clear_next_work()
+            log.info("next-work queue cleared")
+            return 0
+        if args.next_work_list:
+            queue = wf.state.next_work()
+            if queue:
+                for ref in queue:
+                    log.info("next-work: %s", ref)
+            else:
+                log.info("next-work queue is empty")
+            return 0
+        refs: list[str] = []
+        org_repos = [r.lower() for r in gh.org_repos()]
+        for raw in args.next_work:
+            try:
+                ref = parse_issue_arg(raw)
+            except TargetError as e:
+                log.error("invalid --next-work ref %r: %s", raw, e)
+                return 2
+            if ref.repo is None:
+                log.error("invalid --next-work ref %r: must name a repo "
+                          "(OWNER/REPO#N or REPO#N)", raw)
+                return 2
+            owner = ref.owner or settings.org
+            if owner.lower() != settings.org.lower():
+                log.error("invalid --next-work ref %r: owner %r is outside "
+                          "LOOP_ORG=%r", raw, owner, settings.org)
+                return 2
+            canonical = next((r for r in org_repos if r == ref.repo.lower()), None)
+            if canonical is None:
+                log.error("invalid --next-work ref %r: repo %r not in "
+                          "organization %s (%s)", raw, ref.repo, settings.org,
+                          ", ".join(sorted(org_repos)))
+                return 2
+            refs.append(f"{settings.org}/{canonical}#{ref.number}")
+        queue = wf.state.add_next_work(refs)
+        for ref in refs:
+            log.info("next-work queued: %s", ref)
+        log.info("next-work queue: %s", ", ".join(queue) or "(empty)")
+        return 0
+
     if args.doctor:
         return doctor(settings, env, gh, providers)
 
     if args.draft_issue:
-        repo_name = args.repo or "iolite"
+        repo_name = "iolite"
+        if args.repo:
+            try:
+                ref = parse_repo_arg(args.repo)
+            except TargetError as e:
+                log.error("invalid --repo target: %s", e)
+                return 2
+            if ref.owner and ref.owner.lower() != settings.org.lower():
+                log.error("invalid --repo target: owner %r is outside LOOP_ORG=%r",
+                          ref.owner, settings.org)
+                return 2
+            repo_name = ref.name
         parsed = wf.draft_issue(args.draft_issue, repo_name)
         if not parsed:
             log.error("could not draft an issue (issue_creation providers unavailable or unparsable output)")
@@ -163,21 +270,36 @@ def main(argv: list[str] | None = None) -> int:
                  settings.org, settings.home, len(providers), settings.merge_mode)
         try:
             while True:
-                result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
+                try:
+                    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
+                except TargetError as e:
+                    # Fixed CLI target is invalid/out-of-org; sleeping won't fix it.
+                    log.error("invalid target — exiting: %s", e)
+                    return 2
+                except Exception:
+                    # A crashed cycle must never kill the daemon: log, wait
+                    # one poll interval, and keep cycling.
+                    log.exception("cycle crashed — continuing after poll sleep")
+                    time.sleep(settings.poll_seconds)
+                    continue
                 for a in result["actions"]:
                     log.info("cycle: %s", a)
                 if result["exhausted"]:
-                    wf.state.clear_provider_cooldowns()
-                    log.warning("all providers exhausted — sleeping %ss then retrying",
-                                settings.retry_after_seconds)
-                    time.sleep(settings.retry_after_seconds)
+                    wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
+                    log.warning("all providers exhausted — earliest provider retryable "
+                                "in %ss; sleeping %ss (cooldowns kept)", wake, wake)
+                    time.sleep(wake)
                 else:
                     time.sleep(settings.poll_seconds)
         except KeyboardInterrupt:
             log.info("daemon stopped by user")
             return 0
 
-    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+    try:
+        result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+    except TargetError as e:
+        log.error("invalid target — no changes made: %s", e)
+        return 2
     for a in result["actions"]:
         log.info("cycle: %s", a)
     if not result["actions"]:

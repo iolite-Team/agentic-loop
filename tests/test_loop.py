@@ -3,12 +3,14 @@
 Run: python3 -m unittest discover -s tests -v
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -16,10 +18,16 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentic_loop.config import Settings, parse_activities_text, parse_env_text
-from agentic_loop.prompts import parse_issue_draft
+from agentic_loop.prompts import (
+    build_issue_cleanup_prompt,
+    build_issue_tagging_prompt,
+    build_possible_issues_prompt,
+    parse_issue_draft,
+)
+from agentic_loop.main import earliest_provider_wake
 from agentic_loop.providers import (
-    AgentResult, Provider, build_providers, classify_failure, extract_reply_text,
-    providers_for_activity, resolve_crowllm_model, run_provider, scrub,
+    AgentResult, Provider, build_providers, classify_failure, classify_provider_cooldown,
+    extract_reply_text, providers_for_activity, resolve_crowllm_model, run_provider, scrub,
 )
 from agentic_loop.state import State
 import agentic_loop.github as gh_mod
@@ -28,6 +36,12 @@ from agentic_loop.defer import (
 )
 from agentic_loop.github import GhError, GitHub
 from agentic_loop.messages import parse_messages_text, render_message
+from agentic_loop.handoff import (
+    HandoffQueue, parse_handoff_cancel, parse_handoff_command, parse_handoff_reply,
+)
+from agentic_loop.targeting import (
+    TargetError, build_selection, parse_issue_arg, parse_repo_arg,
+)
 from agentic_loop.workflow import (
     Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
     discover_test_command, is_stale_assignment, item_covered, next_milestone_title,
@@ -54,6 +68,7 @@ class FakeGitHub:
         self.calls: list[tuple] = []
         self.next_pr = 100
         self.next_issue = 10
+        self.next_comment = 1
 
     def current_user(self):
         return "loop-bot"
@@ -118,6 +133,10 @@ class FakeGitHub:
 
     def comment_issue(self, repo, number, body):
         self.calls.append(("comment_issue", repo, number, body))
+        cid = str(self.next_comment)
+        self.next_comment += 1
+        self.issue_comments_map.setdefault((repo, number), []).append(
+            {"id": cid, "author": "loop-bot", "body": body})
 
     def comment_pr(self, repo, number, body):
         self.calls.append(("comment_pr", repo, number, body))
@@ -207,7 +226,9 @@ def make_temp_repo(home: Path) -> Path:
     repo.mkdir(parents=True)
     git(repo, "init", "-b", "development")
     git(repo, "config", "user.name", "Tester")
+    git(repo, "config", "commit.gpgsign", "false")
     git(repo, "config", "user.email", "tester@example.test")
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n")
     (repo / "README.md").write_text("seed\n")
     (repo / "Makefile").write_text("test:\n\tpython3 -m unittest discover -s tests -v\n")
     tests = repo / "tests"
@@ -223,6 +244,12 @@ def make_temp_repo(home: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 class TestConfigAndProviders(unittest.TestCase):
+    def test_allow_issue_skip_env_parses(self):
+        settings = Settings.from_env(Path("/tmp"), env={"LOOP_ALLOW_ISSUE_SKIP": "true"})
+        self.assertTrue(settings.allow_issue_skip)
+        settings = Settings.from_env(Path("/tmp"), env={})
+        self.assertFalse(settings.allow_issue_skip)
+
     def test_parse_env_text(self):
         env = parse_env_text('# c\nexport A=1\nB="two"\nC=\nA=last\nbadline\n')
         self.assertEqual(env, {"A": "last", "B": "two", "C": ""})
@@ -298,7 +325,109 @@ class TestConfigAndProviders(unittest.TestCase):
             settings, env,
             which=lambda c: "/fake/opencode" if c == "opencode" else None,
             prober=lambda cli, path: "")
-        self.assertEqual([p.name for p in providers], ["opencode-groq"])
+        names = [p.name for p in providers]
+        self.assertIn("opencode-groq", names)
+        # Ollama needs no key, so it's built whenever opencode is installed.
+        self.assertIn("opencode-ollama", names)
+
+    def test_build_providers_ollama_no_key_needed(self):
+        # Ollama needs no API key: built whenever opencode is installed.
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        providers = build_providers(
+            settings, {},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertIn("opencode-ollama", by_name)
+        self.assertEqual(by_name["opencode-ollama"].model, "ollama/llama3.2")
+        self.assertEqual(by_name["opencode-ollama"].inject_values, {})
+        self.assertIsNone(by_name["opencode-ollama"].custom)
+
+    def test_build_providers_ollama_injects_ollama_host(self):
+        # OLLAMA_BASE_URL is injected as OLLAMA_HOST for the agent run.
+        settings = Settings(repo_root=Path("/tmp"), env={"OLLAMA_BASE_URL": "http://ollama.local:11434"})
+        providers = build_providers(
+            settings, {"OLLAMA_BASE_URL": "http://ollama.local:11434"},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertIn("opencode-ollama", by_name)
+        self.assertEqual(
+            by_name["opencode-ollama"].inject_values,
+            {"OLLAMA_HOST": "http://ollama.local:11434"})
+
+    def test_build_providers_free_coding_providers(self):
+        # The additional free-tier OpenAI-compatible coding providers are
+        # built (with their custom opencode config) when their key is set.
+        env = {"CEREBRAS_API_KEY": "csk-x", "SAMBANOVA_API_KEY": "sn-x",
+               "TOGETHER_API_KEY": "tg-x", "HF_TOKEN": "hf-x",
+               "MISTRAL_API_KEY": "ms-x", "DEEPSEEK_API_KEY": "ds-x",
+               "FIREWORKS_API_KEY": "fw-x", "GITHUB_MODELS_TOKEN": "gh-x",
+               "SILICONFLOW_API_KEY": "sf-x", "NOVITA_API_KEY": "nv-x",
+               "CHUTES_API_KEY": "ch-x", "HYPERBOLIC_API_KEY": "hy-x"}
+        settings = Settings(repo_root=Path("/tmp"), env=env)
+        providers = build_providers(
+            settings, env,
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertEqual(by_name["opencode-cerebras"].model, "cerebras/qwen-3-32b")
+        self.assertEqual(by_name["opencode-sambanova"].model, "sambanova/DeepSeek-V3.1")
+        self.assertEqual(by_name["opencode-together"].model,
+                         "together/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(by_name["opencode-huggingface"].model,
+                         "hf/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(by_name["opencode-mistral"].model, "mistral/codestral-latest")
+        self.assertEqual(by_name["opencode-deepseek"].model, "deepseek/deepseek-flash")
+        self.assertEqual(by_name["opencode-fireworks"].model, "fireworks/deepseek-v3p1")
+        self.assertEqual(by_name["opencode-githubmodels"].model, "ghmodels/gpt-4o-mini")
+        self.assertEqual(by_name["opencode-siliconflow"].model,
+                         "siliconflow/Qwen3-Coder-30B-A3B-Instruct")
+        self.assertEqual(by_name["opencode-novita"].model, "novita/deepseek-v4.1-flash")
+        self.assertEqual(by_name["opencode-chutes"].model, "chutes/Kimi-K2.7-Code")
+        self.assertEqual(by_name["opencode-hyperbolic"].model,
+                         "hyperbolic/deepseek-v4.1-flash")
+        together = by_name["opencode-together"]
+        self.assertEqual(together.custom["base_url"], "https://api.together.xyz/v1")
+        self.assertEqual(together.custom["api_key_env"], "TOGETHER_API_KEY")
+        self.assertEqual(together.custom["models"]["Qwen2.5-Coder-32B-Instruct"]["id"],
+                         "Qwen/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(together.inject_values, {"TOGETHER_API_KEY": "tg-x"})
+
+    def test_build_providers_skips_free_coding_providers_without_keys(self):
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        providers = build_providers(
+            settings, {},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        names = {p.name for p in providers}
+        for name in ("opencode-cerebras", "opencode-sambanova", "opencode-together",
+                     "opencode-huggingface", "opencode-mistral", "opencode-deepseek",
+                     "opencode-fireworks", "opencode-githubmodels",
+                     "opencode-siliconflow", "opencode-novita", "opencode-chutes",
+                     "opencode-hyperbolic"):
+            self.assertNotIn(name, names)
+
+    def test_free_coding_model_overrides_parse_from_env(self):
+        env = {"LOOP_MODEL_CEREBRAS": "cerebras/llama3.3-70b",
+               "LOOP_MODEL_TOGETHER": "together/Qwen2.5-Coder-32B-Instruct",
+               "LOOP_MODEL_GITHUB_MODELS": "ghmodels/gpt-4o"}
+        settings = Settings.from_env(Path("/tmp"), env=env)
+        self.assertEqual(settings.models["CEREBRAS"], "cerebras/llama3.3-70b")
+        self.assertEqual(settings.models["TOGETHER"],
+                         "together/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(settings.models["GITHUB_MODELS"], "ghmodels/gpt-4o")
+
+    def test_build_providers_ollama_model_override(self):
+        # LOOP_MODEL_OLLAMA overrides the default model.
+        settings = Settings.from_env(
+            Path("/tmp"), env={"LOOP_MODEL_OLLAMA": "ollama/qwen2.5:7b"})
+        providers = build_providers(
+            settings, {"LOOP_MODEL_OLLAMA": "ollama/qwen2.5:7b"},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertEqual(by_name["opencode-ollama"].model, "ollama/qwen2.5:7b")
 
     def test_classify_and_scrub(self):
         self.assertEqual(classify_failure("Error 429: rate limit exceeded"), "exhausted")
@@ -382,20 +511,128 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(pick_milestone(ms)["title"], "a")
         self.assertIsNone(pick_milestone([]))
 
-    def test_discover_test_command(self):
+    def test_discover_test_command_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(discover_test_command(Path(td)))
+
+    def test_discover_test_command_makefile_wins(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            self.assertIsNone(discover_test_command(p))
             (p / "Makefile").write_text("test:\n\ttrue\n")
+            (p / "pytest.ini").write_text("[pytest]\n")
             self.assertEqual(discover_test_command(p), ["make", "test"])
+
+    def test_discover_test_command_pytest_config(self):
+        for cfg, section in (
+            ("pytest.ini", "[pytest]\n"),
+            ("setup.cfg", "[tool:pytest]\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                (p / "tests").mkdir()
+                (p / "tests" / "test_sample.py").write_text("def test_x():\n    assert True\n")
+                (p / cfg).write_text(section)
+                self.assertEqual(discover_test_command(p),
+                                 [sys.executable, "-m", "pytest", "-q"])
+
+    def test_discover_test_command_pytest_outside_tests_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            (p / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"}}))
-            self.assertEqual(discover_test_command(p), ["npm", "test"])
+            (p / "src").mkdir()
+            (p / "src" / "test_foo.py").write_text("def test_x():\n    assert True\n")
+            self.assertEqual(discover_test_command(p),
+                             [sys.executable, "-m", "pytest", "-q"])
+
+    def test_discover_test_command_pytest_suffix_pattern(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package").mkdir()
+            (p / "package" / "foo_test.py").write_text("def test_x():\n    assert True\n")
+            self.assertEqual(discover_test_command(p),
+                             [sys.executable, "-m", "pytest", "-q"])
+
+    def test_discover_test_command_unittest_tests_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "tests").mkdir()
             self.assertIn("unittest", " ".join(discover_test_command(p)))
+
+    def test_discover_test_command_js_package_manager(self):
+        pkg = json.dumps({"scripts": {"test": "vitest"}})
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(pkg)
+            self.assertEqual(discover_test_command(p), ["npm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(pkg)
+            (p / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n")
+            self.assertEqual(discover_test_command(p), ["pnpm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(pkg)
+            (p / "yarn.lock").write_text("# yarn lockfile\n")
+            self.assertEqual(discover_test_command(p), ["yarn", "test"])
+
+    def test_discover_test_command_js_no_test_script(self):
+        # No test script: must not fall back to guessing "npm test".
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(json.dumps({"scripts": {}}))
+            self.assertIsNone(discover_test_command(p))
+
+    def test_discover_test_command_go_rust(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "go.mod").write_text("module example.com/x\n")
+            self.assertEqual(discover_test_command(p), ["go", "test", "./..."])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+            self.assertEqual(discover_test_command(p), ["cargo", "test"])
+
+    def test_discover_test_command_gradle_maven(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "build.gradle").write_text("plugins { id 'java' }\n")
+            (p / "gradlew").write_text("#!/bin/sh\n")
+            self.assertEqual(discover_test_command(p), ["./gradlew", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "settings.gradle.kts").write_text("rootProject.name = \"x\"\n")
+            self.assertEqual(discover_test_command(p), ["gradle", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "pom.xml").write_text("<?xml version=\"1.0\"?><project/>\n")
+            self.assertEqual(discover_test_command(p), ["mvn", "test"])
+
+    def test_discover_test_command_dotnet(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "src").mkdir()
+            (p / "src" / "app.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"/>\n')
+            self.assertEqual(discover_test_command(p), ["dotnet", "test"])
+
+    def test_discover_test_command_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"}}))
+            (p / "go.mod").write_text("module example.com/x\n")
+            # JavaScript test script wins over Go.
+            self.assertEqual(discover_test_command(p), ["npm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "tests").mkdir()
+            (p / "pom.xml").write_text("<?xml version=\"1.0\"?><project/>\n")
+            # Maven project file wins over the unittest fallback.
+            self.assertEqual(discover_test_command(p), ["mvn", "test"])
+
+    def test_discover_test_command_run_tests_sh_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "run_tests.sh").write_text("#!/bin/sh\ntrue\n")
+            self.assertEqual(discover_test_command(p), ["./run_tests.sh"])
 
 
 class TestProviderRotation(unittest.TestCase):
@@ -444,7 +681,7 @@ class TestProviderRotation(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestWorkflow(unittest.TestCase):
-    def _setup(self, merge_mode="approved"):
+    def _setup(self, merge_mode="approved", **overrides):
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         home = Path(tmp) / "org"
@@ -452,7 +689,7 @@ class TestWorkflow(unittest.TestCase):
         gh = FakeGitHub()
         gh.issues["iolite-Team/testrepo"] = [make_issue()]
         settings = Settings(repo_root=Path(tmp), env={}, home=home,
-                            operator="loop-bot", merge_mode=merge_mode)
+                            operator="loop-bot", merge_mode=merge_mode, **overrides)
         state = State(Path(tmp) / "state.json")
         wf = Workflow(settings, gh, [], state, agent_runner=fake_agent, log=lambda *a: None)
         wf.pushed: list[str] = []
@@ -460,7 +697,8 @@ class TestWorkflow(unittest.TestCase):
         return wf, gh, repo_path, settings
 
     def test_insufficient_issue_pings_author_and_skips_agent(self):
-        wf, gh, _repo, _s = self._setup()
+        # Gate is opt-in: with LOOP_MIN_ISSUE_SCORE set, thin issues get pinged.
+        wf, gh, _repo, _s = self._setup(min_issue_score=99)
         gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
         called = []
         wf.agent_runner = lambda prompt, cwd: called.append(prompt)
@@ -476,6 +714,97 @@ class TestWorkflow(unittest.TestCase):
         labels = [c for c in gh.calls_of("add_labels")]
         self.assertTrue(any("agent:needs-info" in str(c) for c in labels))
         self.assertTrue(result["actions"])
+
+    def test_gate_off_by_default_attempts_thin_issue(self):
+        wf, gh, _repo, _s = self._setup()  # min_issue_score defaults to 0
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        seen = []
+
+        def capture(prompt, cwd):
+            seen.append(prompt)
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = capture
+        wf.run_cycle()
+        self.assertTrue(any("TASK — implement" in p for p in seen),
+                        "thin issue must be attempted with the gate off")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        ni = [c for c in gh.calls if c[0] == "add_labels" and "agent:needs-info" in str(c)]
+        self.assertEqual(ni, [])
+
+    def test_no_changes_is_silent_retry_not_needs_info(self):
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
+
+        def idle_agent(prompt, cwd):
+            return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                   returncode=0, output_tail="", text="looked around")
+        wf.agent_runner = idle_agent
+        result = wf.run_cycle()
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertEqual(rec.get("failures", 0), 1)
+        self.assertTrue(rec.get("failed_until", ""), rec)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        ni = [c for c in gh.calls if c[0] == "add_labels" and "agent:needs-info" in str(c)]
+        self.assertEqual(ni, [])  # no needs-info label ping
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertFalse(any("no changes" in c for c in comments), comments)
+        self.assertTrue(any("moving on" in a for a in result["actions"]))
+
+    def test_force_retry_after_no_changes_produces_output(self):
+        # First agent reply changes nothing; the loop force-reprompts with
+        # an escalating "write files now" prompt and the run then works.
+        wf, gh, _repo, _s = self._setup()
+        calls = []
+
+        def seq_agent(prompt, cwd):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="", text="plan only, no edits")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = seq_agent
+        wf.run_cycle()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(any("FORCE RETRY" in c for c in calls[1:]), calls)
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertTrue(rec.get("pr_opened"), rec)
+
+    def test_force_retry_after_defer_produces_output(self):
+        # A DEFER-only first reply is not accepted when nothing changed:
+        # force-retry first, honour DEFER only after retries are exhausted.
+        wf, gh, _repo, _s = self._setup()
+        calls = []
+
+        def seq_agent(prompt, cwd):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="",
+                                       text="Cannot do this.\nDEFER: 24h — needs hardware")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = seq_agent
+        wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertTrue(rec.get("pr_opened"), rec)
+        self.assertFalse(rec.get("deferred_until", ""), rec)
+
+    def test_no_changes_auto_defers_after_max_failures(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+
+        def idle_agent(prompt, cwd):
+            return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                   returncode=0, output_tail="", text="looked around")
+        wf.agent_runner = idle_agent
+        for _ in range(3):
+            wf.run_cycle()
+            wf.state.record_issue(f"{repo}#42", failed_until="")  # cooldown expired
+        rec = wf.state.issue_record(f"{repo}#42")
+        self.assertTrue(rec.get("deferred_until", ""), rec)
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Auto-deferred after 3 failed attempts" in c for c in comments),
+                        comments)
 
     def test_coding_happy_path_repairs_then_opens_pr(self):
         wf, gh, repo_path, _s = self._setup()
@@ -552,6 +881,94 @@ class TestWorkflow(unittest.TestCase):
         self.assertTrue((repo_path / "feedback_fix.txt").exists())
         replies = [c[3] for c in gh.calls_of("comment_pr")]
         self.assertTrue(any("Addressed feedback" in r for r in replies), replies)
+        # successfully addressed feedback is marked seen once and not retried
+        self.assertIn("review-r9", wf.state.seen_comments("iolite-Team/testrepo#102"))
+
+    def test_failed_feedback_not_marked_seen_is_retried(self):
+        wf, gh, repo_path, _s = self._setup()
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("fixed\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: work")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 104, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "", "issue_number": 104,
+        }]
+        gh.reviews[("iolite-Team/testrepo", 104)] = [
+            {"id": "r10", "author": "maintainer", "state": "CHANGES_REQUESTED",
+             "body": "please add the missing guard"}]
+        gh.issues["iolite-Team/testrepo"] = []
+        wf.state.data["prs"] = {"iolite-Team/testrepo#104": {"issue_number": 42, "branch": head}}
+        wf.pushed: list[str] = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+
+        def failing_agent(prompt, cwd):
+            return SimpleNamespace(ok=False, provider_name="fake-opencode",
+                                   classification=None, returncode=1, output_tail="agent exploded",
+                                   text="")
+        wf.agent_runner = failing_agent
+        wf.run_cycle()
+        key = "iolite-Team/testrepo#104"
+        # agent failure: feedback must NOT be marked seen -> retried on a later cycle
+        self.assertNotIn("review-r10", wf.state.seen_comments(key))
+        replies = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("couldn't get a passing fix" in r for r in replies), replies)
+        # no fix was pushed
+        self.assertEqual(wf.pushed, [])
+
+    def test_seed_commit_isolated_from_global_signing(self):
+        # With global commit.gpgsign=true, the temp repo's seed commit must
+        # still be created without relying on host GPG signing configuration.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp)
+        previous_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            git(home, "config", "--global", "commit.gpgsign", "true")
+            git(home, "config", "--global", "user.name", "Global Tester")
+            git(home, "config", "--global", "user.email", "[EMAIL_4]")
+            repo = make_temp_repo(home)
+        finally:
+            if previous_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous_home
+        self.assertEqual(
+            subprocess.run(["git", "config", "commit.gpgsign"], cwd=repo,
+                           capture_output=True, text=True).stdout.strip(),
+            "false",
+        )
+        log = subprocess.run(["git", "log", "--oneline"], cwd=repo,
+                             capture_output=True, text=True).stdout
+        self.assertIn("seed", log)
+
+
+class TestMaintenancePrompts(unittest.TestCase):
+    def test_possible_issues_prompt_requires_duplicate_check_and_safe_scope(self):
+        prompt = build_possible_issues_prompt("agentic-loop")
+        self.assertIn("Do not invent work", prompt)
+        self.assertIn("avoid duplicates", prompt.lower())
+        self.assertIn("Never expose `.env` values or secrets", prompt)
+
+    def test_issue_tagging_prompt_contains_current_issues_and_milestones(self):
+        prompt = build_issue_tagging_prompt(
+            "agentic-loop",
+            [{"number": 42, "title": "Add cleanup prompt", "labels": ["enhancement"], "milestone": None}],
+            [{"title": "v1.1.0"}],
+            ["bug", "enhancement", "priority: high", "documentation"],
+        )
+        self.assertIn("#42: Add cleanup prompt", prompt)
+        self.assertIn("v1.1.0", prompt)
+        self.assertIn("priority: high", prompt)
+        self.assertIn("Add only existing labels", prompt)
+
+    def test_issue_cleanup_prompt_is_conservative(self):
+        prompt = build_issue_cleanup_prompt("agentic-loop")
+        self.assertIn("conservative", prompt.lower())
+        self.assertIn("Do not close issues", prompt)
+        self.assertIn("Never commit or push secrets", prompt)
 
 
 class TestActivityRouting(unittest.TestCase):
@@ -579,6 +996,19 @@ class TestActivityRouting(unittest.TestCase):
             s = Settings.from_env(root, env={"LOOP_ACTIVITY_CODING": "opencode-groq"})
             self.assertEqual(s.activity_routes["coding"], [("opencode-groq", "")])
             self.assertEqual(s.activity_routes["comment_reply"], [("opencode-groq", "")])
+
+    def test_default_routes_include_ollama_in_text_activities(self):
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        self.assertEqual(
+            settings.activity_routes["comment_reply"][2][0], "opencode-ollama")
+        self.assertEqual(
+            settings.activity_routes["issue_triage"][2][0], "opencode-ollama")
+        self.assertEqual(
+            settings.activity_routes["issue_creation"][3][0], "opencode-ollama")
+        # Ollama is not in strong-model (coding/repair/pr_feedback) routes.
+        for act in ("coding", "repair", "pr_feedback"):
+            toks = [t for t, _m in settings.activity_routes[act]]
+            self.assertFalse(any("ollama" in t for t in toks), f"{act} must not include ollama: {toks}")
 
     def test_providers_for_activity_alias_and_model_override(self):
         def prov(name, model="m/default"):
@@ -692,13 +1122,13 @@ class TestPriorityStaleAndMessages(unittest.TestCase):
         gh.issues[repo] = [low_old, high_new, crit_recent_other, mine_low]
         wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"), log=lambda *a: None)
         # mine first (resume), despite low priority
-        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 4)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 4)
         gh.issues[repo] = [low_old, high_new, crit_recent_other]
         # high beats low; critical skipped (assigned to bob 1 day ago, not stale)
-        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
         # critical untouched 15 days -> stale steal wins
         crit_recent_other["updated_at"] = "2026-01-05T00:00:00Z"
-        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 3)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 3)
 
     def test_messages_parse_and_render(self):
         msgs = parse_messages_text("[kickoff]\non_it = On it {issue}!\n")
@@ -710,7 +1140,127 @@ class TestPriorityStaleAndMessages(unittest.TestCase):
         settings = Settings(repo_root=Path("/tmp"), env={})
         self.assertEqual(settings.messages[("kickoff", "on_it")], "On it!")
         self.assertEqual(settings.stale_assignee_days, 7)
+        self.assertEqual(settings.handoff_timeout_seconds, 86400)
+        root = Path(tempfile.mkdtemp())
+        (root / ".env").write_text("LOOP_HANDOFF_TIMEOUT_SECONDS=3600\n")
+        env_settings = Settings.from_env(root)
+        self.assertEqual(env_settings.handoff_timeout_seconds, 3600)
 
+
+class TestIssuePreferencePolicy(unittest.TestCase):
+    """Issue-routing preference/exclusion policy (issue #22)."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = []
+        logs: list[str] = []
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      log=lambda *a: logs.append(" ".join(map(str, a))))
+        return wf, gh, repo, logs
+
+    def _issue(self, number: int, labels: list[str], created_at: str) -> dict:
+        return make_issue(number=number, labels=labels,
+                          created_at=created_at, updated_at=created_at)
+
+    def test_empty_policy_preserves_priority_order(self):
+        # No preference policy: critical > high > medium > low > none,
+        # then oldest — exactly as before.
+        wf, gh, repo, _logs = self._setup()
+        low_old = self._issue(1, ["priority: low"], "2026-01-01T00:00:00Z")
+        high_new = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_old, high_new]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_preferred_labels_sort_ahead_of_priority(self):
+        # A preferred (low-priority) issue beats a non-preferred critical one:
+        # the preferred policy explicitly overrides the priority order.
+        wf, gh, repo, _logs = self._setup(label_preferred=["bug"])
+        low_pref = self._issue(1, ["priority: low", "bug"], "2026-01-01T00:00:00Z")
+        crit = self._issue(2, ["priority: critical"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_pref, crit]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 1)
+
+    def test_preferred_label_order_matters(self):
+        # Ordered preferences: the first listed matching label wins.
+        wf, gh, repo, _logs = self._setup(label_preferred=["bug", "enhancement"])
+        enh = self._issue(1, ["priority: low", "enhancement"], "2026-01-01T00:00:00Z")
+        bug = self._issue(2, ["priority: low", "bug"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [enh, bug]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_excluded_labels_are_ineligible(self):
+        # An excluded ("least-preferred") label makes the issue ineligible even
+        # though it has the highest priority.
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
+        crit_excluded = self._issue(1, ["priority: critical", "stale"], "2026-01-01T00:00:00Z")
+        low_ok = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [crit_excluded, low_ok]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_all_excluded_returns_none(self):
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
+        gh.issues[repo] = [self._issue(1, ["priority: critical", "stale"],
+                                       "2026-01-01T00:00:00Z")]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot", now=now))
+
+    def test_excluded_issue_skipped_even_when_loop_assigned(self):
+        # Excluded labels override resume-my-own: a loop-assigned but excluded
+        # issue is not forced; the loop falls to an eligible issue instead.
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
+        mine_excluded = self._issue(1, ["priority: low", "stale"], "2026-01-01T00:00:00Z")
+        mine_excluded["assignees"] = ["loop-bot"]
+        other_ok = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [mine_excluded, other_ok]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_tie_breaking_picks_oldest_eligible(self):
+        # Same priority and no preferred match -> oldest created_at wins.
+        wf, gh, repo, _logs = self._setup()
+        newer = self._issue(1, ["priority: medium"], "2026-01-10T00:00:00Z")
+        older = self._issue(2, ["priority: medium"], "2026-01-05T00:00:00Z")
+        gh.issues[repo] = [newer, older]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_fallback_when_no_issue_matches_preferred(self):
+        # Preferred policy set but nothing matches -> fall back to the normal
+        # priority/date ordering, never forcing a stale or disallowed assignee.
+        wf, gh, repo, _logs = self._setup(label_preferred=["bug"])
+        low_old = self._issue(1, ["priority: low"], "2026-01-01T00:00:00Z")
+        high_new = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_old, high_new]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_dry_run_reports_policy_and_ranking_reason(self):
+        wf, gh, repo, logs = self._setup(label_preferred=["bug"],
+                                          label_least_preferred=["stale"])
+        low_pref = self._issue(1, ["priority: low", "bug"], "2026-01-01T00:00:00Z")
+        crit = self._issue(2, ["priority: critical"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_pref, crit]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        picked = wf._pick_issue(repo, "loop-bot", now=now, dry_run=True)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["number"], 1)
+        text = "\n".join(logs)
+        self.assertIn("issue-pick policy", text)
+        self.assertIn("preferred=bug", text)
+        self.assertIn("excluded=stale", text)
+        self.assertIn("preferred: bug", text)
+        self.assertIn("priority=low", text)
 
 class TestHousekeeping(unittest.TestCase):
     def _setup(self, **overrides):
@@ -893,7 +1443,7 @@ class TestDefer(unittest.TestCase):
         self.assertIsNone(extract_agent_defer("all tests passed"))
 
     def test_defer_command_skips_pick_and_confirms(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", comment_cursor=500)
@@ -928,18 +1478,18 @@ class TestDefer(unittest.TestCase):
         self.assertTrue(any("Undeferred" in c for c in comments), comments)
 
     def test_pick_skips_deferred_and_resumes_when_expired(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
-        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None))
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
         wf.state.record_issue(f"{repo}#42", deferred_until="2020-01-01T00:00:00Z")
-        picked = wf._pick_issue(repo, "loop-bot", None)
+        picked = wf._pick_issue(repo, "loop-bot")
         self.assertIsNotNone(picked)
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""), "")
 
     def test_agent_defer_marker(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
 
@@ -957,7 +1507,7 @@ class TestDefer(unittest.TestCase):
                             for c in comments), comments)
 
     def test_auto_defer_after_repeated_failures(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
 
@@ -984,6 +1534,496 @@ class TestDefer(unittest.TestCase):
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("failures", 0), 3)
 
 
+# ---------------------------------------------------------------------------
+# Agent-to-agent handoffs (issue #10)
+# ---------------------------------------------------------------------------
+
+class TestHandoffParsing(unittest.TestCase):
+    def test_agent_issue_operator_and_cross_repo_targets(self):
+        self.assertEqual(
+            parse_handoff_command("/handoff @alice help with parser (iolite-core#17)"),
+            {"target": "alice", "target_type": "agent",
+             "what": "help with parser (iolite-core#17)", "raw": "@alice"})
+        self.assertEqual(parse_handoff_command("/handoff @alice: go fix it")["target"], "alice")
+        self.assertEqual(
+            parse_handoff_command("/handoff #17 need the spec"),
+            {"target": "#17", "target_type": "issue", "what": "need the spec", "raw": "#17"})
+        self.assertEqual(
+            parse_handoff_command("/handoff iolite-Team/iolite-core#42 review this")["target"],
+            "iolite-Team/iolite-core#42")
+        self.assertEqual(parse_handoff_command("/handoff Operator approve the design")["target"],
+                         "operator")
+        self.assertEqual(parse_handoff_command("/handoff Operator approve the design")["target_type"],
+                         "operator")
+
+    def test_invalid_inputs_return_none(self):
+        self.assertIsNone(parse_handoff_command("can you handoff this to alice?"))
+        self.assertIsNone(parse_handoff_command("/handoff"))
+        self.assertIsNone(parse_handoff_command("/handoff @"))
+        self.assertIsNone(parse_handoff_command(""))
+
+    def test_reply_and_cancel_parsing(self):
+        self.assertEqual(
+            parse_handoff_reply("/handoff-reply h-9 done, here it is"),
+            ("h-9", "done, here it is"))
+        self.assertEqual(parse_handoff_reply("/handoff-reply h-9"), ("h-9", ""))
+        self.assertIsNone(parse_handoff_reply("/handoff h-9"))
+        self.assertIsNone(parse_handoff_reply(""))
+        self.assertEqual(parse_handoff_cancel("/handoff-cancel h-9"), "h-9")
+        self.assertIsNone(parse_handoff_cancel("/handoff h-9"))
+
+
+class TestHandoffQueue(unittest.TestCase):
+    def _state(self):
+        return State(Path(tempfile.mkdtemp()) / "state.json")
+
+    def test_create_persists_queued_record(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("iolite-Team/testrepo#42", "alice", "agent", "help", "bob", now=100.0)
+        self.assertEqual(rec["status"], "queued")
+        self.assertEqual(rec["source"], "iolite-Team/testrepo#42")
+        self.assertEqual(rec["target"], "alice")
+        self.assertEqual(rec["target_type"], "agent")
+        self.assertEqual(rec["requester"], "bob")
+        self.assertEqual(rec["what"], "help")
+        self.assertIsNone(rec["delivered_at"])
+        self.assertIsNone(rec["replied_at"])
+        state2 = State(state.path)
+        self.assertEqual(len(state2.data["handoffs"]), 1)
+
+    def test_dedup_returns_existing_open_record(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        first = q.create("r#1", "@a", "agent", "help", "bob")
+        second = q.create("r#1", "@a", "agent", "help", "bob")
+        self.assertIs(second, first)
+        self.assertEqual(len(state.data["handoffs"]), 1)
+
+    def test_terminal_records_are_not_deduped(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "@a", "agent", "help", "bob")
+        q.cancel(rec["id"])
+        again = q.create("r#1", "@a", "agent", "help", "bob")
+        self.assertIsNot(again, rec)
+        self.assertEqual(again["status"], "queued")
+        self.assertEqual(len(state.data["handoffs"]), 2)
+
+    def test_deliver_and_mark_done(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "#2", "issue", "x", "bob")
+        q.deliver(rec["id"], comment_id="c7")
+        rec = q.by_id(rec["id"])
+        self.assertEqual(rec["status"], "delivered")
+        self.assertIn("c7", rec["notified_comment_ids"])
+        q.mark_done(rec["id"], "thanks")
+        rec = q.by_id(rec["id"])
+        self.assertEqual(rec["status"], "done")
+        self.assertEqual(rec["reply"], "thanks")
+        q.mark_done(rec["id"], "nope")  # idempotent
+        self.assertEqual(q.by_id(rec["id"])["reply"], "thanks")
+
+    def test_cancel(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "@a", "agent", "x", "bob")
+        q.cancel(rec["id"])
+        self.assertEqual(q.by_id(rec["id"])["status"], "cancelled")
+        self.assertEqual(q.by_id(rec["id"])["reply"], "cancelled")
+
+    def test_expire_stale(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "@a", "agent", "x", "bob", now=100.0)
+        self.assertEqual(q.expire_stale(3600, now=1000.0), [])
+        self.assertEqual(q.by_id(rec["id"])["status"], "queued")
+        timed_out = q.expire_stale(3600, now=100 + 3600 + 1)
+        self.assertEqual(len(timed_out), 1)
+        self.assertEqual(q.by_id(rec["id"])["status"], "timed_out")
+        state2 = State(state.path)
+        self.assertEqual(state2.data["handoffs"][0]["status"], "timed_out")
+
+    def test_ids_unique_within_same_millisecond(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        a = q.create("r#1", "alice", "agent", "one", "bob", now=100.0)
+        b = q.create("r#1", "carol", "agent", "two", "bob", now=100.0)
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual(len({h["id"] for h in q.handoffs()}), 2)
+
+    def test_terminal_states_do_not_overwrite_each_other(self):
+        state = self._state()
+        q = HandoffQueue(state)
+        rec = q.create("r#1", "alice", "agent", "x", "bob")
+        q.cancel(rec["id"])
+        q.mark_done(rec["id"], "late reply")
+        self.assertEqual(q.by_id(rec["id"])["status"], "cancelled")
+        self.assertEqual(q.by_id(rec["id"])["reply"], "cancelled")
+        rec2 = q.create("r#1", "carol", "agent", "y", "bob")
+        q.mark_done(rec2["id"], "done")
+        q.cancel(rec2["id"])
+        self.assertEqual(q.by_id(rec2["id"])["status"], "done")
+        self.assertEqual(q.by_id(rec2["id"])["reply"], "done")
+
+
+class TestHandoffWorkflow(unittest.TestCase):
+    def _setup(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(number=42, title="Source issue", body="source body"),
+            make_issue(number=11, title="Target issue", body="target body"),
+            make_issue(number=9, title="Bob's issue", assignees=["bob"],
+                       labels=["agent:working"],
+                       updated_at="2026-01-05T00:00:00Z"),
+        ]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh
+
+    def _init_cursor(self, wf, repo, number):
+        wf.gh.issue_comments_map.setdefault((repo, number), [])
+        wf.state.record_issue(f"{repo}#{number}", handoff_comment_cursor=0)
+
+    def test_first_sight_does_not_replay_existing_handoff(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice",
+             "body": "/handoff #11 need the spec",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        # first sight starts the cursor at now: history is not replayed
+        self.assertEqual(wf.queue.by_source(f"{repo}#42"), [])
+        self.assertEqual(wf.state.issue_record(f"{repo}#42").get("handoff_comment_cursor"), 1)
+        self.assertEqual(
+            [c for c in gh.calls_of("comment_issue") if "Handoff queued" in c[3]], [])
+
+    def test_handoff_command_queues_and_acks(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice",
+             "body": "/handoff @bob help with parser (iolite-core#17)",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        recs = wf.queue.by_source(f"{repo}#42")
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        self.assertEqual(rec["status"], "queued")
+        self.assertEqual(rec["target"], "bob")
+        self.assertEqual(rec["target_type"], "agent")
+        self.assertEqual(rec["requester"], "alice")
+        self.assertIn("iolite-core#17", rec["what"])
+        acks = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks), 1)
+        self.assertIn("@bob", acks[0][3])
+        self.assertIn("iolite-core#17", acks[0][3])
+        self.assertIn("queued", acks[0][3])
+        # cursor advanced: re-scan posts nothing new
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        acks_after = [c for c in gh.calls_of("comment_issue") if c[2] == 42
+                      and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks_after), 1)
+
+    def test_duplicate_handoff_no_duplicate_record_or_ack(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        body = "/handoff @bob help with parser (iolite-core#17)"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice", "body": body, "created_at": "2026-01-01T00:00:00Z"},
+            {"id": "2", "author": "alice", "body": body, "created_at": "2026-01-01T00:01:00Z"},
+        ]
+        self._init_cursor(wf, repo, 42)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(len(wf.queue.by_source(f"{repo}#42")), 1)
+        acks = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks), 1, acks)
+
+    def test_delivery_posts_notification_on_target_thread(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "need the parser spec", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                  and "Handoff" in c[3] and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("need the parser spec", notifs[0][3])
+        self.assertIn("alice asks", notifs[0][3])
+        # delivered -> not redelivered
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        notifs_again = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                        and "Handoff" in c[3] and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs_again), 1)
+
+    def test_delivery_to_agent_with_active_issue(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look at the parser", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 9
+                  and "Handoff" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("@bob", notifs[0][3])
+        self.assertIn("delivered on @bob", notifs[0][3])
+
+    def test_delivery_to_agent_without_active_issue_stays_queued(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        wf.queue.create(f"{repo}#42", "carol", "agent", "help", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_source(f"{repo}#42")[0]["status"], "queued")
+        self.assertEqual(
+            [c for c in gh.calls_of("comment_issue") if "awaiting your reply" in c[3]], [])
+
+    def test_reply_posted_back_on_source(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look at the parser", "alice")
+        wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        # bob replies on the target thread (#9) after tracking started there
+        self._init_cursor(wf, repo, 9)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)  # init cursors
+        gh.issue_comments_map[(repo, 9)] = [
+            {"id": "5", "author": "bob",
+             "body": "/handoff-reply %s done deal" % rec["id"],
+             "created_at": "2026-01-06T00:00:00Z"}]
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        self.assertEqual(wf.queue.by_id(rec["id"])["reply"], "done deal")
+        replies = [c for c in gh.calls_of("comment_issue") if c[2] == 42
+                   and "is done" in c[3] and "done deal" in c[3]]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("@bob", replies[0][3])
+
+    def test_cancel(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look at the parser", "alice")
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice",
+             "body": "/handoff-cancel %s" % rec["id"],
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        cancels = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "cancelled" in c[3]]
+        self.assertEqual(len(cancels), 1)
+
+    def test_timeout_expires_old_handoff(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        wf.queue.create(f"{repo}#42", "#11", "issue", "need spec", "alice", now=100.0)
+        wf._expire_handoffs("loop-bot", dry=False)
+        recs = wf.queue.by_source(f"{repo}#42")
+        self.assertEqual(recs[0]["status"], "timed_out")
+        notes = [c for c in gh.calls_of("comment_issue") if c[2] == 42 and "timed out" in c[3]]
+        self.assertEqual(len(notes), 1)
+        # still persisted, not lost
+        self.assertEqual(len(wf.queue.handoffs()), 1)
+
+    def test_handoff_not_lost_on_provider_exhaustion(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice", "body": "/handoff #11 need help",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+
+        def dying_agent(prompt, cwd):
+            raise workflow_mod.AllProvidersExhausted(["p1"])
+        wf.agent_runner = dying_agent
+        result = wf.run_cycle()
+        self.assertTrue(result["exhausted"])
+        recs = wf.queue.by_source(f"{repo}#42")
+        self.assertTrue(recs, "handoff record must survive provider exhaustion")
+        self.assertIn(recs[0]["status"], ("queued", "delivered"))
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                  and "Handoff" in c[3] and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        # the failed issue itself is not failure-recorded this cycle (the
+        # exhaustion aborts the cycle before the failure bookkeeping), but
+        # the handoff was neither lost nor skipped.
+
+    def test_pr_thread_can_queue_and_receive_reply(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.prs[repo] = [{
+            "number": 55, "title": "feat: parser (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-parser", "base_ref": "development",
+            "html_url": "", "issue_number": 55}]
+        gh.issue_comments_map[(repo, 55)] = [
+            {"id": "1", "author": "alice", "body": "/handoff #11 review this PR",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        wf.state.record_issue(f"{repo}#55", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        recs = wf.queue.by_source(f"{repo}#55")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["source_type"], "pr")
+        acks = [c for c in gh.calls_of("comment_issue") if c[2] == 55
+                and "Handoff queued" in c[3]]
+        self.assertEqual(len(acks), 1)
+        rec = recs[0]
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        gh.issue_comments_map[(repo, 55)].append(
+            {"id": "2", "author": "alice",
+             "body": "/handoff-reply %s reviewed, looks good" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        done = [c for c in gh.calls_of("comment_issue") if c[2] == 55
+                and "looks good" in c[3]]
+        self.assertEqual(len(done), 1)
+
+    def test_delivery_failure_retried_next_cycle(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "need help", "alice")
+        original = gh.comment_issue
+
+        def flaky(repo_, number, body):
+            raise RuntimeError("secondary rate limit")
+        gh.comment_issue = flaky
+        actions = wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertTrue(any("failed" in a for a in actions), actions)
+        gh.comment_issue = original
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 11
+                  and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+
+    def test_cancel_from_target_thread_posts_on_source(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self._init_cursor(wf, repo, 9)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        gh.issue_comments_map[(repo, 9)].append(
+            {"id": "5", "author": "bob",
+             "body": "/handoff-cancel %s" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        cancels = [c for c in gh.calls_of("comment_issue") if "cancelled" in c[3]]
+        self.assertEqual(len(cancels), 1)
+        self.assertEqual(cancels[0][2], 42)
+        self.assertIn("cancelled by @bob", cancels[0][3])
+
+    def test_reply_ignored_after_cancel_and_from_unrelated_user(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "bob", "agent", "look", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        # unrelated user cannot answer bob's handoff
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "carol", "body": "/handoff-reply %s hi" % rec["id"]}]
+        wf.state.record_issue(f"{repo}#42", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        # requester can cancel; a later reply must not overwrite cancellation
+        gh.issue_comments_map[(repo, 42)].append(
+            {"id": "2", "author": "alice", "body": "/handoff-cancel %s" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        gh.issue_comments_map[(repo, 42)].append(
+            {"id": "3", "author": "alice", "body": "/handoff-reply %s too late" % rec["id"]})
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "cancelled")
+        self.assertFalse(any("too late" in c[3] for c in gh.calls_of("comment_issue")))
+
+    def test_issue_target_reply_from_any_commenter(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "need spec", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        gh.issue_comments_map[(repo, 11)] = [
+            {"id": "1", "author": "dave",
+             "body": "/handoff-reply %s here is the spec" % rec["id"]}]
+        wf.state.record_issue(f"{repo}#11", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        self.assertTrue(any("here is the spec" in c[3]
+                            for c in gh.calls_of("comment_issue") if c[2] == 42))
+
+    def test_operator_target_reply_from_any_commenter(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "operator", "operator", "approve the design", "alice")
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "human",
+             "body": "/handoff-reply %s looks good" % rec["id"]}]
+        wf.state.record_issue(f"{repo}#42", handoff_comment_cursor=0)
+        wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "done")
+        self.assertEqual(wf.queue.by_id(rec["id"])["reply"], "looks good")
+        done = [c for c in gh.calls_of("comment_issue") if c[2] == 42
+                and "is done" in c[3] and "looks good" in c[3]]
+        self.assertEqual(len(done), 1)
+
+    def test_cross_repo_target_outside_known_repos_stays_queued(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        rec = wf.queue.create(f"{repo}#42", "iolite-Team/other#7", "issue", "need help", "alice")
+        actions = wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertEqual([c for c in gh.calls_of("comment_issue")
+                          if "awaiting your reply" in c[3]], [])
+        self.assertEqual(actions, [])
+
+    def test_handoff_to_pr_number_targets_pr_thread(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.prs[repo] = [{
+            "number": 55, "title": "feat: parser (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-parser", "base_ref": "development",
+            "html_url": "", "issue_number": 55}]
+        rec = wf.queue.create(f"{repo}#42", "#55", "issue", "review this", "alice")
+        wf._deliver_handoffs([repo], "loop-bot", dry=False)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "delivered")
+        notifs = [c for c in gh.calls_of("comment_issue") if c[2] == 55
+                  and "awaiting your reply" in c[3]]
+        self.assertEqual(len(notifs), 1)
+        self.assertIn("review this", notifs[0][3])
+
+    def test_dry_run_writes_nothing(self):
+        wf, gh = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "1", "author": "alice", "body": "/handoff #11 need help",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        self._init_cursor(wf, repo, 42)
+        actions = wf._scan_handoffs_repo(repo, "testrepo", "loop-bot", dry=True)
+        self.assertEqual(len(wf.queue.by_source(f"{repo}#42")), 0)
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+        self.assertTrue(any("would handoff" in a for a in actions), actions)
+        rec = wf.queue.create(f"{repo}#42", "#11", "issue", "x", "alice")
+        deliv = wf._deliver_handoffs(["iolite-Team/testrepo"], "loop-bot", dry=True)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+        self.assertTrue(any("would deliver" in a for a in deliv), deliv)
+        # dry-run reply/cancel preview without mutating state or posting
+        wf._handle_handoff_reply(f"{repo}#42", (rec["id"], "done"), "alice",
+                                 "loop-bot", dry=True)
+        wf._handle_handoff_cancel(f"{repo}#42", rec["id"], "alice",
+                                  "loop-bot", dry=True)
+        self.assertEqual(wf.queue.by_id(rec["id"])["status"], "queued")
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+
+
 class TestMoveOn(unittest.TestCase):
     """If the picked issue can't be done, the loop moves to the next one."""
 
@@ -1002,7 +2042,7 @@ class TestMoveOn(unittest.TestCase):
         return wf, gh, repo_path, settings
 
     def test_failed_issue_moves_to_next_in_same_cycle(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Broken thing"),
                            make_issue(number=11, title="Good thing")]
@@ -1028,7 +2068,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(any("PR #" in a for a in result["actions"]))
 
     def test_failed_issue_is_skipped_during_cooldown(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Broken thing")]
 
@@ -1039,13 +2079,13 @@ class TestMoveOn(unittest.TestCase):
         wf.agent_runner = failing_agent
         wf.run_cycle()
         # Cooldown active -> not pickable anymore.
-        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None))
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
         # Cooldown expired -> pickable again.
         wf.state.record_issue(f"{repo}#10", failed_until="2020-01-01T00:00:00Z")
-        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot", None))
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
 
     def test_attempts_cap_limits_failures_per_cycle(self):
-        wf, gh, _repo, _s = self._setup(max_attempts_per_cycle=2)
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True, max_attempts_per_cycle=2)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=n, title=f"Broken {n}") for n in (10, 11, 12)]
 
@@ -1092,6 +2132,64 @@ class TestMoveOn(unittest.TestCase):
         self.assertEqual(merges, [("merge_pr", "iolite-Team/testrepo", 12, True)])
         self.assertTrue(any("admin-bypass" in c[3] for c in gh.calls_of("comment_issue")))
 
+    def test_admin_bypass_merge_failure_is_reported_not_raised(self):
+        # A conflicting/unmergeable PR must not kill the cycle: merge_pr
+        # raising GhError becomes a reported action, and issue work proceeds.
+        wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("x\n")
+        (repo_path / "tests" / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertTrue(Path('feature.txt').exists())\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: x")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "",
+            "draft": False, "body": "", "issue_number": 42}]
+        gh.issues["iolite-Team/testrepo"] = [make_issue(number=43, title="Other work")]
+        wf.state.data["prs"] = {"iolite-Team/testrepo#12": {"issue_number": 42, "branch": head}}
+
+        def failing_merge(*a, **kw):
+            raise GhError("merge conflict")
+        gh.merge_pr = failing_merge
+        result = wf.run_cycle()  # must not raise
+        self.assertTrue(any("merge failed" in a for a in result["actions"]), result["actions"])
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)  # issue #43 still worked
+
+    def test_run_cycle_survives_handle_pr_crash(self):
+        # Even an unexpected _handle_pr exception is isolated per-PR.
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good thing")]
+        gh.prs[repo] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-add-counter-widget", "base_ref": "development",
+            "html_url": "", "draft": False, "body": "", "issue_number": 42}]
+
+        def boom(*a, **kw):
+            raise RuntimeError("kaboom")
+        wf._handle_pr = boom
+        result = wf.run_cycle()
+        self.assertTrue(any("PR handling failed" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_run_cycle_survives_process_issue_crash(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good thing")]
+
+        def boom(*a, **kw):
+            raise RuntimeError("kaboom")
+        wf._process_issue = boom
+        result = wf.run_cycle()
+        self.assertTrue(any("processing failed" in a for a in result["actions"]),
+                        result["actions"])
+
     def test_admin_bypass_blocks_merge_when_tests_fail(self):
         wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
         head = "feat/42-add-counter-widget"
@@ -1111,7 +2209,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(any("Not merging" in c[3] for c in gh.calls_of("comment_pr")))
 
     def test_agent_defer_also_moves_on(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Needs hardware"),
                            make_issue(number=11, title="Good thing")]
@@ -1303,6 +2401,773 @@ class TestGitHubPagination(unittest.TestCase):
         g = gh_mod.GitHub("org")
         with self._fake_run(""):
             self.assertEqual(g.org_repos(), [])
+class TestOnItDedupe(unittest.TestCase):
+    def test_no_duplicate_on_it_when_github_already_has_it(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        # State is fresh (no on_it_commented), but GitHub already shows the
+        # on-it comment (e.g. posted by another instance).
+        gh.issue_comments_map[(repo, 42)] = [
+            {"id": "900", "author": "loop-bot", "body": "On it!",
+             "created_at": "2026-01-01T00:00:00Z"}]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        wf.run_cycle()
+        on_it_comments = [c for c in gh.calls_of("comment_issue") if c[3] == "On it!"]
+        self.assertEqual(len(on_it_comments), 0, on_it_comments)
+        self.assertTrue(wf.state.issue_record(f"{repo}#42").get("on_it_commented"))
+        # Work still proceeded (PR opened), proving only the comment was deduped.
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_on_it_posted_when_not_present(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        gh.issue_comments_map[(repo, 42)] = []  # nothing posted yet
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        wf.run_cycle()
+        on_it_comments = [c for c in gh.calls_of("comment_issue") if c[3] == "On it!"]
+        self.assertEqual(len(on_it_comments), 1)
+
+
+class TestSmartCooldowns(unittest.TestCase):
+    def test_classify_transient_retrydelay(self):
+        # Google's real error: retryDelay 58s -> minutes, not an hour.
+        cd = classify_provider_cooldown(
+            'google.rpc.RetryInfo "retryDelay": "58s"', default=3600)
+        self.assertLessEqual(cd, 300)
+        self.assertGreaterEqual(cd, 60)
+
+    def test_classify_try_again(self):
+        self.assertEqual(
+            classify_provider_cooldown("please try again in 2 minutes", 3600), 240)
+
+    def test_classify_tpm(self):
+        self.assertEqual(
+            classify_provider_cooldown("Request too large ... tokens per minute (TPM): Limit 8000",
+                                       3600), 300)
+
+    def test_classify_daily(self):
+        self.assertEqual(
+            classify_provider_cooldown("Error: Free usage limit reached (daily)", 3600),
+            6 * 3600)
+
+    def test_classify_unknown_keeps_default(self):
+        self.assertEqual(classify_provider_cooldown("quota exceeded", 3600), 3600)
+
+    def test_earliest_provider_wake(self):
+        import time as _t
+        now = _t.time()
+
+        class S:
+            data = {"providers": {
+                "a": {"exhausted_until": now + 120},
+                "b": {"exhausted_until": now + 3600},
+                "c": {"exhausted_until": now - 10},  # expired
+            }}
+        wake = earliest_provider_wake(S(), 3600)
+        self.assertLessEqual(wake, 180)   # wakes for provider 'a' soon
+        self.assertGreaterEqual(wake, 60)
+
+        class Empty:
+            data = {}
+        self.assertEqual(earliest_provider_wake(Empty(), 900), 900)
+
+
+class TestRepoScopedSync(unittest.TestCase):
+    """--repo must scope sync (and every cycle mutation) to one repository."""
+
+    def _setup(self, create_checkout=True):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        repo_path = None
+        if create_checkout:
+            repo_path = make_temp_repo(home)  # home/testrepo, no origin remote
+        gh = FakeGitHub()
+        gh.repos = ["testrepo", "other-repo"]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", housekeeping=False, backlog=False)
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, log=lambda *a: None)
+        return wf, gh, repo_path, home
+
+    def test_dry_run_syncs_only_named_repo(self):
+        wf, gh, _repo_path, _home = self._setup()
+        result = wf.run_cycle(only_repo="testrepo", dry_run=True)
+        syncs = [a for a in result["actions"] if a.startswith("sync ")]
+        self.assertEqual(syncs, ["sync iolite-Team/testrepo (pull) [dry-run]"])
+        self.assertFalse(any("other-repo" in a for a in result["actions"]),
+                         f"unrelated repo must not be synced: {result['actions']}")
+
+    def test_dry_run_without_repo_syncs_every_org_repo(self):
+        wf, gh, _repo_path, _home = self._setup()
+        result = wf.run_cycle(dry_run=True)
+        syncs = [a for a in result["actions"] if a.startswith("sync ")]
+        self.assertEqual(
+            syncs,
+            ["sync iolite-Team/testrepo (pull) [dry-run]",
+             "sync iolite-Team/other-repo (clone) [dry-run]"],
+            f"org-wide sync must be unchanged without --repo: {result['actions']}")
+
+    def test_real_run_clones_only_named_repo(self):
+        wf, gh, _repo_path, home = self._setup(create_checkout=False)
+        wf.run_cycle(only_repo="testrepo", dry_run=False)
+        self.assertTrue((home / "testrepo").exists(),
+                        "named repo should be cloned")
+        self.assertFalse((home / "other-repo").exists(),
+                         "unrelated org repo must not be cloned or updated")
+
+
+# ---------------------------------------------------------------------------
+# Issue #9: repository / issue targeting controls
+# ---------------------------------------------------------------------------
+
+ORG = "iolite-Team"
+ORG_REPOS = ["iolite", "agentic-loop", "website"]
+
+
+class TestTargetParsing(unittest.TestCase):
+    """Pure parsing/validation: names, full names, URLs, missing, cross-org."""
+
+    def test_repo_bare_name(self):
+        ref = parse_repo_arg("iolite")
+        self.assertIsNone(ref.owner)
+        self.assertEqual(ref.name, "iolite")
+
+    def test_repo_owner_repo(self):
+        ref = parse_repo_arg("iolite-Team/agentic-loop")
+        self.assertEqual(ref.owner, "iolite-Team")
+        self.assertEqual(ref.name, "agentic-loop")
+
+    def test_repo_url_and_git_suffix(self):
+        for text in ("https://github.com/iolite-Team/agentic-loop",
+                     "https://github.com/iolite-Team/agentic-loop.git",
+                     "github.com/iolite-Team/agentic-loop/"):
+            ref = parse_repo_arg(text)
+            self.assertEqual((ref.owner, ref.name), ("iolite-Team", "agentic-loop"), text)
+
+    def test_dotted_bare_repo_is_not_a_url(self):
+        ref = parse_repo_arg("my.repo")
+        self.assertIsNone(ref.owner)
+        self.assertEqual(ref.name, "my.repo")
+
+    def test_issue_bare_numbers(self):
+        self.assertEqual(parse_issue_arg("42").number, 42)
+        self.assertEqual(parse_issue_arg("#42").number, 42)
+        self.assertEqual(parse_issue_arg(42).number, 42)
+        self.assertIsNone(parse_issue_arg("42").repo)
+
+    def test_issue_owner_repo_hash(self):
+        ref = parse_issue_arg("iolite-Team/agentic-loop#9")
+        self.assertEqual((ref.owner, ref.repo, ref.number),
+                         ("iolite-Team", "agentic-loop", 9))
+
+    def test_issue_bare_repo_hash_defaults_owner(self):
+        ref = parse_issue_arg("agentic-loop#9")
+        self.assertIsNone(ref.owner)
+        self.assertEqual(ref.repo, "agentic-loop")
+        self.assertEqual(ref.number, 9)
+
+    def test_issue_url(self):
+        ref = parse_issue_arg(
+            "https://github.com/iolite-Team/agentic-loop/issues/9?x=1#issuecomment-2")
+        self.assertEqual((ref.owner, ref.repo, ref.number),
+                         ("iolite-Team", "agentic-loop", 9))
+
+    def test_issue_pr_url_is_rejected_as_out_of_scope(self):
+        with self.assertRaises(TargetError):
+            parse_issue_arg("https://github.com/iolite-Team/agentic-loop/pull/9")
+
+    def test_issue_malformed(self):
+        for bad in ("not-an-issue", "owner/repo#abc", "0", "-3"):
+            with self.assertRaises(TargetError, msg=bad):
+                parse_issue_arg(bad)
+
+    def test_default_selection_is_org_wide(self):
+        sel = build_selection(None, None, ORG, ORG_REPOS)
+        self.assertIsNone(sel.pinned_name)
+        self.assertIsNone(sel.issue_number)
+        self.assertEqual(sel.names, ORG_REPOS)
+
+    def test_selection_by_repo_name(self):
+        sel = build_selection("iolite", None, ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["iolite"])
+        self.assertEqual(sel.pinned_repo, "iolite-Team/iolite")
+
+    def test_selection_by_full_repo_name_canonicalizes_case(self):
+        sel = build_selection("IOLITE-TEAM/Agentic-Loop", None, ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])  # canonical casing from org list
+
+    def test_selection_issue_url_pins_repo_and_number(self):
+        sel = build_selection(
+            None, "https://github.com/iolite-Team/agentic-loop/issues/9",
+            ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])
+        self.assertEqual(sel.pinned_name, "agentic-loop")
+        self.assertEqual(sel.issue_number, 9)
+        self.assertEqual(sel.describe(), "iolite-Team/agentic-loop#9")
+
+    def test_selection_owner_repo_hash(self):
+        sel = build_selection(None, "iolite-Team/website#3", ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["website"])
+        self.assertEqual(sel.issue_number, 3)
+
+    def test_bare_issue_number_searches_all_repos(self):
+        sel = build_selection(None, "42", ORG, ORG_REPOS)
+        self.assertIsNone(sel.pinned_name)
+        self.assertEqual(sel.names, ORG_REPOS)
+        self.assertEqual(sel.issue_number, 42)
+        self.assertIn("all 3 repo(s)", sel.describe())
+
+    def test_repo_plus_bare_issue_number(self):
+        sel = build_selection("agentic-loop", "9", ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])
+        self.assertEqual(sel.issue_number, 9)
+
+    def test_missing_repo_rejected(self):
+        with self.assertRaises(TargetError) as ctx:
+            build_selection("does-not-exist", None, ORG, ORG_REPOS)
+        self.assertIn("not in organization", str(ctx.exception))
+        self.assertIn("agentic-loop", str(ctx.exception))  # lists known repos
+
+    def test_missing_repo_in_issue_ref_rejected(self):
+        with self.assertRaises(TargetError):
+            build_selection(None, "iolite-Team/nope#1", ORG, ORG_REPOS)
+
+    def test_cross_org_repo_rejected(self):
+        with self.assertRaises(TargetError) as ctx:
+            build_selection("other-org/agentic-loop", None, ORG, ORG_REPOS)
+        self.assertIn("outside LOOP_ORG", str(ctx.exception))
+
+    def test_cross_org_issue_url_rejected(self):
+        with self.assertRaises(TargetError):
+            build_selection(None, "https://github.com/evil-corp/r/issues/1",
+                            ORG, ORG_REPOS)
+
+    def test_conflicting_repo_and_issue_rejected(self):
+        with self.assertRaises(TargetError):
+            build_selection("iolite", "agentic-loop#9", ORG, ORG_REPOS)
+
+    def test_consistent_repo_and_full_issue_ref_accepted(self):
+        sel = build_selection("agentic-loop", "iolite-Team/agentic-loop#9",
+                              ORG, ORG_REPOS)
+        self.assertEqual(sel.names, ["agentic-loop"])
+        self.assertEqual(sel.issue_number, 9)
+
+    def test_cli_parser_keeps_target_strings_and_documents_precedence(self):
+        from agentic_loop.main import build_parser
+        parser = build_parser()
+        ns = parser.parse_args(["--repo", "iolite-Team/iolite",
+                                "--issue", "https://github.com/o/r/issues/2",
+                                "--dry-run"])
+        self.assertEqual(ns.repo, "iolite-Team/iolite")
+        self.assertEqual(ns.issue, "https://github.com/o/r/issues/2")
+        self.assertTrue(ns.dry_run)
+        help_text = parser.format_help()
+        self.assertIn("OWNER/REPO#N", help_text)
+        self.assertIn("precedence", help_text.lower())
+
+
+class TestTargetEligibility(unittest.TestCase):
+    """The forced-target gate evaluator reuses the loop's safeguards."""
+
+    def _wf(self, gh=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot")
+        gh = gh or FakeGitHub()
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      log=lambda *a: None)
+        return wf, gh
+
+    def _now(self):
+        from datetime import datetime, timezone
+        return datetime(2026, 1, 20, tzinfo=timezone.utc)
+
+    def test_clean_issue_is_eligible(self):
+        wf, gh = self._wf()
+        issue = make_issue()
+        gh.issues["iolite-Team/testrepo"] = [issue]
+        elig = wf._evaluate_target("iolite-Team/testrepo", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+        self.assertEqual([g.name for g in elig.gates],
+                         ["assignee", "working label", "needs-info", "deferral",
+                          "merge state", "sufficiency"])
+
+    def test_foreign_active_assignee_blocks(self):
+        wf, gh = self._wf()
+        issue = make_issue(assignees=["bob"], updated_at="2026-01-19T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertFalse(elig.eligible)
+        self.assertTrue(any("assignee" in b for b in elig.blockers))
+
+    def test_stale_foreign_assignment_allows_takeover(self):
+        wf, _gh = self._wf()
+        issue = make_issue(assignees=["bob"], updated_at="2026-01-01T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+
+    def test_foreign_working_label_blocks(self):
+        wf, _gh = self._wf()
+        issue = make_issue(labels=["agent:working"], assignees=["bob"],
+                           updated_at="2026-01-19T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("working label" in b for b in elig.blockers))
+
+    def test_unanswered_needs_info_blocks(self):
+        wf, gh = self._wf()
+        issue = make_issue(labels=["agent:needs-info"])
+        wf.state.record_issue("r#42", needs_info_pinged="2026-01-19T00:00:00Z")
+        gh.issue_comments_map[("r", 42)] = []
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("needs-info" in b for b in elig.blockers))
+
+    def test_answered_needs_info_does_not_block(self):
+        wf, gh = self._wf()
+        issue = make_issue(labels=["agent:needs-info"], author="alice")
+        wf.state.record_issue("r#42", needs_info_pinged="2026-01-10T00:00:00Z")
+        gh.issue_comments_map[("r", 42)] = [
+            {"id": "1", "author": "alice", "body": "added details",
+             "created_at": "2026-01-15T00:00:00Z"}]
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+
+    def test_active_deferral_blocks(self):
+        wf, _gh = self._wf()
+        issue = make_issue()
+        wf.state.record_issue("r#42", deferred_until="2026-02-01T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("deferral" in b for b in elig.blockers))
+
+    def test_deferred_label_blocks_without_local_state(self):
+        wf, _gh = self._wf()  # recovery on a fresh runtime/state
+        issue = make_issue(labels=["agent:deferred"])
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("deferral" in b for b in elig.blockers))
+
+    def test_expired_deferral_does_not_block(self):
+        wf, _gh = self._wf()
+        issue = make_issue(labels=["agent:deferred"])
+        wf.state.record_issue("r#42", deferred_until="2026-01-01T00:00:00Z")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(elig.eligible, elig.blockers)
+
+    def test_open_linked_pr_blocks_duplicate_work(self):
+        wf, gh = self._wf()
+        issue = make_issue()
+        gh.prs["r"] = [{
+            "number": 77, "title": "feat: x (#42)", "body": "Closes #42",
+            "author": "loop-bot", "head_ref": "feat/42-x", "base_ref": "development",
+            "draft": False, "html_url": "", "issue_number": 77}]
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("merge state" in b and "PR #77" in b for b in elig.blockers))
+
+    def test_merged_linked_pr_blocks(self):
+        wf, gh = self._wf()
+        issue = make_issue()
+        gh.merged["r"] = [{
+            "number": 78, "title": "feat: x (#42)", "body": "Implements.\nCloses #42",
+            "author": "loop-bot", "head_ref": "feat/42-x", "base_ref": "development",
+            "draft": False, "html_url": "", "issue_number": 78}]
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("merge state" in b and "merged PR #78" in b
+                            for b in elig.blockers))
+
+    def test_state_tracked_pr_blocks(self):
+        wf, _gh = self._wf()
+        issue = make_issue()
+        wf.state.record_issue("r#42", pr_opened=True, pr_number=99)
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        self.assertTrue(any("PR #99" in b for b in elig.blockers))
+
+    def test_low_sufficiency_is_soft_gate_not_hard_block(self):
+        wf, _gh = self._wf()
+        wf.s.min_issue_score = 99  # gate is opt-in since #47 (default 0)
+        issue = make_issue(title="fix", body="fix it")
+        elig = wf._evaluate_target("r", issue, "loop-bot", self._now())
+        suff = next(g for g in elig.gates if g.name == "sufficiency")
+        self.assertFalse(suff.ok)
+        self.assertFalse(suff.hard)
+        self.assertTrue(elig.eligible)  # triage flow handles thin issues
+
+
+class TestPinnedIssueCycle(unittest.TestCase):
+    """End-to-end cycle behaviour with --repo/--issue selectors."""
+
+    def _setup(self, merge_mode="approved"):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", merge_mode=merge_mode)
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, agent_runner=fake_agent,
+                      log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_dry_run_prints_resolved_target_and_checks_without_writes(self):
+        wf, gh, _repo, _s = self._setup()
+        result = wf.run_cycle(only_issue="42", dry_run=True)
+        joined = "\n".join(result["actions"])
+        self.assertIn("resolved target iolite-Team/testrepo#42", joined)
+        self.assertIn("sufficiency", joined)
+        self.assertIn("assignee", joined)
+        self.assertIn("deferral", joined)
+        self.assertIn("merge state", joined)
+        self.assertIn("[dry-run] iolite-Team/testrepo#42", joined)
+        # No GitHub mutation may happen in dry-run.
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+        self.assertEqual(gh.calls_of("add_labels"), [])
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_number_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        result = wf.run_cycle(only_issue="42")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1, gh.calls)
+        # Bare number uniquely resolves to its repo and is shown up front.
+        self.assertIn("target: iolite-Team/testrepo#42", result["actions"])
+        self.assertTrue(any("resolved target iolite-Team/testrepo#42" in a
+                            for a in result["actions"]))
+
+    def test_ambiguous_bare_number_across_repos_rejected_before_sync(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.repos = ["testrepo", "otherrepo"]
+        gh.issues["iolite-Team/testrepo"] = [make_issue(number=7)]
+        gh.issues["iolite-Team/otherrepo"] = [make_issue(number=7)]
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError) as ctx:
+                wf.run_cycle(only_issue="7")
+            sync_mock.assert_not_called()
+        self.assertIn("ambiguous", str(ctx.exception).lower())
+        self.assertIn("otherrepo", str(ctx.exception))
+        self.assertEqual(gh.calls, [])
+
+    def test_forced_issue_url_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        url = "https://github.com/iolite-Team/testrepo/issues/42"
+        wf.run_cycle(only_issue=url)
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_forced_full_repo_and_number_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.run_cycle(only_repo="iolite-Team/testrepo", only_issue="42")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_forced_owner_repo_hash_gets_worked(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.run_cycle(only_issue="iolite-Team/testrepo#42")
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_forced_deferred_issue_is_blocked_without_mutation(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.state.record_issue("iolite-Team/testrepo#42",
+                              deferred_until="2099-01-01T00:00:00Z")
+        result = wf.run_cycle(only_issue="42")
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertIn("deferral", joined)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("comment_issue"), [])
+
+    def test_forced_foreign_assignee_is_blocked(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(assignees=["bob"], updated_at="2099-01-01T00:00:00Z")]
+        result = wf.run_cycle(only_issue="42")
+        self.assertIn("NOT eligible", "\n".join(result["actions"]))
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_needs_info_is_blocked(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.issues["iolite-Team/testrepo"] = [
+            make_issue(labels=["agent:needs-info"])]
+        wf.state.record_issue("iolite-Team/testrepo#42",
+                              needs_info_pinged="2099-01-01T00:00:00Z")
+        result = wf.run_cycle(only_issue="42")
+        self.assertIn("NOT eligible", "\n".join(result["actions"]))
+        self.assertEqual(gh.calls_of("assign"), [])
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_issue_with_open_pr_is_blocked(self):
+        wf, gh, _repo, _s = self._setup()
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 55, "title": "feat: x (#42)", "body": "Closes #42",
+            "author": "loop-bot", "head_ref": "feat/42-x", "base_ref": "development",
+            "draft": False, "html_url": "", "issue_number": 55}]
+        result = wf.run_cycle(only_issue="42")
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertIn("merge state", joined)
+        self.assertEqual(gh.calls_of("create_pr"), [])
+
+    def test_forced_insufficient_issue_runs_triage_once_no_pr(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.s.min_issue_score = 99  # gate is opt-in since #47 (default 0)
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        prompts = []
+        wf.agent_runner = lambda prompt, cwd: prompts.append(prompt)
+        result = wf.run_cycle(only_issue="42")
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(len(prompts), 1)  # no repeated triage spam in pinned mode
+        self.assertTrue(all("TEXT ONLY" in p for p in prompts))
+        labels = [c for c in gh.calls_of("add_labels")]
+        self.assertTrue(any("agent:needs-info" in str(c) for c in labels), labels)
+        self.assertTrue(any("insufficient detail" in a for a in result["actions"]))
+
+    def test_missing_issue_raises_before_sync_or_writes(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError):
+                wf.run_cycle(only_issue="999")
+            sync_mock.assert_not_called()
+        self.assertEqual(gh.calls, [])  # no GitHub writes at all
+
+    def test_cross_org_target_raises_before_sync(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError):
+                wf.run_cycle(only_issue="https://github.com/evil-corp/r/issues/1")
+            sync_mock.assert_not_called()
+        self.assertEqual(gh.calls, [])
+
+    def test_missing_repo_raises_before_sync(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(workflow_mod, "sync_repos") as sync_mock:
+            with self.assertRaises(TargetError):
+                wf.run_cycle(only_repo="ghost-repo")
+            sync_mock.assert_not_called()
+
+
+class TestMainTargetCli(unittest.TestCase):
+    """main() maps bad targets to exit code 2 without loading the real .env."""
+
+    def _patched_main(self, fake_gh):
+        import agentic_loop.main as main_mod
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        settings = Settings(repo_root=Path(tmp), env={}, home=Path(tmp) / "home",
+                            operator="loop-bot")
+        patches = [
+            mock.patch.object(main_mod.Settings, "from_env", return_value=settings),
+            mock.patch.object(main_mod, "_setup_logging"),
+            mock.patch.object(main_mod, "build_providers", return_value=[]),
+            mock.patch.object(main_mod, "GitHub", return_value=fake_gh),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return main_mod
+
+    def test_cross_org_target_exits_2(self):
+        main_mod = self._patched_main(FakeGitHub())
+        rc = main_mod.main(["--once", "--issue",
+                            "https://github.com/evil-corp/r/issues/1"])
+        self.assertEqual(rc, 2)
+
+    def test_dry_run_valid_target_exits_0(self):
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--dry-run", "--issue", "42"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+
+    def test_next_work_queues_refs_and_clears(self):
+        import json as _json
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
+                            "testrepo#7"])
+        self.assertEqual(rc, 0)
+        # State file written under the patched settings' runtime dir.
+        import glob as _glob
+        files = _glob.glob("/tmp/tmp*/runtime/state.json")
+        data = {}
+        for f in files:
+            try:
+                data = _json.load(open(f))
+            except Exception:
+                continue
+            if data.get("next_work"):
+                break
+        self.assertEqual(data.get("next_work"),
+                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
+
+    def test_next_work_bare_number_rejected(self):
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "42"])
+        self.assertEqual(rc, 2)
+
+class TestAllowIssueSkip(unittest.TestCase):
+    """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = []
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        return wf, gh, repo
+
+    def test_default_allows_excluded_label_issue(self):
+        wf, gh, repo = self._setup(label_least_preferred=["stale"])
+        gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
+        picked = wf._pick_issue(repo, "loop-bot")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["number"], 1)
+
+    def test_default_allows_already_attempted_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        picked = wf._pick_issue(repo, "loop-bot", skip_keys={f"{repo}#42"})
+        self.assertIsNotNone(picked)
+
+    def test_default_allows_pr_opened_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", pr_opened=True)
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_default_allows_failed_cooldown_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", failed_until="2099-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_default_allows_deferred_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_opt_in_flag_skips_excluded_label_issue(self):
+        wf, gh, repo = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
+        gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
+
+
+class TestNextWorkQueue(unittest.TestCase):
+    """Operator next-work queue (--next-work): consumed before priority picks."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path
+
+    def test_queued_issue_worked_before_higher_priority(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Low queued"),
+                           make_issue(number=11, title="High unqueued",
+                                      labels=["priority: critical"])]
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        self.assertTrue(any("next-work" in a and "#10" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertTrue(wf.state.issue_record(f"{repo}#10").get("pr_opened"))
+        self.assertEqual(wf.state.next_work(), [])  # consumed
+
+    def test_ineligible_queued_issue_dropped_and_next_worked(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Deferred queued"),
+                           make_issue(number=11, title="Good thing")]
+        wf.state.record_issue(f"{repo}#10", deferred_until="2099-01-01T00:00:00Z")
+        wf.state.set_next_work([f"{repo}#10", f"{repo}#11"])
+        result = wf.run_cycle()
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertEqual(wf.state.next_work(), [])
+        self.assertTrue(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
+
+    def test_dry_run_does_not_pop_queue(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued")]
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle(dry_run=True)
+        self.assertTrue(any("next-work" in a for a in result["actions"]), result["actions"])
+        self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
+
+    def test_failed_queued_issue_stays_queued_then_gives_up(self):
+        # No output -> item stays queued across cycles (one attempt per
+        # cycle), and is dropped only after NEXT_WORK_MAX_ATTEMPTS tries.
+        wf, gh, _repo = self._setup(auto_defer=False, max_attempts_per_cycle=1,
+                                     force_retries=0)
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued stubborn")]
+        wf.agent_runner = lambda prompt, cwd: SimpleNamespace(
+            ok=True, provider_name="p", classification=None, returncode=0,
+            output_tail="", text="nothing")
+        ref = f"{repo}#10"
+        wf.state.set_next_work([ref])
+        wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [ref])
+        wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [ref])
+        result = wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [])
+        self.assertTrue(any("giving up" in a for a in result["actions"]),
+                        result["actions"])
+
+    def test_exhausted_providers_keep_queue(self):
+        from agentic_loop.workflow import AllProvidersExhausted
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued")]
+
+        def boom(*a, **kw):
+            raise AllProvidersExhausted(["x"])
+        wf._process_issue = boom
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle()
+        self.assertTrue(result["exhausted"])
+        self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
 
 
 if __name__ == "__main__":

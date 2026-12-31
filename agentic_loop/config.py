@@ -106,6 +106,7 @@ opencode-google
 ; This is where the cheap models live.
 opencode-groq
 kilo-groq
+opencode-ollama
 opencode-google
 opencode-openrouter
 
@@ -113,6 +114,7 @@ opencode-openrouter
 ; Drafting "needs more detail" pings and other triage text. Cheap first.
 opencode-groq
 kilo-groq
+opencode-ollama
 opencode-google
 
 [issue_creation]
@@ -121,6 +123,7 @@ opencode-google
 opencode-openrouter
 opencode-groq
 kilo-groq
+opencode-ollama
 opencode-google
 """
 
@@ -161,11 +164,24 @@ DEFAULT_PROVIDER_ORDER = [
     "opencode-crowllm",
     "opencode-nvidia",
     "opencode-google",
+    "opencode-ollama",
     "kilo-google",
     "kilo-gateway",
     "opencode-groq",
     "opencode-opencode",
     "opencode-openrouter",
+    "opencode-cerebras",
+    "opencode-sambanova",
+    "opencode-together",
+    "opencode-huggingface",
+    "opencode-mistral",
+    "opencode-deepseek",
+    "opencode-fireworks",
+    "opencode-githubmodels",
+    "opencode-siliconflow",
+    "opencode-novita",
+    "opencode-chutes",
+    "opencode-hyperbolic",
 ]
 
 
@@ -179,16 +195,24 @@ class Settings:
     merge_mode: str = "approved"  # approved | admin-bypass
     max_issues_per_cycle: int = 1
     max_repair_attempts: int = 2
+    force_retries: int = 2  # in-process re-prompts when an agent run changes nothing / only defers
     agent_timeout_seconds: int = 1800
     test_timeout_seconds: int = 600
     retry_after_seconds: int = 3600  # wait before retrying exhausted providers
     poll_seconds: int = 300  # daemon idle sleep between cycles
     provider_cooldown_seconds: int = 3600
     require_tests: bool = True
-    min_issue_score: int = 4
+    min_issue_score: int = 0  # 0 = no pre-gate: attempt every issue
     default_branch: str = "development"
     label_working: str = "agent:working"
     label_needs_info: str = "agent:needs-info"
+    # Issue-routing policy (issue #22): operators may prefer or deprioritize
+    # labels without changing the base safety rules (priority, deferral,
+    # needs-info, agent state). Preferred (ordered) labels sort eligible
+    # issues ahead of the rest; excluded ("least-preferred") labels make
+    # matching issues ineligible for normal selection.
+    label_preferred: list[str] = field(default_factory=list)
+    label_least_preferred: list[str] = field(default_factory=list)
     provider_order: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDER_ORDER))
     models: dict[str, str] = field(default_factory=dict)
     activities_file: Path | None = None
@@ -202,6 +226,7 @@ class Settings:
     stale_needs_info_days: int = 14  # close needs-info issues unanswered this long
     label_deferred: str = "agent:deferred"
     defer_default_seconds: int = 86400  # LOOP_DEFER_DEFAULT ("24h")
+    handoff_timeout_seconds: int = 86400  # LOOP_HANDOFF_TIMEOUT_SECONDS: queued handoff TTL
     auto_defer: bool = True  # defer after repeated coding failures
     max_agent_failures: int = 3  # failures before auto-defer kicks in
     # If the picked issue can't be done right now (agent failure, no changes),
@@ -209,6 +234,9 @@ class Settings:
     # one only after LOOP_FAILED_RETRY_SECONDS.
     max_attempts_per_cycle: int = 5  # issue attempts (incl. failures) per cycle
     failed_retry_seconds: int = 3600  # cooldown before re-picking a failed issue
+    # When false (default), _pick_issue does not skip issues for bookkeeping
+    # reasons (already attempted this cycle, in a failure/deferral cooldown).
+    allow_issue_skip: bool = False
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -241,7 +269,10 @@ class Settings:
         if merge_mode not in ("approved", "admin-bypass"):
             merge_mode = "approved"
         models = {}
-        for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM"):
+        for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM", "OLLAMA",
+                     "CEREBRAS", "SAMBANOVA", "TOGETHER", "HUGGINGFACE", "MISTRAL",
+                     "DEEPSEEK", "FIREWORKS", "GITHUB_MODELS", "KILO_GATEWAY",
+                     "SILICONFLOW", "NOVITA", "CHUTES", "HYPERBOLIC"):
             v = merged.get(f"LOOP_MODEL_{name}", "").strip()
             if v:
                 models[name] = v
@@ -275,13 +306,14 @@ class Settings:
             merge_mode=merge_mode,
             max_issues_per_cycle=max(1, _int(merged, "LOOP_MAX_ISSUES_PER_CYCLE", 1)),
             max_repair_attempts=max(0, _int(merged, "LOOP_MAX_REPAIR_ATTEMPTS", 2)),
+            force_retries=max(0, _int(merged, "LOOP_FORCE_RETRIES", 2)),
             agent_timeout_seconds=max(60, _int(merged, "LOOP_AGENT_TIMEOUT_SECONDS", 1800)),
             test_timeout_seconds=max(30, _int(merged, "LOOP_TEST_TIMEOUT_SECONDS", 600)),
             retry_after_seconds=max(60, _int(merged, "LOOP_RETRY_AFTER_SECONDS", 3600)),
             poll_seconds=max(10, _int(merged, "LOOP_POLL_SECONDS", 300)),
             provider_cooldown_seconds=max(60, _int(merged, "LOOP_PROVIDER_COOLDOWN_SECONDS", 3600)),
             require_tests=_bool(merged, "LOOP_REQUIRE_TESTS", True),
-            min_issue_score=_int(merged, "LOOP_MIN_ISSUE_SCORE", 4),
+            min_issue_score=_int(merged, "LOOP_MIN_ISSUE_SCORE", 0),
             provider_order=order,
             models=models,
             activities_file=activities_file,
@@ -293,11 +325,15 @@ class Settings:
             backlog_max_open=max(1, _int(merged, "LOOP_BACKLOG_MAX_OPEN", 8)),
             stale_needs_info_days=max(1, _int(merged, "LOOP_STALE_NEEDS_INFO_DAYS", 14)),
             label_deferred=merged.get("LOOP_LABEL_DEFERRED", "agent:deferred").strip() or "agent:deferred",
+            label_preferred=[l.strip() for l in merged.get("LOOP_LABEL_PREFERRED", "").split(",") if l.strip()],
+            label_least_preferred=[l.strip() for l in merged.get("LOOP_LABEL_LEAST_PREFERRED", "").split(",") if l.strip()],
             defer_default_seconds=parse_defer_default(merged.get("LOOP_DEFER_DEFAULT", "24h")),
+            handoff_timeout_seconds=max(60, _int(merged, "LOOP_HANDOFF_TIMEOUT_SECONDS", 86400)),
             auto_defer=_bool(merged, "LOOP_AUTO_DEFER", True),
             max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
+            allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
             messages_file=messages_file,
             messages=messages,
         )
