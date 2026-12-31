@@ -944,6 +944,28 @@ class TestWorkflow(unittest.TestCase):
         self.assertIn("seed", log)
 
 
+    def test_run_cycle_records_idle_status(self):
+        # A real cycle leaves a machine-readable "status" section:
+        # phase idle + the last cycle's outcome/actions.
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.run_cycle()
+        status = wf.state.data.get("status")
+        self.assertIsNotNone(status)
+        self.assertEqual(status["phase"], "idle")
+        self.assertEqual(status["current_work"], "")
+        self.assertEqual(status["last_cycle"]["outcome"], "ok")
+        self.assertTrue(status["last_cycle"]["actions"])
+
+    def test_dry_run_records_no_status(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.run_cycle(dry_run=True)
+        self.assertNotIn("status", wf.state.data)
+
+
 class TestMaintenancePrompts(unittest.TestCase):
     def test_possible_issues_prompt_requires_duplicate_check_and_safe_scope(self):
         prompt = build_possible_issues_prompt("agentic-loop")
