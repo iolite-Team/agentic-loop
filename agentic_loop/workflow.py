@@ -469,11 +469,122 @@ class Workflow:
             # copy: PR/issue branches get updated after creation (fix pushes,
             # review feedback), and the local checkout may lag behind.
             self._git(cwd, "pull", "--ff-only", "origin", branch, check=False)
+            return
+        # The branch exists only on the remote (fresh clone / replacement
+        # home, or a later cycle on another checkout): track the REAL PR
+        # branch. Cutting a fresh branch off the default branch here would
+        # lose the PR's commits and make the later push non-fast-forward.
+        if self._git(cwd, "rev-parse", "--verify",
+                     f"refs/remotes/origin/{branch}", check=False).strip():
+            self._git(cwd, "checkout", "-b", branch, f"origin/{branch}")
+            return
+        # Brand-new issue branch: cut from a fresh default-branch tip.
+        if self._git(cwd, "rev-parse", "--verify", f"origin/{base}", check=False).strip():
+            self._git(cwd, "checkout", "-b", branch, f"origin/{base}")
+        elif self._git(cwd, "rev-parse", "--verify", f"refs/heads/{base}", check=False).strip():
+            self._git(cwd, "checkout", "-b", branch, base)
         else:
-            if self._git(cwd, "rev-parse", "--verify", f"origin/{base}", check=False).strip():
-                self._git(cwd, "checkout", "-b", branch, f"origin/{base}")
+            self._git(cwd, "checkout", "-b", branch)
+
+    def _current_branch(self, cwd: Path) -> str:
+        return self._git(cwd, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+
+    def _assert_coding_branch(self, cwd: Path, branch: str, base: str) -> None:
+        """Hard lifecycle invariant: coding commits land only on the issue/PR
+        feature branch — never directly on the default branch or a detached
+        HEAD. Called immediately before every lifecycle commit."""
+        current = self._current_branch(cwd)
+        if not current or current == "HEAD":
+            raise WorkflowError(
+                f"refusing to commit in {cwd}: detached HEAD; expected branch {branch!r}")
+        if current == base or current == self.s.default_branch:
+            raise WorkflowError(
+                f"refusing to commit directly to the default branch {current!r}; "
+                f"coding changes must be committed on {branch!r}")
+        if branch and current != branch:
+            raise WorkflowError(
+                f"refusing to commit in {cwd}: current branch {current!r} does not "
+                f"match the lifecycle branch {branch!r}")
+
+    def _pr_changed_paths(self, cwd: Path, base: str) -> list[str]:
+        """Files committed on the current branch relative to its base.
+
+        The merge gate runs on a clean tree (everything is committed), so
+        `git status` would be empty; diff against the base ref to detect
+        docs-only PRs at merge time as well as during the initial run.
+        """
+        base_ref = base
+        if not self._git(cwd, "rev-parse", "--verify", base, check=False).strip():
+            if self._git(cwd, "rev-parse", "--verify", f"origin/{base}",
+                         check=False).strip():
+                base_ref = f"origin/{base}"
+        out = self._git(cwd, "diff", "--name-only", f"{base_ref}...HEAD", check=False)
+        paths = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        return paths or self._changed_paths(cwd)
+
+    def _find_issue_pr(self, repo: str, number: int,
+                       branch: str | None = None) -> dict | None:
+        """The open PR that owns this issue/branch, or None.
+
+        Prefers an exact head-branch match; falls back to the issue link
+        (`Closes #N` / `<type>/N-` head prefix). Makes PR creation and
+        later-cycle re-entry idempotent.
+        """
+        prs = self.gh.list_open_prs(repo)
+        if branch:
+            for pr in prs:
+                if pr.get("head_ref") == branch:
+                    return pr
+        for pr in prs:
+            if self._pr_links_issue(pr, number):
+                return pr
+        return None
+
+    def _set_pr_draft(self, repo: str, pr: dict, draft: bool) -> bool:
+        """Best-effort draft/ready transition; keeps the in-memory PR dict in
+        sync. Returns True when the PR is in the requested state afterwards."""
+        if bool(pr.get("draft")) == draft:
+            return True
+        number = pr["number"]
+        try:
+            if draft:
+                self.gh.mark_pr_draft(repo, number)
             else:
-                self._git(cwd, "checkout", "-b", branch)
+                self.gh.mark_pr_ready(repo, number)
+        except Exception as e:  # transition must never crash the cycle
+            self.log(f"PR #{number} draft={draft} transition failed: {str(e)[:160]}")
+            return False
+        pr["draft"] = draft
+        return True
+
+    def _comment_lifecycle_block(self, repo: str, number: int, key: str, stage: str,
+                                 error: "Exception | str", *, branch: str | None = None,
+                                 pr_number: int | None = None) -> str:
+        """Leave an actionable issue comment + durable state when a lifecycle
+        step (branch/commit/push/PR/merge) fails, instead of abandoning work."""
+        detail = str(error).strip() or error.__class__.__name__
+        detail = detail[-1500:]
+        body = (
+            f"⚠️ **Loop blocked at the `{stage}` step.**\n\n"
+            "The coding work was not abandoned, but the issue→PR lifecycle "
+            "could not complete automatically. The loop recorded the blocker "
+            "and will retry on a later cycle; a maintainer can also finish "
+            "manually.\n\n"
+            f"- Branch: `{branch or 'unknown'}`\n"
+            + (f"- PR: #{pr_number}\n" if pr_number else "")
+            + f"- Error:\n```\n{detail}\n```\n\n"
+            "After resolving the cause (permissions, branch protection, "
+            "conflicts, or the failing command), re-run the loop or comment "
+            "`/loop retry`."
+        )
+        try:
+            self.gh.comment_issue(repo, number, body)
+        except Exception as ce:  # the state record still captures the blocker
+            self.log(f"lifecycle-block comment failed for {repo}#{number}: {str(ce)[:160]}")
+        self.state.record_issue(
+            key, lifecycle_blocked=stage, lifecycle_error=detail[-500:],
+            lifecycle_blocked_at=datetime.now(timezone.utc).isoformat())
+        return detail
 
     def _known_secrets(self) -> list[str]:
         """Exact secret values to scrub from output (provider keys + env)."""
@@ -923,6 +1034,11 @@ class Workflow:
                     worked += 1
                 break  # one queued attempt per cycle; retry next cycle
             while attempts < self.s.max_attempts_per_cycle:
+                # The next-work queue may already have produced a PR this
+                # cycle: the per-cycle PR budget is shared, so don't open more
+                # normal-work PRs once it is exhausted.
+                if worked >= self.s.max_issues_per_cycle:
+                    break
                 picked = None
                 for name in names:
                     issue = self._pick_issue(f"{self.s.org}/{name}", me,
@@ -1854,6 +1970,26 @@ class Workflow:
             return (f"{key}: insufficient detail (score {score}) — pinged @{author}, "
                     f"labelled {self.s.label_needs_info}", "blocked")
 
+        # Later-cycle idempotency: if an open PR already tracks this issue or
+        # its branch, never re-run coding or open a duplicate PR. The PR
+        # feedback/merge phase at the top of this cycle already owns that PR;
+        # just reconcile local state and treat the issue as having output.
+        existing_pr = self._find_issue_pr(repo, n, branch)
+        if existing_pr is not None:
+            pr_url = existing_pr.get("url") or existing_pr.get("html_url", "")
+            self.state.record_issue(
+                key, branch=branch, pr_opened=True,
+                pr_number=existing_pr["number"], pr_url=pr_url,
+                failures=0, deferred_until="")
+            self.state.data.setdefault("prs", {})[
+                f"{repo}#{existing_pr['number']}"] = {
+                "issue_number": n, "branch": existing_pr.get("head_ref") or branch}
+            self.state.save()
+            return (f"{key}: existing PR #{existing_pr['number']} "
+                    f"({existing_pr.get('head_ref', branch)}) already tracks this "
+                    "issue — feedback/merge stays on that PR, no duplicate opened",
+                    "worked")
+
         cwd = self.s.home / repo_name
         if not cwd.exists():
             return f"{key}: ERROR checkout missing at {cwd} (sync failed?)", "failed"
@@ -1944,7 +2080,10 @@ class Workflow:
                 blocked = "tests are failing"
         scope = scope_for_paths(changed)
         title = f"{detect_type(issue)}({scope}): {clean_title(issue['title'])} (#{n})"
+        # Hard invariant: the coding commit goes on the issue branch, never
+        # directly on the default branch.
         try:
+            self._assert_coding_branch(cwd, branch, base)
             sha = self._commit_all(cwd, title)
         except SecretDetected as e:
             # Never push secret-bearing changes; warn the operator and let
@@ -1952,26 +2091,68 @@ class Workflow:
             self._report_secret_block(repo, n, e)
             return (f"{key}: commit blocked by secret scan — operator warned "
                      f"({len(e.findings)} finding(s))", "failed")
-        self.push_branch(cwd, branch)
-        test_evidence = test_command_str(outcome["test_cmd"]) or "none discovered"
-        test_result = "PASS" if outcome["tests_ok"] else ("FAIL" if outcome["tests_ok"] is False else "waived (docs-only / no harness)")
+        except Exception as e:
+            self._comment_lifecycle_block(repo, n, key, "commit", e, branch=branch)
+            return (f"{key}: commit failed on {branch} — issue commented and "
+                    "state recorded", "failed")
+        try:
+            self.push_branch(cwd, branch)
+        except Exception as e:
+            # The commit is safe locally; record exactly how to recover rather
+            # than silently abandoning the issue.
+            self._comment_lifecycle_block(repo, n, key, "push", e, branch=branch)
+            return (f"{key}: commit {sha or '?'} saved on {branch} but push "
+                    "failed — issue commented and state recorded", "failed")
+        test_cmd_str = test_command_str(outcome["test_cmd"]) or "none discovered"
+        if blocked:
+            test_result = "FAIL" if outcome["tests_ok"] is False else "BLOCKED"
+        elif outcome["tests_ok"] is True:
+            test_result = "PASS"
+        elif outcome["tests_ok"] is False:
+            test_result = "FAIL"
+        else:
+            test_result = "NOT RUN"
+        evidence = (outcome.get("test_output") or "").strip() or "(no test output captured)"
         pr_body = (
             f"Closes #{n}\n\n## What changed / why\n\n"
             f"Implements {repo}#{n} ({picked['title']}): {issue['title']}\n\n"
             f"🤖 Agent: {outcome['provider']} · Operator: @{me}\n\n"
-            f"## Test evidence\n\n```\n{test_evidence} -> {test_result}\n{outcome['test_output'][-1500:]}\n```\n"
+            f"## Test evidence\n\n"
+            f"Command: `{test_cmd_str}`\nResult: **{test_result}**\n\n"
+            f"```\n{evidence[-1500:]}\n```\n"
         )
         if blocked:
-            pr_body += f"\n⚠️ **Draft — not mergeable:** {blocked}. Tests must pass first (see CONTRIBUTING §5/§6).\n"
-        pr = self.gh.create_pr(repo, title, pr_body, branch, base,
-                               draft=blocked is not None, cwd=cwd,
-                               reviewers=[f"{self.s.org}/maintainers"])
-        self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr["url"],
-                                failures=0, deferred_until="")
+            pr_body += (
+                f"\n⚠️ **Draft — blocked:** {blocked}. The exact test output is "
+                "in the evidence block above; tests must pass before this PR is "
+                "marked ready or merged (CONTRIBUTING §5/§6).\n")
+        # Idempotent PR open: reuse an open PR that already owns this branch
+        # (later cycle / a create call whose response was lost) instead of
+        # failing on GitHub's "a pull request already exists" error.
+        pr = self._find_issue_pr(repo, n, branch)
+        if pr is None:
+            try:
+                pr = self.gh.create_pr(repo, title, pr_body, branch, base,
+                                       draft=blocked is not None, cwd=cwd,
+                                       reviewers=[f"{self.s.org}/maintainers"])
+            except Exception as e:
+                pr = self._find_issue_pr(repo, n, branch)
+                if pr is None:
+                    self._comment_lifecycle_block(
+                        repo, n, key, "pull-request creation", e, branch=branch)
+                    return (f"{key}: branch {branch} pushed but PR creation "
+                            "failed — issue commented and state recorded", "failed")
+        pr_url = pr.get("url") or pr.get("html_url", "")
+        if blocked is not None:
+            # Reused PR may predate the red gate: force/keep it draft.
+            self._set_pr_draft(repo, pr, True)
+        self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr_url,
+                                failures=0, deferred_until="",
+                                lifecycle_blocked="", lifecycle_error="")
         self.state.data.setdefault("prs", {})[f"{repo}#{pr['number']}"] = {"issue_number": n, "branch": branch}
         self.state.save()
         self.gh.comment_issue(repo, n,
-            f"🤖 PR opened: {pr['url']} (commit {sha or '?'}, tests: {test_result})"
+            f"🤖 PR opened: {pr_url} (commit {sha or '?'}, tests: {test_result})"
             + (f" — **draft, blocked: {blocked}**" if blocked else ""))
         if blocked:
             self.gh.add_labels(repo, n, [self.s.label_needs_info])
@@ -1980,13 +2161,21 @@ class Workflow:
         if self.s.merge_mode == "admin-bypass":
             try:
                 self.gh.merge_pr(repo, pr["number"], cwd=cwd, admin=True)
-                self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr['url']}")
+                self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr_url}")
+                self.state.record_issue(key, pr_opened=False, merged_pr=pr["number"],
+                                        merge_failed=False, merge_error="")
                 return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)", "worked"
             except Exception as e:
-                self.gh.comment_pr(repo, pr["number"],
-                    f"🤖 Merge failed ({e}); @{self.s.org}/maintainers please review/merge manually.")
+                detail = self._comment_lifecycle_block(
+                    repo, n, key, "merge", e, branch=branch, pr_number=pr["number"])
+                try:
+                    self.gh.comment_pr(repo, pr["number"],
+                        f"🤖 Merge failed after green tests: {detail}\n\n"
+                        f"@{self.s.org}/maintainers please review/merge manually.")
+                except Exception:
+                    pass
                 return (f"{key}: PR #{pr['number']} open, merge failed — "
-                        f"maintainer action needed", "worked")
+                        "actionable comment + state recorded", "worked")
         # approved mode: a later cycle merges once a reviewer approves
         self.gh.comment_pr(repo, pr["number"],
             f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
@@ -2032,7 +2221,17 @@ class Workflow:
             if c["body"].strip():
                 feedback.append(f"Comment by @{c['author']}: {c['body']}")
                 new_ids.append(c["id"])
-        approved = any(r["state"] == "APPROVED" and r["author"] != me for r in reviews)
+        # Gate on each reviewer's LATEST review state: an approval followed by
+        # CHANGES_REQUESTED (or an approval dismissed by a fresh push) must not
+        # count, matching the repository ruleset (fresh approval after pushes).
+        latest_review: dict[str, str] = {}
+        for r in reviews:
+            if r["author"] == me:
+                continue
+            latest_review[r["author"]] = r["state"]
+        changes_requested = any(s == "CHANGES_REQUESTED" for s in latest_review.values())
+        approved = (not changes_requested
+                    and any(s == "APPROVED" for s in latest_review.values()))
         # Solo mode: no approval needed — merge any non-draft PR of ours once
         # its tests are green (the ruleset admin bypass covers the gate).
         bypass_merge = (self.s.merge_mode == "admin-bypass"
@@ -2071,15 +2270,65 @@ class Workflow:
                                            {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]},
                                            activity="pr_feedback")
             all_ids = [f"review-{r['id']}" for r in reviews] + [c["id"] for c in comments]
-            if not outcome["agent_ok"] or outcome["tests_ok"] is False:
+            cmd_str = test_command_str(outcome["test_cmd"]) or "none discovered"
+            evidence = (outcome.get("test_output") or "").strip()
+            issue_key = f"{repo}#{issue_number}"
+            if not outcome["agent_ok"]:
+                # Provider/agent failure: nothing reliable to commit or push.
+                # Keep the feedback un-seen so a later cycle retries.
                 self.gh.comment_pr(repo, n,
-                    f"🤖 I saw the feedback but couldn't get a passing fix "
-                    f"(agent: {outcome.get('provider')}, tests_ok={outcome.get('tests_ok')}). "
-                    f"Maintainer help needed.")
+                    "🤖 I saw the feedback but couldn't get a passing fix — the "
+                    f"agent run failed (provider: {outcome.get('provider')}, "
+                    f"classification: {outcome.get('classification')}).\n\n"
+                    f"```\n{str(outcome.get('test_output') or '')[-1200:] or '(no output)'}\n```\n"
+                    "The feedback stays queued for a retry; maintainer help is welcome.")
+                self.state.record_issue(issue_key, feedback_blocked="agent",
+                                        feedback_test_output=evidence[-500:])
                 return f"{key}: feedback seen, agent could not address it"
+            if outcome["tests_ok"] is False:
+                # Unified red-state lifecycle: preserve the repair on the SAME
+                # PR branch as a draft with exact evidence + blocker, so failing
+                # tests are never hidden and a red PR cannot be merged. Feedback
+                # stays un-seen and is retried on a later cycle.
+                try:
+                    self._assert_coding_branch(cwd, pr["head_ref"], pr["base_ref"])
+                    btype = pr["head_ref"].split("/")[0]
+                    sha = self._commit_all(
+                        cwd, f"{btype}(review): address PR feedback "
+                            f"(#{issue_number}) [tests failing]")
+                except SecretDetected as e:
+                    self._report_secret_block(repo, n, e, pr=True)
+                    return f"{key}: feedback fix commit blocked by secret scan — operator warned"
+                except Exception as e:
+                    self.gh.comment_pr(repo, n,
+                        f"🤖 Feedback repair could not be committed: {str(e)[-800:]}\n"
+                        "The feedback stays queued for retry.")
+                    return f"{key}: feedback repair commit failed — {str(e)[:120]}"
+                if sha:
+                    try:
+                        self.push_branch(cwd, pr["head_ref"])
+                    except Exception as e:
+                        self.gh.comment_pr(repo, n,
+                            f"🤖 Feedback repair was committed locally ({sha}) but "
+                            f"push failed: {str(e)[-600:]}\nMaintainer intervention may be needed.")
+                        return f"{key}: feedback repair {sha} committed but push failed"
+                self._set_pr_draft(repo, pr, True)
+                self.gh.comment_pr(repo, n,
+                    "🤖 I attempted to address the feedback, but the tests are "
+                    "still failing, so this PR stays/becomes a **draft** until "
+                    "they pass.\n\n"
+                    "Blocker: feedback repair left tests failing.\n\n"
+                    f"Test command: `{cmd_str}`\n\nExact output:\n"
+                    f"```\n{evidence[-1500:] or '(no output)'}\n```")
+                self.state.record_issue(issue_key, feedback_blocked="tests",
+                                        feedback_test_output=evidence[-500:])
+                return f"{key}: feedback repair pushed to draft PR; tests still failing"
+            # Green repair: mark feedback seen, commit + push to the SAME PR
+            # branch (never a new PR), then draft -> ready only now.
             self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             btype = pr["head_ref"].split("/")[0]
             try:
+                self._assert_coding_branch(cwd, pr["head_ref"], pr["base_ref"])
                 sha = self._commit_all(
                     cwd, f"{btype}(review): address PR feedback (#{issue_number})")
             except SecretDetected as e:
@@ -2087,34 +2336,70 @@ class Workflow:
                 return f"{key}: feedback fix commit blocked by secret scan — operator warned"
             if sha:
                 self.push_branch(cwd, pr["head_ref"])
-            test_cmd = test_command_str(outcome["test_cmd"]) or "none (docs-only)"
+            became_ready = bool(pr.get("draft")) and self._set_pr_draft(repo, pr, False)
+            result_label = "PASS" if outcome["tests_ok"] is True else "NOT RUN"
             self.gh.comment_pr(repo, n,
-                f"🤖 Addressed feedback in {sha or '(no new commit)'}; tests: `{test_cmd}` -> {outcome['tests_ok']}. "
-                f"Re-review requested.")
+                f"🤖 Addressed feedback in {sha or '(no new commit)'}; tests: "
+                f"`{cmd_str}` -> {result_label}. Re-review requested."
+                + ("\n\n✅ Tests pass on the PR branch — marking this draft PR ready for review."
+                   if became_ready else ""))
+            if became_ready:
+                self.gh.comment_pr(repo, n, render_message(
+                    self.s.messages, "housekeeping", "pr_ready",
+                    "Tests are green now — marking this PR ready for review."))
             self.gh.request_reviewers(repo, n, [f"{self.s.org}/maintainers", f"{self.s.org}/reviewers"])
+            self.state.record_issue(issue_key, feedback_blocked="",
+                                    feedback_test_output="")
             return f"{key}: addressed {len(feedback)} feedback item(s), pushed {sha or 'no-change'}"
         if approved or bypass_merge:
             why = "approved" if approved else "admin-bypass (tests green, no approval needed)"
             cwd = self.s.home / repo_name
             self._checkout_branch(cwd, pr["head_ref"], pr["base_ref"])
             cmd = discover_test_command(cwd)
-            changed = self._changed_paths(cwd)
+            # The tree is clean at merge time; use the branch-vs-base diff so
+            # docs-only PRs are still recognised and waived correctly.
+            changed = self._pr_changed_paths(cwd, pr["base_ref"])
             ok, out = self._run_tests(cmd, cwd)
             docs_only = only_docs_changed(changed) if changed else False
             passed = (ok is True) or (ok is None and (docs_only or not self.s.require_tests))
             if not passed:
+                # Red gate: keep/make the PR a draft with exact evidence. It
+                # must never merge while the readiness gate is red.
+                self._set_pr_draft(repo, pr, True)
                 self.gh.comment_pr(repo, n,
-                    f"🤖 {why.capitalize()}, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
-                return f"{key}: {why} but tests failing — not merging"
+                    f"🤖 {why.capitalize()}, but the pre-merge test gate failed "
+                    f"(`{test_command_str(cmd)}`). **Not merging**; the PR stays "
+                    f"draft until tests pass.\n\nExact output:\n```\n{out[-1500:]}\n```")
+                self.state.record_issue(f"{repo}#{issue_number}",
+                                        merge_blocked="tests",
+                                        merge_test_output=(out or "")[-500:])
+                return f"{key}: {why} but tests failing — PR kept draft, not merging"
             try:
                 self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
             except Exception as e:
-                # Conflicts / failing checks / branch protection: report and
-                # move on. Never let one unmergeable PR kill the cycle
-                # (this crash-looped the daemon on a conflicting PR).
-                return f"{key}: merge failed ({e}) — needs maintainer action"
+                # Conflicts / failing checks / branch protection: leave an
+                # actionable PR comment + durable state and move on. Never let
+                # one unmergeable PR kill the cycle (this crash-looped the
+                # daemon on a conflicting PR) and never fail silently.
+                detail = str(e).strip()[-1200:] or e.__class__.__name__
+                self.log(f"merge failed for {key}: {detail[:200]}")
+                try:
+                    self.gh.comment_pr(repo, n,
+                        f"🤖 Merge failed after the readiness gates passed: {detail}\n\n"
+                        "The PR and branch are intact. Common causes: a merge "
+                        "conflict, a branch-protection/ruleset block, or a "
+                        "transient API error. The loop recorded the failure and "
+                        "will retry; a maintainer can also merge manually.")
+                except Exception as ce:
+                    self.log(f"merge-failure comment failed for {key}: {str(ce)[:160]}")
+                self.state.record_issue(
+                    f"{repo}#{issue_number}", merge_failed=True,
+                    merge_error=detail[-500:],
+                    merge_failed_at=datetime.now(timezone.utc).isoformat())
+                return f"{key}: merge failed ({str(e)[:160]}) — commented + state recorded"
             self.gh.comment_issue(repo, issue_number,
                                   f"🤖 PR #{n} {why} + tests passed — merged (squash).")
-            self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n)
+            self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n,
+                                    merge_failed=False, merge_error="", merge_blocked="")
             return f"{key}: merged via {why}"
         return None

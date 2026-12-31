@@ -223,6 +223,12 @@ class GitHub:
     def mark_pr_ready(self, repo: str, number: int) -> None:
         self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": False})
 
+    def mark_pr_draft(self, repo: str, number: int) -> None:
+        # Keep a PR with red tests / unresolved feedback in draft so it
+        # cannot be merged until the readiness gates pass. Symmetric with
+        # mark_pr_ready (same PATCH surface the loop already relies on).
+        self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": True})
+
     def pr_reviews(self, repo: str, number: int) -> list[dict]:
         items = self._api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
         return [{"id": str(r.get("id")), "author": (r.get("user") or {}).get("login", ""),
