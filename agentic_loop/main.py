@@ -115,8 +115,11 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
         check(f"activity[{act}]", len(routed) > 0,
               " → ".join(f"{p.name}({p.model})" for p in routed) if routed else "NO provider available",
               critical=(act == "coding"))
-    known_names = {p.name for p in providers}
-    known_suffixes = {p.name.split("-", 1)[-1] for p in providers} | {"gemini"}
+    # A token naming a provider that is merely not built (no key set) is
+    # still valid routing — it activates as soon as its key lands in .env.
+    known_names = {p.name for p in providers} | {spec[0] for spec in _SPECS}
+    known_suffixes = ({p.name.split("-", 1)[-1] for p in providers}
+                      | {spec[0].split("-", 1)[-1] for spec in _SPECS} | {"gemini"})
     unknown = sorted({tok for entries in settings.activity_routes.values() for tok, _m in entries
                       if tok not in known_names and tok.lower() not in known_suffixes})
     check("activity routes valid", not unknown,

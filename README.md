@@ -324,6 +324,14 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 | `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ daily free limit (resets daily) |
 | `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ⚠️ 8k TPM: text activities only, never coding |
 | `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
+| `opencode-cerebras` | opencode | `CEREBRAS_API_KEY` | `cerebras/qwen-3-32b` (override via `LOOP_MODEL_CEREBRAS`) | free tier |
+| `opencode-sambanova` | opencode | `SAMBANOVA_API_KEY` | `sambanova/DeepSeek-V3.1` (override via `LOOP_MODEL_SAMBANOVA`) | free tier |
+| `opencode-together` | opencode | `TOGETHER_API_KEY` | `together/Qwen2.5-Coder-32B-Instruct` (override via `LOOP_MODEL_TOGETHER`) | free credits |
+| `opencode-huggingface` | opencode | `HF_TOKEN` | `hf/Qwen2.5-Coder-32B-Instruct` (override via `LOOP_MODEL_HUGGINGFACE`) | free tier (router) |
+| `opencode-mistral` | opencode | `MISTRAL_API_KEY` | `mistral/codestral-latest` (override via `LOOP_MODEL_MISTRAL`) | free experiment tier |
+| `opencode-deepseek` | opencode | `DEEPSEEK_API_KEY` | `deepseek/deepseek-chat` (override via `LOOP_MODEL_DEEPSEEK`) | cheap (paid) |
+| `opencode-fireworks` | opencode | `FIREWORKS_API_KEY` | `fireworks/deepseek-v3p1` (override via `LOOP_MODEL_FIREWORKS`) | free trial credits |
+| `opencode-githubmodels` | opencode | `GITHUB_MODELS_TOKEN` | `ghmodels/gpt-4o-mini` (override via `LOOP_MODEL_GITHUB_MODELS`) | free tier (PAT models perm.) |
 
 Known dead ends (verified, so the chain skips them fast): kilo gateway
 **paid** models need credits — only its `:free` model works on a $0

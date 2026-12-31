@@ -170,6 +170,14 @@ DEFAULT_PROVIDER_ORDER = [
     "opencode-groq",
     "opencode-opencode",
     "opencode-openrouter",
+    "opencode-cerebras",
+    "opencode-sambanova",
+    "opencode-together",
+    "opencode-huggingface",
+    "opencode-mistral",
+    "opencode-deepseek",
+    "opencode-fireworks",
+    "opencode-githubmodels",
 ]
 
 
@@ -253,7 +261,9 @@ class Settings:
         if merge_mode not in ("approved", "admin-bypass"):
             merge_mode = "approved"
         models = {}
-        for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM", "OLLAMA"):
+        for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM", "OLLAMA",
+                     "CEREBRAS", "SAMBANOVA", "TOGETHER", "HUGGINGFACE", "MISTRAL",
+                     "DEEPSEEK", "FIREWORKS", "GITHUB_MODELS", "KILO_GATEWAY"):
             v = merged.get(f"LOOP_MODEL_{name}", "").strip()
             if v:
                 models[name] = v
