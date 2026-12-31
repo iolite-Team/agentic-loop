@@ -1502,6 +1502,23 @@ class Workflow:
         issues = self.gh.list_open_issues(repo)
         now = now or datetime.now(timezone.utc)
 
+        # Issues that already have an open PR (body "Closes #N" or a
+        # <type>/N-... head branch) must never be re-picked from local state
+        # alone. With multiple loop instances sharing one GitHub identity,
+        # another instance's PR otherwise looks like unowned work.
+        pr_linked: set[int] = set()
+        try:
+            for linked_pr in self.gh.list_open_prs(repo):
+                for ref_n in parse_closes_refs(linked_pr.get("body", "") or ""):
+                    pr_linked.add(int(ref_n))
+                m = re.match(
+                    rf"^(?:{'|'.join(BRANCH_TYPES)})/(\d+)(?:-|$)",
+                    linked_pr.get("head_ref", "") or "")
+                if m:
+                    pr_linked.add(int(m.group(1)))
+        except Exception as e:  # never let PR enrichment break issue picking
+            self.log(f"PR-link enrichment failed for {repo}: {str(e)[:160]}")
+
         preferred = [str(l).lower() for l in self.s.label_preferred]
         excluded = {str(l).lower() for l in self.s.label_least_preferred}
         if dry_run:
@@ -1522,6 +1539,10 @@ class Workflow:
 
         for issue in sorted(issues, key=sort_key):
             labels = {str(l).lower() for l in issue.get("labels", [])}
+            if issue.get("number") in pr_linked and self.s.allow_issue_skip:
+                # An open PR already references this issue (any instance) —
+                # don't re-pick it; move to the next eligible issue.
+                continue
             # Excluded ("least-preferred") labels make the issue ineligible for
             # normal selection — it is never forced just because it ranks high.
             # Skippable only when LOOP_ALLOW_ISSUE_SKIP is true.
