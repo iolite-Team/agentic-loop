@@ -327,9 +327,21 @@ def collect_status(settings, cycle_mode: str | None = None) -> dict:
         except Exception:
             agents = None
 
+    updates = None
+    upath = getattr(settings, "update_state_path", None) or (
+        Path(settings.repo_root) / "runtime" / "update_state.json")
+    try:
+        from .update import UpdateSettings
+        updates = UpdateSettings.from_dict(
+            json.loads(upath.read_text(encoding="utf-8"))
+            if upath.exists() else None).to_dict()
+    except Exception:
+        updates = None
+
     return {
         "version": __version__,
         "agents": agents,
+        "updates": updates,
         "loop": {
             "state": loop_state,
             "phase": loop["phase"],
