@@ -118,11 +118,45 @@ python3 loop.py --dry-run                 # plan a cycle, change nothing
 python3 loop.py --once                    # one cycle (cron/timer mode)
 python3 loop.py --daemon                  # continuous until Ctrl-C
 python3 loop.py --once --repo iolite --issue 42   # force one issue
+python3 loop.py --once --json                    # one cycle, JSON summary line only
 make test                                 # offline unit/integration tests
 ```
 
 Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
 `runtime/state.json` (provider cooldowns, PR comment cursors, issue records).
+
+## Cycle status and JSON output
+
+Every cycle result (returned by `run_cycle()`, printed by `--json`) is a
+stable, machine-readable status for daemons and schedulers:
+
+```json
+{"actions": ["org/repo#42: PR #101 opened, awaiting approval (tests passed)"],
+ "exhausted": false, "me": "loop-bot", "mode": "cycle",
+ "repository": "org/repo", "issue": {"repo": "org/repo", "number": 42},
+ "pr": {"repo": "org/repo", "number": 101}, "provider": "opencode",
+ "provider_attempts": ["opencode"],
+ "test": {"command": "make test", "result": "pass", "output": null},
+ "mutations": ["src/x.py"], "elapsed_seconds": 1.25, "status": "success",
+ "issues": [{"repo": "org/repo", "number": 42, "kind": "worked"}],
+ "prs": [{"repo": "org/repo", "number": 101}]}
+```
+
+`--json` prints this as one JSON line and suppresses human logs for the
+cycle. Without it, output is the unchanged human log. Raw agent/test
+output is redacted (secrets removed) and bounded (capped at 1000 chars).
+
+Fields: `mode` (`cycle`/`dry-run`), `repository`, `issue`, `pr`,
+`provider`, `provider_attempts`, `test` (`command`, `result` =
+`pass`/`fail`/`none`, `output`), `mutations`, `exhausted`,
+`elapsed_seconds`, `status`, plus `actions`, `issues`, `prs`, and
+`error` (only set when the cycle hit an operational failure). `issue`
+and `pr` name the first issue/PR the cycle touched.
+
+`status` is one of `success`, `noop`, `blocked`, `exhausted`, `error`.
+
+Exit codes: `success` 0, operational failure 1, `exhausted` 2, no-op 3,
+`blocked` 4.
 
 ## What a cycle does
 

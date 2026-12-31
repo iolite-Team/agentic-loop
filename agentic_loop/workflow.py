@@ -16,12 +16,14 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import prompts
 from .config import Settings
+from .cycle_status import redact_secrets, sanitize_output
 from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
 from .github import GitHub, sync_repos
@@ -391,6 +393,7 @@ class Workflow:
         self.agent_runner = agent_runner  # callable(prompt, cwd) -> result w/ .ok/.provider_name
         self.test_runner = test_runner    # callable(cmd, cwd) -> (ok, output)
         self.log = log
+        self._cycle_info: dict | None = None
 
     # -- git helpers -----------------------------------------------------------
     def _git(self, cwd: Path, *args: str, check: bool = True) -> str:
@@ -456,7 +459,10 @@ class Workflow:
     # -- agent execution -----------------------------------------------------------
     def _run_agent(self, prompt: str, cwd: Path, activity: str = "coding"):
         if self.agent_runner is not None:
-            return self.agent_runner(prompt, cwd)
+            res = self.agent_runner(prompt, cwd)
+            if self._cycle_info is not None and getattr(res, "provider_name", None):
+                self._cycle_info["provider"] = res.provider_name
+            return res
         base_env = dict(os.environ)
         base_env.update(self.s.env)
         chain = providers_for_activity(activity, self.providers, self.s.activity_routes)
@@ -467,8 +473,12 @@ class Workflow:
             if not self.state.provider_available(p.name):
                 self.log(f"provider {p.name}: in cooldown, skipping")
                 continue
+            if self._cycle_info is not None:
+                self._cycle_info.setdefault("provider_attempts", []).append(p.name)
             self.log(f"agent run via {p.name} (model {p.model}) in {cwd}")
             res = run_provider(p, prompt, cwd, base_env, self.s.agent_timeout_seconds)
+            if self._cycle_info is not None and res.ok:
+                self._cycle_info["provider"] = p.name
             last = res
             if res.ok:
                 return res
@@ -520,13 +530,21 @@ class Workflow:
         if cmd is None:
             return None, "no test command discovered"
         if self.test_runner is not None:
-            return self.test_runner(cmd, cwd)
-        try:
-            r = subprocess.run(cmd, cwd=cwd, timeout=self.s.test_timeout_seconds,
-                               capture_output=True, text=True)
-            return r.returncode == 0, ((r.stdout or "") + (r.stderr or ""))[-3000:]
-        except subprocess.TimeoutExpired:
-            return False, "[loop] test command timed out"
+            ok, output = self.test_runner(cmd, cwd)
+        else:
+            try:
+                r = subprocess.run(cmd, cwd=cwd, timeout=self.s.test_timeout_seconds,
+                                   capture_output=True, text=True)
+                ok, output = r.returncode == 0, ((r.stdout or "") + (r.stderr or ""))[-3000:]
+            except subprocess.TimeoutExpired:
+                ok, output = False, "[loop] test command timed out"
+        if self._cycle_info is not None:
+            self._cycle_info["test"] = {
+                "command": test_command_str(cmd),
+                "result": "pass" if ok is True else ("fail" if ok is False else "none"),
+                "output": sanitize_output(output),
+            }
+        return ok, output
 
     def _agent_and_test(self, cwd: Path, prompt: str, repair_context: dict,
                         activity: str = "coding") -> dict:
@@ -580,11 +598,22 @@ class Workflow:
                 me = self.gh.current_user()
             except Exception:
                 me = "loop-bot"
-        names = [only_repo] if only_repo else self.gh.org_repos()
-        actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log,
-                              only_repo=only_repo)
+        mode = "dry-run" if dry_run else "cycle"
+        info: dict = {
+            "issues": [], "prs": [],
+            "issue": None, "pr": None, "provider": None,
+            "provider_attempts": [], "test": None, "mutations": [],
+            "exhausted": False, "error": None,
+        }
+        self._cycle_info = info
+        start = time.perf_counter()
         pr_actioned = False
+        repository = None
         try:
+            names = [only_repo] if only_repo else self.gh.org_repos()
+            repository = f"{self.s.org}/{names[0]}" if names else None
+            actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log,
+                                  only_repo=only_repo)
             for name in names:
                 full = f"{self.s.org}/{name}"
                 for pr in self.gh.list_open_prs(full):
@@ -596,6 +625,9 @@ class Workflow:
                     if act:
                         actions.append(act)
                         pr_actioned = True
+                        if info["pr"] is None:
+                            info["pr"] = {"repo": full, "number": pr["number"]}
+                        info["prs"].append({"repo": full, "number": pr["number"]})
             # Honor /defer and /undefer commands before picking work.
             for name in names:
                 actions += self._process_defer_commands(f"{self.s.org}/{name}", me, dry_run)
@@ -627,6 +659,9 @@ class Workflow:
                 act, kind = self._process_issue(full, name, issue, me, dry_run)
                 if act:
                     actions.append(act)
+                if info["issue"] is None:
+                    info["issue"] = {"repo": full, "number": issue["number"]}
+                info["issues"].append({"repo": full, "number": issue["number"], "kind": kind})
                 if kind == "failed" and not dry_run:
                     # Cooldown so this issue isn't re-picked immediately;
                     # other issues get a chance first.
@@ -649,8 +684,41 @@ class Workflow:
                         actions.append(act)
         except AllProvidersExhausted as e:
             actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
-            return {"actions": actions, "exhausted": True, "me": me}
-        return {"actions": actions, "exhausted": False, "me": me}
+            info["exhausted"] = True
+        except Exception as e:
+            info["error"] = f"{type(e).__name__}: {redact_secrets(str(e))[:200]}"
+            self.log(f"cycle failed: {info['error']}")
+        elapsed = time.perf_counter() - start
+        self._cycle_info = None
+        if info["error"]:
+            status = "error"
+        elif info["exhausted"]:
+            status = "exhausted"
+        elif not actions:
+            status = "noop"
+        elif any(i.get("kind") == "blocked" for i in info["issues"]) or \
+                any("BLOCKED" in a for a in actions):
+            status = "blocked"
+        else:
+            status = "success"
+        return {
+            "actions": actions,
+            "exhausted": bool(info["exhausted"]),
+            "me": me,
+            "mode": mode,
+            "repository": repository,
+            "issue": info["issue"],
+            "pr": info["pr"],
+            "provider": info["provider"],
+            "provider_attempts": list(info["provider_attempts"]),
+            "test": info["test"],
+            "mutations": list(info["mutations"]),
+            "elapsed_seconds": round(elapsed, 3),
+            "status": status,
+            "issues": info["issues"],
+            "prs": info["prs"],
+            "error": info["error"],
+        }
 
     # -- idle housekeeping ---------------------------------------------------------
     def _housekeeping_repo(self, repo: str, repo_name: str, me: str, dry: bool) -> list[str]:
@@ -1074,6 +1142,8 @@ class Workflow:
         outcome = self._agent_and_test(cwd, prompt,
                                        {"repo": repo, "issue": issue, "branch": branch},
                                        activity="coding")
+        if self._cycle_info is not None:
+            self._cycle_info["mutations"].extend(outcome["changed"] or [])
         if not outcome["agent_ok"]:
             return self._register_failure(
                 key, repo, n, issue, me,
@@ -1134,6 +1204,10 @@ class Workflow:
         self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr["url"],
                                 failures=0, deferred_until="")
         self.state.data.setdefault("prs", {})[f"{repo}#{pr['number']}"] = {"issue_number": n, "branch": branch}
+        if self._cycle_info is not None and pr.get("number"):
+            if self._cycle_info["pr"] is None:
+                self._cycle_info["pr"] = {"repo": repo, "number": pr["number"]}
+            self._cycle_info["prs"].append({"repo": repo, "number": pr["number"]})
         self.state.save()
         self.gh.comment_issue(repo, n,
             f"🤖 PR opened: {pr['url']} (commit {sha or '?'}, tests: {test_result})"
@@ -1234,6 +1308,8 @@ class Workflow:
             outcome = self._agent_and_test(cwd, prompt,
                                            {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]},
                                            activity="pr_feedback")
+            if self._cycle_info is not None:
+                self._cycle_info["mutations"].extend(outcome["changed"] or [])
             all_ids = [f"review-{r['id']}" for r in reviews] + [c["id"] for c in comments]
             if not outcome["agent_ok"] or outcome["tests_ok"] is False:
                 self.gh.comment_pr(repo, n,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import shutil
 import subprocess
@@ -16,6 +17,14 @@ from .state import State
 from .workflow import Workflow
 
 log = logging.getLogger("agentic-loop")
+
+# Exit codes for cycle results (see README "Cycle status and JSON output").
+CYCLE_EXIT_CODES = {"success": 0, "error": 1, "exhausted": 2, "noop": 3, "blocked": 4}
+
+
+def cycle_exit_code(result: dict) -> int:
+    """Exit code for a cycle result, keyed by its status."""
+    return CYCLE_EXIT_CODES.get(result.get("status", "success"), 0)
 
 
 def _version_of(cmd: str) -> str:
@@ -116,7 +125,7 @@ def earliest_provider_wake(state, cap: int) -> int:
     return max(60, min(cap, int(min(untils) - now) + 30))
 
 
-def _setup_logging(settings: Settings) -> None:
+def _setup_logging(settings: Settings, quiet: bool = False) -> None:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     console = logging.StreamHandler(sys.stdout)
@@ -125,7 +134,7 @@ def _setup_logging(settings: Settings) -> None:
     fileh.setFormatter(fmt)
     root = logging.getLogger()
     root.handlers = [console, fileh]
-    root.setLevel(logging.INFO)
+    root.setLevel(logging.WARNING if quiet else logging.INFO)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
     group.add_argument("--doctor", action="store_true", help="check environment and exit")
     parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
+    parser.add_argument("--json", action="store_true",
+                        help="emit the cycle result as a single JSON line (machine-readable); human logs are suppressed")
     parser.add_argument("--repo", help="limit to one repo name in the org")
     parser.add_argument("--issue", type=int, help="force a specific issue number")
     parser.add_argument("--draft-issue", metavar="TEXT",
@@ -145,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     settings = Settings.from_env(repo_root)
-    _setup_logging(settings)
+    _setup_logging(settings, quiet=args.json)
     env = settings.env
     providers = build_providers(settings, env)
     gh = GitHub(settings.org)
@@ -176,8 +187,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while True:
                 result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
-                for a in result["actions"]:
-                    log.info("cycle: %s", a)
+                if args.json:
+                    sys.stdout.write(json.dumps(result) + "\n")
+                else:
+                    for a in result["actions"]:
+                        log.info("cycle: %s", a)
                 if result["exhausted"]:
                     wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
                     log.warning("all providers exhausted — earliest provider retryable "
@@ -190,11 +204,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+    if args.json:
+        sys.stdout.write(json.dumps(result) + "\n")
+        return cycle_exit_code(result)
     for a in result["actions"]:
         log.info("cycle: %s", a)
     if not result["actions"]:
         log.info("cycle: nothing to do (no eligible issues, no PR feedback)")
-    return 2 if result["exhausted"] else 0
+    return cycle_exit_code(result)
 
 
 if __name__ == "__main__":

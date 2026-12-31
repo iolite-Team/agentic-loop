@@ -1662,5 +1662,171 @@ class TestRepoScopedSync(unittest.TestCase):
                          "unrelated org repo must not be cloned or updated")
 
 
+# ---------------------------------------------------------------------------
+# Cycle status / JSON output (issue #25)
+# ---------------------------------------------------------------------------
+
+class TestCycleStatus(unittest.TestCase):
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    def test_empty_cycle_reports_noop(self):
+        wf, gh, _repo, _s = self._setup(housekeeping=False, backlog=False)
+        gh.repos = []
+        result = wf.run_cycle()
+        self.assertEqual(result["status"], "noop")
+        self.assertEqual(result["actions"], [])
+        self.assertIsNone(result["issue"])
+        self.assertIsNone(result["pr"])
+        self.assertIsNone(result["provider"])
+        self.assertIsNone(result["test"])
+        self.assertEqual(result["mutations"], [])
+        self.assertFalse(result["exhausted"])
+        self.assertEqual(result["mode"], "cycle")
+        self.assertIsNone(result["repository"])
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["prs"], [])
+        self.assertGreaterEqual(result["elapsed_seconds"], 0)
+        self.assertEqual(json.loads(json.dumps(result)), result)
+
+    def test_successful_cycle_serialization(self):
+        wf, gh, _repo, _s = self._setup()
+        result = wf.run_cycle()
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["mode"], "cycle")
+        self.assertEqual(result["repository"], "iolite-Team/testrepo")
+        self.assertEqual(result["issue"], {"repo": "iolite-Team/testrepo", "number": 42})
+        self.assertIsNotNone(result["pr"])
+        self.assertEqual(result["pr"]["number"], 101)
+        self.assertIsNotNone(result["test"])
+        self.assertEqual(result["test"]["result"], "pass")
+        self.assertTrue(result["mutations"])
+        self.assertFalse(result["exhausted"])
+        self.assertIsInstance(result["elapsed_seconds"], float)
+        self.assertGreaterEqual(result["elapsed_seconds"], 0)
+        self.assertEqual(json.loads(json.dumps(result)), result)
+
+    def test_blocked_issue_sets_blocked_status(self):
+        wf, gh, _repo, _s = self._setup(min_issue_score=99)
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        result = wf.run_cycle()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["issues"], [{"repo": "iolite-Team/testrepo", "number": 42, "kind": "blocked"}])
+        self.assertTrue(any("insufficient detail" in a for a in result["actions"]))
+
+    def test_cycle_json_excludes_secrets_from_test_output(self):
+        wf, gh, _repo, _s = self._setup()
+        wf.test_runner = lambda cmd, cwd: (True, "tests pass sk-abc123def4567890 api_key=hunter2")
+        result = wf.run_cycle()
+        payload = json.dumps(result)
+        self.assertNotIn("sk-abc123def4567890", payload)
+        self.assertNotIn("hunter2", payload)
+        self.assertEqual(result["test"]["result"], "pass")
+        self.assertIsNotNone(result["test"]["output"])
+        self.assertNotIn("hunter2", result["test"]["output"])
+
+    def test_pr_work_records_pr(self):
+        wf, gh, repo_path, _s = self._setup()
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("fixed\n")
+        (repo_path / "tests" / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertEqual(Path('feature.txt').read_text(), 'fixed\\n')\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: work")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 101, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "", "issue_number": 101,
+        }]
+        gh.reviews[("iolite-Team/testrepo", 101)] = [
+            {"id": "r1", "author": "maintainer", "state": "APPROVED", "body": "lgtm"}]
+        gh.issues["iolite-Team/testrepo"] = []
+        wf.state.data["prs"] = {"iolite-Team/testrepo#101": {"issue_number": 42, "branch": head}}
+        result = wf.run_cycle()
+        self.assertEqual(result["status"], "success")
+        self.assertIsNone(result["issue"])
+        self.assertEqual(result["pr"], {"repo": "iolite-Team/testrepo", "number": 101})
+        self.assertEqual(result["prs"], [{"repo": "iolite-Team/testrepo", "number": 101}])
+        self.assertIsNotNone(result["test"])
+        self.assertEqual(result["test"]["result"], "pass")
+
+    def test_operational_failure_sets_error_status(self):
+        wf, gh, _repo, _s = self._setup()
+        with mock.patch.object(Workflow, "_pick_issue", side_effect=RuntimeError("boom")):
+            result = wf.run_cycle()
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["exhausted"])
+        self.assertIn("RuntimeError", result["error"])
+        self.assertIn("boom", result["error"])
+
+    def test_provider_failure_records_attempts_and_exhausted(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue()]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home, operator="loop-bot",
+                            activity_routes={"coding": [("p1", "")]})
+        providers = [Provider(name="p1", cli="opencode", cli_path="/fake/opencode", model="m/x")]
+        wf = Workflow(settings, gh, providers, State(Path(tmp) / "state.json"),
+                      log=lambda *a: None)
+
+        def fake_run(provider, prompt, cwd, env, timeout):
+            return AgentResult(False, "p1", 1, "exhausted", "quota exceeded")
+
+        with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
+            result = wf.run_cycle()
+        self.assertEqual(result["status"], "exhausted")
+        self.assertTrue(result["exhausted"])
+        self.assertEqual(result["provider_attempts"], ["p1"])
+        self.assertIsNone(result["provider"])
+        self.assertTrue(any("ALL PROVIDERS EXHAUSTED" in a for a in result["actions"]))
+
+
+class TestCycleStatusSecrets(unittest.TestCase):
+    def test_redact_secrets(self):
+        from agentic_loop.cycle_status import redact_secrets
+        raw = "boom api_key=hunter2 sk-abc123def4567890 ghp_abcdef1234567890"
+        red = redact_secrets(raw)
+        self.assertNotIn("hunter2", red)
+        self.assertNotIn("sk-abc123def4567890", red)
+        self.assertNotIn("ghp_abcdef1234567890", red)
+        self.assertIn("[REDACTED]", red)
+
+    def test_sanitize_output_bounds_and_redacts(self):
+        from agentic_loop.cycle_status import sanitize_output
+        out = sanitize_output("leak sk-abc123def4567890\n" + "y" * 1500)
+        self.assertIsNotNone(out)
+        self.assertLess(len(out), 1100)
+        self.assertNotIn("sk-abc123def4567890", out)
+        self.assertIsNone(sanitize_output(""))
+
+
+class TestCycleExitCodes(unittest.TestCase):
+    def test_exit_codes(self):
+        from agentic_loop.main import CYCLE_EXIT_CODES, cycle_exit_code
+        self.assertEqual(CYCLE_EXIT_CODES,
+                         {"success": 0, "error": 1, "exhausted": 2, "noop": 3, "blocked": 4})
+        for status, code in CYCLE_EXIT_CODES.items():
+            self.assertEqual(cycle_exit_code({"status": status}), code)
+        self.assertEqual(cycle_exit_code({}), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
