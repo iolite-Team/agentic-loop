@@ -98,11 +98,13 @@ The loop drives two agent CLIs plus GitHub; set them up once per machine:
 | `gh` | https://cli.github.com/ | `gh auth login` as an org member; then `gh auth refresh -s repo,read:org,workflow,admin:org` (org/repo settings + Actions need `admin:org`) |
 | opencode | `curl -fsSL https://opencode.ai/install \| bash` (or `npm i -g opencode-ai`) | **no login needed** — reads provider keys from `.env`/environment |
 | kilo | `npm i -g @kilocode/cli` | `kilo auth login` for gateway models (paid models need credits; the `:free` model works on $0). Built-in `google/…` uses `GOOGLE_GENERATIVE_AI_API_KEY` from `.env` |
+| ollama | https://ollama.com (or `curl -fsSL https://ollama.com/install \| sh`) | `ollama serve` + `ollama pull llama3.2` (or any model). No API key — free and local. Set `OLLAMA_BASE_URL` in `.env` only if not `http://localhost:11434`. |
 
 Provider keys all live in the one `.env` (see [`.env.example`](.env.example)):
 `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`,
 `buildNvidia` (NVIDIA NIM key), `crowllm` (CrowLLM gateway key — free-tier
-keys get the `:free` model shelf automatically). Verify everything with:
+keys get the `:free` model shelf automatically). Ollama needs no key — just
+run `ollama serve` locally. Verify everything with:
 
 ```sh
 python3 loop.py --doctor   # lists the resolved chain per activity, flags dead keys
@@ -243,6 +245,7 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 
 | Provider | CLI | Key in `.env` | Model (override via `LOOP_MODEL_*`) | Health 2026-12-30 |
 | --- | --- | --- | --- | --- |
+| `opencode-ollama` | opencode | — (no key) | `ollama/llama3.2` (override via `LOOP_MODEL_OLLAMA`) | ✅ free & local (no key); fails over if Ollama isn't running |
 | `opencode-crowllm` | opencode | `crowllm` | auto-resolved **`:free`** catalogue model (Nemotron-3.5-Super-VL) | ✅ working (free-tier key; paid models rejected) |
 | `opencode-nvidia` | opencode | `buildNvidia` → `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | ⚠️ free endpoints, rate-limited (auto-cools) |
 | `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ⚠️ free-tier TPM (transient, auto-cools) |
@@ -261,6 +264,9 @@ CrowLLM rejects paid models with "API key is not valid" on a free-tier
 key — the loop therefore resolves a `:free` model for it. Google
 retired `gemini-2.5-flash` for new users; groq retired
 `llama-3.3-70b-versatile` — the defaults above are the live ids.
+Ollama is local and free but only works if `ollama serve` is running
+and the model has been pulled — the provider fails over cleanly
+otherwise.
 
 Commands used (probed against `--help` at build time):
 

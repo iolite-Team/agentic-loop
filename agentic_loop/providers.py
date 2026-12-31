@@ -135,7 +135,9 @@ def resolve_crowllm_model(base_url: str, fetcher=None) -> str:
 # repo) because these CLIs' bundled catalogs don't include every provider —
 # verified 2026-12-30: groq/google/openrouter/crowllm work via custom config;
 # kilo has built-in groq/google but its custom-provider schema is broken.
-# Model IDs verified against live catalogs on 2026-12-30.
+# Model IDs verified against live catalogs on 2026-12-30; Ollama checked
+# 2026-12-31 (local, no API key — provider is built whenever opencode is
+# installed; the run fails fast and fails over if Ollama isn't running).
 _GOOGLE_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 _GOOGLE_MODEL = "gemini-3.5-flash-lite"  # gemini-2.5-flash retired for new users
 _GROQ_MODEL_ID = "openai/gpt-oss-120b"  # llama-3.3-70b-versatile retired
@@ -171,6 +173,12 @@ _SPECS = [
     # need credits; on a $0 balance only the :free model works (verified).
     ("kilo-gateway", "kilo", "", {}, "KILO_GATEWAY",
      "kilo/~recursive/flint-latest:free", None),
+    # Ollama: local, completely free, no API key. OpenCode speaks Ollama
+    # natively (no custom config). No .env key is required; the provider is
+    # built whenever the opencode CLI is installed and fails over cleanly if
+    # Ollama isn't running. Set OLLAMA_BASE_URL only if not localhost:11434.
+    ("opencode-ollama", "opencode", "", {"OLLAMA_HOST": "OLLAMA_BASE_URL"}, "OLLAMA",
+     "ollama/llama3.2", None),
     # Key currently exhausted ($0 per-key limit) — kept for when it's topped up.
     ("opencode-openrouter", "opencode", "OPENROUTER_API_KEY",
      {"OPENROUTER_API_KEY": "OPENROUTER_API_KEY"}, "OPENROUTER",
@@ -265,7 +273,8 @@ def build_providers(settings: Settings, env: dict[str, str],
             custom["models"].setdefault(short, {"id": short, "name": short})
         providers.append(Provider(
             name=name, cli=cli, cli_path=cli_paths[cli], model=model,
-            inject_values={tgt: env.get(src, "") for tgt, src in inject.items()},
+            inject_values={tgt: env.get(src, "") for tgt, src in inject.items()
+                           if env.get(src, "").strip()},
             custom=custom,
             supports_standalone=supports_standalone(cli),
         ))

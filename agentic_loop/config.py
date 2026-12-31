@@ -106,6 +106,7 @@ opencode-google
 ; This is where the cheap models live.
 opencode-groq
 kilo-groq
+opencode-ollama
 opencode-google
 opencode-openrouter
 
@@ -113,6 +114,7 @@ opencode-openrouter
 ; Drafting "needs more detail" pings and other triage text. Cheap first.
 opencode-groq
 kilo-groq
+opencode-ollama
 opencode-google
 
 [issue_creation]
@@ -121,6 +123,7 @@ opencode-google
 opencode-openrouter
 opencode-groq
 kilo-groq
+opencode-ollama
 opencode-google
 """
 
@@ -161,6 +164,7 @@ DEFAULT_PROVIDER_ORDER = [
     "opencode-crowllm",
     "opencode-nvidia",
     "opencode-google",
+    "opencode-ollama",
     "kilo-google",
     "kilo-gateway",
     "opencode-groq",
@@ -241,7 +245,7 @@ class Settings:
         if merge_mode not in ("approved", "admin-bypass"):
             merge_mode = "approved"
         models = {}
-        for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM"):
+        for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM", "OLLAMA"):
             v = merged.get(f"LOOP_MODEL_{name}", "").strip()
             if v:
                 models[name] = v
