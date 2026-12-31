@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests -v
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -213,6 +214,7 @@ def make_temp_repo(home: Path) -> Path:
     repo.mkdir(parents=True)
     git(repo, "init", "-b", "development")
     git(repo, "config", "user.name", "Tester")
+    git(repo, "config", "commit.gpgsign", "false")
     git(repo, "config", "user.email", "tester@example.test")
     (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n")
     (repo / "README.md").write_text("seed\n")
@@ -794,6 +796,33 @@ class TestWorkflow(unittest.TestCase):
         self.assertTrue(any("couldn't get a passing fix" in r for r in replies), replies)
         # no fix was pushed
         self.assertEqual(wf.pushed, [])
+
+    def test_seed_commit_isolated_from_global_signing(self):
+        # With global commit.gpgsign=true, the temp repo's seed commit must
+        # still be created without relying on host GPG signing configuration.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp)
+        previous_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        try:
+            git(home, "config", "--global", "commit.gpgsign", "true")
+            git(home, "config", "--global", "user.name", "Global Tester")
+            git(home, "config", "--global", "user.email", "[EMAIL_4]")
+            repo = make_temp_repo(home)
+        finally:
+            if previous_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous_home
+        self.assertEqual(
+            subprocess.run(["git", "config", "commit.gpgsign"], cwd=repo,
+                           capture_output=True, text=True).stdout.strip(),
+            "false",
+        )
+        log = subprocess.run(["git", "log", "--oneline"], cwd=repo,
+                             capture_output=True, text=True).stdout
+        self.assertIn("seed", log)
 
 
 class TestMaintenancePrompts(unittest.TestCase):
