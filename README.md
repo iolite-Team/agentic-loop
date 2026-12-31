@@ -247,12 +247,14 @@ still needs a second identity under `approved` mode — that's the point.
 Keys come from the single gitignored `.env` (see `.env.example`).
 A provider joins the chain only if its key is present **and** its CLI
 is installed. Each run tries the next provider on quota/rate-limit/
-auth failure, marks it exhausted in `runtime/state.json` for
-`LOOP_PROVIDER_COOLDOWN_SECONDS`, and rotates. In `--daemon`, when
-**every** provider is exhausted it sleeps `LOOP_RETRY_AFTER_SECONDS`
-(default 1h), clears cooldowns, and retries — indefinitely, until
-killed. In `--once` (cron) it exits `2` and the next scheduled tick
-retries naturally.
+auth failure, marks it exhausted in `runtime/state.json` with a
+cooldown classified from the error (retry delay/TPM in minutes,
+daily/free-tier limits for 6h, otherwise `LOOP_PROVIDER_COOLDOWN_SECONDS`),
+and rotates. In `--daemon`, when
+**every** provider is exhausted it sleeps until the earliest provider
+cooldown expires (capped by `LOOP_RETRY_AFTER_SECONDS`, default 1h),
+keeps cooldowns, and retries — indefinitely, until killed. In `--once`
+(cron) it exits `2` and the next scheduled tick retries naturally.
 
 Default chain (`LOOP_PROVIDER_ORDER` overrides):
 
@@ -264,7 +266,7 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 | `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ⚠️ free-tier TPM (transient, auto-cools) |
 | `kilo-google` | kilo | `GEMINI_API_KEY` → `GOOGLE_GENERATIVE_AI_API_KEY` | `google/gemini-3.5-flash-lite` (kilo built-in) | ✅ working |
 | `kilo-gateway` | kilo | — (needs `kilo auth login`) | `kilo/~recursive/flint-latest:free` | ✅ working on `:free` only ($0 balance) |
-| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ daily free limit (resets daily) |
+| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `flint-v1.1-free` (override via `LOOP_MODEL_OPENCODE`) | ✅ current agent model |
 | `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ⚠️ 8k TPM: text activities only, never coding |
 | `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
 

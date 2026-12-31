@@ -23,7 +23,7 @@ from .config import Settings
 EXHAUSTION_RE = re.compile(
     r"rate.?limit|too many requests|\b429\b|quota|insufficient (credit|balance|funds|tokens?)|"
     r"exceeded your current quota|billing|payment required|\b402\b|free (usage )?limit|"
-    r"usage limit|limit exceeded|tokens? exhausted|no credits?|out of (credits|tokens|quota)|"
+    r"free[- ]tier|usage limit|limit exceeded|tokens? exhausted|no credits?|out of (credits|tokens|quota)|"
     r"tokens per minute|\btpm\b|usage_limit|payment required|credits required|add credits",
     re.IGNORECASE,
 )
@@ -52,7 +52,8 @@ _TRANSIENT_RE = re.compile(
     r"tokens per minute|\btpm\b|rate.?limit|\b429\b|resource.{0,25}exhausted|temporar",
     re.IGNORECASE)
 _DAILY_RE = re.compile(
-    r"\bdaily\b|per day|\b24 ?hours?\b|resets? (at|in|tomorrow)|free usage limit reached",
+    r"\bdaily\b|per day|\b24 ?hours?\b|resets? (at|in|tomorrow)|free usage limit reached|"
+    r"free[- ]tier",
     re.IGNORECASE)
 
 
@@ -69,12 +70,13 @@ def classify_provider_cooldown(text: str, default: int = 3600) -> int:
         return max(60, min(int(m.group(1)) * 3, 1800))
     m = _RETRY_IN_RE.search(text)
     if m:
-        secs = int(m.group(1)) * {"second": 1, "minute": 60, "hour": 3600}[m.group(2).lower()]
+        secs = int(m.group(1)) * {"second": 1, "s": 1, "minute": 60, "hour": 3600}[
+            m.group(2).lower()]
         return max(60, min(secs * 2, 3600))
     if _DAILY_RE.search(text):
-        return max(default, 6 * 3600)
+        return 6 * 3600
     if _TRANSIENT_RE.search(text):
-        return min(default, 300)
+        return 300
     return default
 
 

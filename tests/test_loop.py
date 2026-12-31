@@ -600,6 +600,35 @@ class TestProviderRotation(unittest.TestCase):
                 with self.assertRaises(workflow_mod.AllProvidersExhausted):
                     wf._run_agent("prompt", home)
 
+    def test_cooldown_survives_restart(self):
+        # A daemon restart reloads persisted cooldowns: the exhausted
+        # provider is skipped until its cooldown expires.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "org"
+            home.mkdir()
+            settings = Settings(repo_root=Path(td), env={}, home=home, operator="loop-bot",
+                                activity_routes={"coding": [("p1", "")]})
+            state = State(Path(td) / "state.json")
+            wf = Workflow(settings, FakeGitHub(), [self._provider("p1")],
+                          state, log=lambda *a: None)
+
+            def fake_run(provider, prompt, cwd, env, timeout):
+                return AgentResult(False, "p1", 1, "exhausted",
+                                    'google.rpc.RetryInfo "retryDelay": "58s"')
+
+            with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
+                with self.assertRaises(workflow_mod.AllProvidersExhausted):
+                    wf._run_agent("prompt", home)
+            # Restart: a new Workflow over the persisted state.
+            state2 = State(Path(td) / "state.json")
+            wf2 = Workflow(settings, FakeGitHub(), [self._provider("p1")],
+                           state2, log=lambda *a: None)
+            self.assertFalse(state2.provider_available("p1"))
+            with mock.patch.object(workflow_mod, "run_provider") as rp:
+                with self.assertRaises(workflow_mod.AllProvidersExhausted):
+                    wf2._run_agent("prompt", home)
+            rp.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Workflow integration tests (temp git repo, fake GitHub + agent)
@@ -1609,16 +1638,25 @@ class TestSmartCooldowns(unittest.TestCase):
     def test_classify_try_again(self):
         self.assertEqual(
             classify_provider_cooldown("please try again in 2 minutes", 3600), 240)
+        self.assertEqual(
+            classify_provider_cooldown("please try again in 58s", 3600), 116)
 
     def test_classify_tpm(self):
         self.assertEqual(
             classify_provider_cooldown("Request too large ... tokens per minute (TPM): Limit 8000",
                                        3600), 300)
+        self.assertEqual(
+            classify_provider_cooldown("429 Too Many Requests: rate limit exceeded", 3600),
+            300)
 
     def test_classify_daily(self):
         self.assertEqual(
             classify_provider_cooldown("Error: Free usage limit reached (daily)", 3600),
             6 * 3600)
+        self.assertEqual(
+            classify_provider_cooldown("free-tier limit exceeded", 3600),
+            6 * 3600)
+        self.assertEqual(classify_failure("free-tier limit exceeded"), "exhausted")
 
     def test_classify_unknown_keeps_default(self):
         self.assertEqual(classify_provider_cooldown("quota exceeded", 3600), 3600)
