@@ -237,6 +237,11 @@ class Settings:
     # When false (default), _pick_issue does not skip issues for bookkeeping
     # reasons (already attempted this cycle, in a failure/deferral cooldown).
     allow_issue_skip: bool = False
+    # Issue #68: per-agent worktree allocation. When an allocation path is
+    # configured, each agent run gets its own worktree + branch; otherwise
+    # the shared checkout is used (single-issue cycles unchanged).
+    worktree_allocation: bool = True
+    worktree_allocations: Path | None = None
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -340,6 +345,7 @@ class Settings:
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
             allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
+            worktree_allocation=_bool(merged, "LOOP_WORKTREE_ALLOCATION", True),
             messages_file=messages_file,
             messages=messages,
         )

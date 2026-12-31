@@ -226,5 +226,45 @@ class TestWorktreeAlloc(unittest.TestCase):
         self.assertIn("does not match registry", str(ctx.exception))
 
 
+class TestBackendIntegration(unittest.TestCase):
+    """Issue #68: the workflow's allocation helpers integrate with the registry."""
+
+    def _make_workflow(self, tmp: Path):
+        import subprocess
+        from agentic_loop.config import Settings
+        from agentic_loop.state import State
+        from agentic_loop.workflow import Workflow
+
+        repo = make_repo(tmp, "myrepo")
+        loop_repo = tmp / "home" / "myrepo"
+        loop_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", str(repo), str(loop_repo)],
+                       check=True, capture_output=True)
+        alloc_path = tmp / "worktree_allocations.json"
+        settings = Settings(repo_root=tmp, env={}, home=tmp / "home",
+                           operator="loop-bot", worktree_allocation=True,
+                           worktree_allocations=alloc_path)
+        state = State(tmp / "state.json")
+        wf = Workflow(settings, None, [], state,
+                      agent_runner=lambda prompt, cwd: None,
+                      log=lambda *a: None)
+        return wf
+
+    def test_allocate_and_release_through_workflow(self):
+        import shutil
+        import tempfile
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        wf = self._make_workflow(tmp)
+        alloc_path = wf._allocate_worktree("myrepo", "agent-a", "myrepo#1", "main")
+        self.assertIsNotNone(alloc_path)
+        self.assertTrue(alloc_path.is_dir())
+        self.assertTrue(wf._alloc_path.exists())
+        wf._release_worktree(alloc_path)
+        self.assertFalse(alloc_path.exists())
+        reg = AllocationRegistry.load(wf._alloc_path)
+        self.assertTrue(any(a.state == RELEASED for a in reg.allocations.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

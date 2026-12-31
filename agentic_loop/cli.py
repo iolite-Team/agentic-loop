@@ -13,6 +13,7 @@ USAGE = """usage: aloop <command>
 
 commands:
   info    report loop status (read-only)
+  agents  list per-agent worktree allocations (read-only)
   version print the installed version
   help    this help
 """
@@ -27,6 +28,26 @@ def main(argv: list[str] | None = None, repo_root=None, env=None) -> int:
     if cmd in ("version", "--version", "-v"):
         from . import __version__
         print(__version__)
+        return 0
+    if cmd in ("agents", "worktrees"):
+        from .config import Settings
+        from .worktree_alloc import AllocationRegistry
+        if repo_root is None:
+            repo_root = Path(__file__).resolve().parent.parent
+        settings = (Settings(repo_root=Path(repo_root), env=env)
+                    if env is not None else Settings.from_env(Path(repo_root)))
+        alloc_path = getattr(settings, "worktree_allocations", None) or (
+            settings.repo_root / "runtime" / "worktree_allocations.json")
+        if not alloc_path.exists():
+            print("no worktree allocations found")
+            return 0
+        reg = AllocationRegistry.load(alloc_path)
+        active = [a for a in reg.allocations.values() if a.state == "active"]
+        if not active:
+            print("no active agent worktrees")
+            return 0
+        for a in sorted(active, key=lambda x: (x.repo, x.task_key)):
+            print(f"{a.agent_id}\t{a.task_key}\t{a.branch}\t{a.worktree_path}\t{a.repo}")
         return 0
     if cmd in ("info", "status"):
         from .config import Settings
