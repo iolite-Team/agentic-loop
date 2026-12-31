@@ -748,6 +748,46 @@ class TestWorkflow(unittest.TestCase):
         self.assertFalse(any("no changes" in c for c in comments), comments)
         self.assertTrue(any("moving on" in a for a in result["actions"]))
 
+    def test_force_retry_after_no_changes_produces_output(self):
+        # First agent reply changes nothing; the loop force-reprompts with
+        # an escalating "write files now" prompt and the run then works.
+        wf, gh, _repo, _s = self._setup()
+        calls = []
+
+        def seq_agent(prompt, cwd):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="", text="plan only, no edits")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = seq_agent
+        wf.run_cycle()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(any("FORCE RETRY" in c for c in calls[1:]), calls)
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertTrue(rec.get("pr_opened"), rec)
+
+    def test_force_retry_after_defer_produces_output(self):
+        # A DEFER-only first reply is not accepted when nothing changed:
+        # force-retry first, honour DEFER only after retries are exhausted.
+        wf, gh, _repo, _s = self._setup()
+        calls = []
+
+        def seq_agent(prompt, cwd):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="",
+                                       text="Cannot do this.\nDEFER: 24h — needs hardware")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = seq_agent
+        wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertTrue(rec.get("pr_opened"), rec)
+        self.assertFalse(rec.get("deferred_until", ""), rec)
+
     def test_no_changes_auto_defers_after_max_failures(self):
         wf, gh, _repo, _s = self._setup()
         repo = "iolite-Team/testrepo"
@@ -2920,6 +2960,27 @@ class TestNextWorkQueue(unittest.TestCase):
         result = wf.run_cycle(dry_run=True)
         self.assertTrue(any("next-work" in a for a in result["actions"]), result["actions"])
         self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
+
+    def test_failed_queued_issue_stays_queued_then_gives_up(self):
+        # No output -> item stays queued across cycles (one attempt per
+        # cycle), and is dropped only after NEXT_WORK_MAX_ATTEMPTS tries.
+        wf, gh, _repo = self._setup(auto_defer=False, max_attempts_per_cycle=1,
+                                     force_retries=0)
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued stubborn")]
+        wf.agent_runner = lambda prompt, cwd: SimpleNamespace(
+            ok=True, provider_name="p", classification=None, returncode=0,
+            output_tail="", text="nothing")
+        ref = f"{repo}#10"
+        wf.state.set_next_work([ref])
+        wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [ref])
+        wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [ref])
+        result = wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [])
+        self.assertTrue(any("giving up" in a for a in result["actions"]),
+                        result["actions"])
 
     def test_exhausted_providers_keep_queue(self):
         from agentic_loop.workflow import AllProvidersExhausted

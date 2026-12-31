@@ -195,6 +195,7 @@ class Settings:
     merge_mode: str = "approved"  # approved | admin-bypass
     max_issues_per_cycle: int = 1
     max_repair_attempts: int = 2
+    force_retries: int = 2  # in-process re-prompts when an agent run changes nothing / only defers
     agent_timeout_seconds: int = 1800
     test_timeout_seconds: int = 600
     retry_after_seconds: int = 3600  # wait before retrying exhausted providers
@@ -305,6 +306,7 @@ class Settings:
             merge_mode=merge_mode,
             max_issues_per_cycle=max(1, _int(merged, "LOOP_MAX_ISSUES_PER_CYCLE", 1)),
             max_repair_attempts=max(0, _int(merged, "LOOP_MAX_REPAIR_ATTEMPTS", 2)),
+            force_retries=max(0, _int(merged, "LOOP_FORCE_RETRIES", 2)),
             agent_timeout_seconds=max(60, _int(merged, "LOOP_AGENT_TIMEOUT_SECONDS", 1800)),
             test_timeout_seconds=max(30, _int(merged, "LOOP_TEST_TIMEOUT_SECONDS", 600)),
             retry_after_seconds=max(60, _int(merged, "LOOP_RETRY_AFTER_SECONDS", 3600)),

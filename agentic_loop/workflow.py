@@ -37,6 +37,9 @@ from .state import State
 from .targeting import Selection, TargetError, build_selection
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
+# Queued next-work items are retried until they produce output (a PR),
+# up to this many attempts across cycles, then dropped with a logged reason.
+NEXT_WORK_MAX_ATTEMPTS = 3
 
 
 class WorkflowError(RuntimeError):
@@ -710,9 +713,11 @@ class Workflow:
             attempted: set[str] = set()
             # Operator next-work queue (--next-work) takes precedence over
             # priority picking. Each queued issue is safety-checked with
-            # the same gates as a forced target, processed at most once,
-            # then dequeued. Provider exhaustion propagates before the
-            # dequeue, so the item stays queued for the next cycle.
+            # the same gates as a forced target and processed once per
+            # cycle; it leaves the queue only when it produces output
+            # (kind == "worked"), after NEXT_WORK_MAX_ATTEMPTS without
+            # output, or when closed/ineligible. Provider exhaustion
+            # propagates before any dequeue, so the item stays queued.
             if dry_run and self.state.next_work():
                 actions.append(f"[dry-run] next-work queue: "
                                f"{', '.join(self.state.next_work())} (would be worked first)")
@@ -734,12 +739,16 @@ class Workflow:
                 located = self._find_open_issue([qname], number)
                 if located is None:
                     self.state.pop_next_work()
+                    self.state.data.get("next_work_attempts", {}).pop(ref, None)
+                    self.state.save()
                     actions.append(f"next-work {ref}: no longer open — dropped from queue")
                     continue
                 full, name, issue = located
                 elig = self._evaluate_target(full, issue, me, now)
                 if elig.blockers:
                     self.state.pop_next_work()
+                    self.state.data.get("next_work_attempts", {}).pop(ref, None)
+                    self.state.save()
                     actions.append(f"next-work {ref}: NOT eligible "
                                    f"({'; '.join(elig.blockers)}) — dropped from queue")
                     continue
@@ -752,7 +761,28 @@ class Workflow:
                     raise  # stays queued; retried when providers recover
                 except Exception as e:
                     act, kind = f"{key}: processing failed: {e}", "failed"
-                self.state.pop_next_work()
+                if kind == "worked":
+                    # Output produced (PR opened/merged) — dequeue for good.
+                    self.state.data.get("next_work_attempts", {}).pop(ref, None)
+                    self.state.pop_next_work()
+                else:
+                    # No output: stay queued and retry next cycle (one
+                    # queued attempt per cycle), up to the attempt bound.
+                    attempts_map = self.state.data.setdefault("next_work_attempts", {})
+                    attempts_map[ref] = int(attempts_map.get(ref, 0)) + 1
+                    made = attempts_map[ref]
+                    if made >= NEXT_WORK_MAX_ATTEMPTS:
+                        self.state.pop_next_work()
+                        attempts_map.pop(ref, None)
+                        self.state.save()
+                        actions.append(
+                            f"next-work {ref}: giving up after {made} attempts "
+                            "without output — dropped from queue")
+                    else:
+                        self.state.save()
+                        actions.append(
+                            f"next-work {ref}: no output yet "
+                            f"(attempt {made}/{NEXT_WORK_MAX_ATTEMPTS}) — stays queued")
                 if act:
                     actions.append(f"next-work {ref}: {act}")
                 if kind == "failed":
@@ -760,6 +790,7 @@ class Workflow:
                     self.state.record_issue(key, failed_until=retry_at.isoformat())
                 elif kind == "worked":
                     worked += 1
+                break  # one queued attempt per cycle; retry next cycle
             while attempts < self.s.max_attempts_per_cycle:
                 picked = None
                 for name in names:
@@ -1711,6 +1742,38 @@ class Workflow:
                 f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
                 comment=("🤖 Agent run failed — details are in the loop log. "
                          "I removed myself; a later cycle may retry."))
+
+        # Force output: a run that changes nothing — including one that
+        # only REFUSES/DEFERs — is not accepted. Re-prompt in-process with
+        # escalating pressure (bounded by LOOP_FORCE_RETRIES) before the
+        # defer/no-changes paths below get their say.
+        for force_attempt in range(self.s.force_retries):
+            if outcome["changed"]:
+                break
+            was_defer = bool(extract_agent_defer(outcome.get("agent_text", "")))
+            self.log(f"{key}: agent produced no changes"
+                     f"{' (DEFER)' if was_defer else ''} — force retry "
+                     f"{force_attempt + 1}/{self.s.force_retries}")
+            force_prompt = prompt + (
+                f"\n\n## FORCE RETRY {force_attempt + 1}/{self.s.force_retries} "
+                "— previous attempt produced NO file changes. "
+                "No file changes = failure. Do not refuse, do not DEFER, "
+                "do not ask for more detail, and do not reply with a plan "
+                "only. You MUST create or modify files in this run. If "
+                "the full scope is too large, implement a working "
+                "subset/skeleton with tests NOW and list assumptions in "
+                "your final summary. Write code first, run the tests, "
+                "iterate until green.")
+            outcome = self._agent_and_test(
+                cwd, force_prompt,
+                {"repo": repo, "issue": issue, "branch": branch},
+                activity="coding")
+            if not outcome["agent_ok"]:
+                return self._register_failure(
+                    key, repo, n, issue, me,
+                    f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
+                    comment=("🤖 Agent run failed — details are in the loop log. "
+                             "I removed myself; a later cycle may retry."))
 
         # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
         agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
