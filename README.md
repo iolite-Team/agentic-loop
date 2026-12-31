@@ -98,11 +98,13 @@ The loop drives two agent CLIs plus GitHub; set them up once per machine:
 | `gh` | https://cli.github.com/ | `gh auth login` as an org member; then `gh auth refresh -s repo,read:org,workflow,admin:org` (org/repo settings + Actions need `admin:org`) |
 | opencode | `curl -fsSL https://opencode.ai/install \| bash` (or `npm i -g opencode-ai`) | **no login needed** — reads provider keys from `.env`/environment |
 | kilo | `npm i -g @kilocode/cli` | `kilo auth login` for gateway models (paid models need credits; the `:free` model works on $0). Built-in `google/…` uses `GOOGLE_GENERATIVE_AI_API_KEY` from `.env` |
+| ollama | https://ollama.com (or `curl -fsSL https://ollama.com/install \| sh`) | `ollama serve` + `ollama pull llama3.2` (or any model). No API key — free and local. Set `OLLAMA_BASE_URL` in `.env` only if not `http://localhost:11434`. |
 
 Provider keys all live in the one `.env` (see [`.env.example`](.env.example)):
 `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`,
 `buildNvidia` (NVIDIA NIM key), `crowllm` (CrowLLM gateway key — free-tier
-keys get the `:free` model shelf automatically). Verify everything with:
+keys get the `:free` model shelf automatically). Ollama needs no key — just
+run `ollama serve` locally. Verify everything with:
 
 ```sh
 python3 loop.py --doctor   # lists the resolved chain per activity, flags dead keys
@@ -115,12 +117,59 @@ python3 loop.py --doctor                  # env, CLIs, keys, org access
 python3 loop.py --dry-run                 # plan a cycle, change nothing
 python3 loop.py --once                    # one cycle (cron/timer mode)
 python3 loop.py --daemon                  # continuous until Ctrl-C
-python3 loop.py --once --repo iolite --issue 42   # force one issue
+python3 loop.py --once --repo iolite --issue 42   # focus one issue
 make test                                 # offline unit/integration tests
 ```
 
 Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
 `runtime/state.json` (provider cooldowns, PR comment cursors, issue records).
+
+### Targeting a specific repo or issue
+
+By default the loop scans **every** repo in `LOOP_ORG` and picks by
+priority. `--repo` and `--issue` narrow that for recovery or focused work:
+
+```sh
+# repository: bare name or owner/repo (a GitHub repo URL also works)
+python3 loop.py --once --repo iolite
+python3 loop.py --once --repo iolite-Team/iolite
+
+# issue: number, owner/repo#N, or a full issue URL
+python3 loop.py --once --repo iolite --issue 42
+python3 loop.py --once --issue iolite-Team/agentic-loop#9
+python3 loop.py --once --issue https://github.com/iolite-Team/agentic-loop/issues/9
+
+# inspect the resolved target + every eligibility check, change nothing
+python3 loop.py --dry-run --issue iolite-Team/agentic-loop#9
+```
+
+**Precedence (unambiguous):**
+
+1. An explicit `OWNER/REPO` inside `--issue` (URL or `OWNER/REPO#N`) pins
+   both repository and issue. If `--repo` is also given and names a
+   *different* repository, the run aborts as a conflicting target.
+2. A bare issue number (`--issue 42`) uses `--repo` when supplied; without
+   `--repo` the number is searched across all org repos. A unique match
+   pins that repo for the cycle; if the same number is open in several
+   repos the target is rejected as ambiguous (re-run with `--repo` or a
+   full `OWNER/REPO#N` / URL).
+3. `--repo` alone restricts the whole cycle (PR feedback, defer commands,
+   issue picking, housekeeping) to that repository; without `--issue` the
+   normal priority/eligibility selection runs inside it.
+4. `--repo` accepts a bare name or `OWNER/REPO`; the owner must equal
+   `LOOP_ORG` (default `iolite-Team`).
+
+**Safety is not bypassed.** A forced issue still passes the same gates as
+priority selection: foreign/active assignees and `agent:working`,
+`agent:needs-info` (unless the author replied), deferral (state or the
+`agent:deferred` label), existing open/merged PRs (merge state), and the
+sufficiency score (thin issues still get the detail-request flow instead
+of an agent run). `--dry-run` prints the resolved target and one line per
+check with the reason it is or isn't eligible. Malformed selectors,
+unknown repos/issues, cross-org owners, and conflicting `--repo`/`--issue`
+values fail **before any sync or GitHub mutation** (exit code 2). Pull-request
+URLs are not accepted as issue targets — PR feedback is handled by the
+normal PR flow.
 
 ## What a cycle does
 
@@ -135,6 +184,16 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    then oldest. Skips `agent:needs-info`, other people's in-progress
    (`agent:working`) or human-assigned issues — **unless untouched for
    `LOOP_STALE_ASSIGNEE_DAYS` (default 7)**, then the loop may take over.
+   The ranking can be tuned without touching the base safety rules via
+   `LOOP_LABEL_PREFERRED` (ordered labels whose issues sort ahead) and
+   `LOOP_LABEL_LEAST_PREFERRED` (labels that make an issue ineligible); the
+   critical/high/medium/low priority order is preserved unless a preferred
+   label overrides it.
+   By default (`LOOP_ALLOW_ISSUE_SKIP=false`) the loop does **not** skip an
+   issue for bookkeeping reasons — already attempted this cycle, in a
+   failure/deferral cooldown, or with a PR already open: it works on an
+   issue until it is done. Set `LOOP_ALLOW_ISSUE_SKIP=true` to restore the
+   skip behavior.
    **If the picked issue can't be done right now** (agent failure, no
    changes, deferred), the loop records why and **moves on to the next
    issue in the same cycle** — up to `LOOP_MAX_ATTEMPTS_PER_CYCLE` (5)
@@ -146,11 +205,16 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    Only then: earliest open milestone (or a new patch-bumped `vX.Y.Z`),
    `agent:working` label, priority labels ensured
    (`priority: critical/high/medium/low`, created on demand).
-5. **Sufficiency check** — scores the issue (detail length, acceptance
-   checklist, context/links, placeholders). Too thin → comments
-   `@<author>` with exactly what's missing, labels `agent:needs-info`,
-   unassigns itself, moves on. When the author fixes the issue and
-   comments, a later cycle re-checks and proceeds.
+5. **Attempt everything** — by default there is NO pre-gate
+   (`LOOP_MIN_ISSUE_SCORE=0`): the agent attempts every issue and
+   resolves ambiguity with documented assumptions instead of asking the
+   operator for more detail. The prompt forbids "asking for detail"
+   (nobody can answer) and treats `DEFER:` as a last resort for
+   environment-impossible work only. An agent that cannot make progress
+   is retried silently (cooldown + failure count) and auto-defers after
+   `LOOP_MAX_AGENT_FAILURES` — it does not ping you. Setting
+   `LOOP_MIN_ISSUE_SCORE` above 0 re-enables a detail pre-gate that
+   pings `@author` with exactly what's missing.
 6. **Code** — creates `<type>/<id>-<slug>` off `development` and runs an
    agent CLI headless with a prompt built from the issue + CONTRIBUTING
    rules. The prompt mandates: tests written/updated with the code, run
@@ -187,6 +251,24 @@ Deferred issues get the `agent:deferred` label, are skipped by issue
 selection until the time passes (then resume automatically), and every
 defer/undefer is confirmed with a comment (templates in
 [`messages.ini`](messages.ini) `[defer]`).
+
+### Handing off work between agents (`/handoff`)
+
+Agents can ask another agent, an issue, a PR, or the loop operator for help
+without the request ever being lost:
+
+- `/handoff @alice help with the parser spec` — hand off to a named agent.
+- `/handoff #17 need the spec` — link to an issue/PR in the same repo.
+- `/handoff iolite-core#42 review this` — link to an issue/PR in another repo.
+- `/handoff operator approve the design` — hand off to the loop operator.
+
+The loop posts a status comment on the source issue/PR (who was asked, what
+is needed, current status), notifies the target where they will see it, and
+retries the notification every cycle until it is answered, cancelled, or
+timed out — provider exhaustion never drops a handoff. Replies come back
+with `/handoff-reply <id> <text>` and are posted on the source thread;
+/handoff-cancel `<id>` cancels a queued request. State tracking prevents
+duplicate notifications.
 
 ### Idle housekeeping
 
@@ -238,6 +320,7 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 
 | Provider | CLI | Key in `.env` | Model (override via `LOOP_MODEL_*`) | Health 2026-12-30 |
 | --- | --- | --- | --- | --- |
+| `opencode-ollama` | opencode | — (no key) | `ollama/llama3.2` (override via `LOOP_MODEL_OLLAMA`) | ✅ free & local (no key); fails over if Ollama isn't running |
 | `opencode-crowllm` | opencode | `crowllm` | auto-resolved **`:free`** catalogue model (Nemotron-3.5-Super-VL) | ✅ working (free-tier key; paid models rejected) |
 | `opencode-nvidia` | opencode | `buildNvidia` → `NVIDIA_API_KEY` | `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` | ⚠️ free endpoints, rate-limited (auto-cools) |
 | `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ⚠️ free-tier TPM (transient, auto-cools) |
@@ -246,6 +329,99 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 | `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/muse-ember-1.1-free` | ⏳ daily free limit (resets daily) |
 | `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ⚠️ 8k TPM: text activities only, never coding |
 | `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
+| `opencode-cerebras` | opencode | `CEREBRAS_API_KEY` | `cerebras/qwen-3-32b` (override via `LOOP_MODEL_CEREBRAS`) | free tier |
+| `opencode-sambanova` | opencode | `SAMBANOVA_API_KEY` | `sambanova/DeepSeek-V3.1` (override via `LOOP_MODEL_SAMBANOVA`) | free tier |
+| `opencode-together` | opencode | `TOGETHER_API_KEY` | `together/Qwen2.5-Coder-32B-Instruct` (override via `LOOP_MODEL_TOGETHER`) | free credits |
+| `opencode-huggingface` | opencode | `HF_TOKEN` | `hf/Qwen2.5-Coder-32B-Instruct` (override via `LOOP_MODEL_HUGGINGFACE`) | free tier (router) |
+| `opencode-mistral` | opencode | `MISTRAL_API_KEY` | `mistral/codestral-latest` (override via `LOOP_MODEL_MISTRAL`) | free experiment tier |
+| `opencode-deepseek` | opencode | `DEEPSEEK_API_KEY` | `deepseek/deepseek-flash` (override via `LOOP_MODEL_DEEPSEEK`) | cheap (paid) |
+| `opencode-fireworks` | opencode | `FIREWORKS_API_KEY` | `fireworks/deepseek-v3p1` (override via `LOOP_MODEL_FIREWORKS`) | free trial credits |
+| `opencode-githubmodels` | opencode | `GITHUB_MODELS_TOKEN` | `ghmodels/gpt-4o-mini` (override via `LOOP_MODEL_GITHUB_MODELS`) | free tier (PAT models perm.) |
+| `opencode-siliconflow` | opencode | `SILICONFLOW_API_KEY` | `siliconflow/Qwen3-Coder-30B-A3B-Instruct` (override via `LOOP_MODEL_SILICONFLOW`) | free credits + free-tier models |
+| `opencode-novita` | opencode | `NOVITA_API_KEY` | `novita/deepseek-v4.1-flash` (override via `LOOP_MODEL_NOVITA`) | pay-go credits |
+| `opencode-chutes` | opencode | `CHUTES_API_KEY` | `chutes/Kimi-K2.7-Code` (override via `LOOP_MODEL_CHUTES`) | prepaid credits |
+| `opencode-hyperbolic` | opencode | `HYPERBOLIC_API_KEY` | `hyperbolic/deepseek-v4.1-flash` (override via `LOOP_MODEL_HYPERBOLIC`) | funded account (personal min. $5) |
+
+
+### Getting provider keys (and finding models)
+
+Keys live **only** in your local `.env` (gitignored, mode `0600`) — never
+commit them. A provider whose key is blank is skipped entirely. Model ids
+change often: copy the exact id from each provider's model catalogue
+(linked below) and override with `LOOP_MODEL_<KEY>` (see `.env.example`)
+if a default stops working. Free tiers are rate-limited by design — the
+loop's provider rotation/cooldowns handle that automatically.
+
+**Free tier / no card required**
+
+- **Ollama** (local, no key): install from <https://ollama.com/download>,
+  then e.g. `ollama pull qwen2.5-coder:32b` (or keep the `llama3.2`
+  default). Models: <https://ollama.com/library>.
+- **`kilo-gateway`** (no `.env` key): run `kilo auth login`; on a $0
+  balance only the `:free` model works.
+- **Groq** (`GROQ_API_KEY`): <https://console.groq.com/keys> — free tier,
+  but ~8k TPM fits text replies only, not coding prompts.
+- **Google AI Studio** (`GEMINI_API_KEY`): <https://aistudio.google.com/apikey>
+  — free tier with rate limits (the default `*.flash-lite` model has been
+  flaky; pick a live id from the AI Studio model list).
+- **NVIDIA NIM** (`buildNvidia`): <https://build.nvidia.com> → sign in →
+  open a model page → **Get API Key** (free credits for hosted NIM APIs).
+- **Cerebras** (`CEREBRAS_API_KEY`): <https://cloud.cerebras.ai> → API Keys
+  — free-tier API access with rate limits.
+- **SambaNova** (`SAMBANOVA_API_KEY`): <https://cloud.sambanova.ai> → API
+  Keys — free tier available.
+- **Mistral** (`MISTRAL_API_KEY`): <https://console.mistral.ai/api-keys> —
+  the Experiment plan is free (rate-limited; `codestral-latest` is the
+  coding model).
+- **OpenRouter** (`OPENROUTER_API_KEY`): <https://openrouter.ai/keys> —
+  the key is free; pay only for paid models, or use a `:free` model id
+  (e.g. the `openrouter/free` router) from <https://openrouter.ai/models>.
+- **GitHub Models** (`GITHUB_MODELS_TOKEN`): create a fine-grained PAT
+  with the **Models** read permission at
+  <https://github.com/settings/tokens> (free tier on personal accounts);
+  catalogue: <https://github.com/marketplace/models>.
+- **Hugging Face** (`HF_TOKEN`): <https://huggingface.co/settings/tokens>
+  → create a fine-grained token with the **Make calls to Inference
+  Providers** permission. Pay-as-you-go via one token for many providers;
+  PRO/Team plans include monthly credits. Models:
+  <https://huggingface.co/models?inference_provider=all>.
+
+**Free credits / trial, then pay-as-you-go**
+
+- **Together AI** (`TOGETHER_API_KEY`): <https://api.together.ai/settings/api-keys>
+  — signup credits vary; then prepaid.
+- **Fireworks AI** (`FIREWORKS_API_KEY`): <https://app.fireworks.ai> →
+  API Keys — trial credits on signup.
+- **SiliconFlow** (`SILICONFLOW_API_KEY`): <https://cloud.siliconflow.com/account/ak>
+  — free credits for new accounts and several free-tier models on
+  <https://cloud.siliconflow.com/models> (global `.com` site; the `.cn`
+  site uses separate keys).
+- **Novita AI** (`NOVITA_API_KEY`): <https://novita.ai/settings/key-management>
+  — check credit at <https://novita.ai/billing>; catalogue:
+  <https://novita.ai/models>.
+- **Chutes** (`CHUTES_API_KEY`): <https://chutes.ai/account/access> →
+  create a key with invocation permission, then add credits under
+  Billing. Live model list (public): <https://llm.chutes.ai/v1/models>.
+
+**Cheap pay-as-you-go (small deposit)**
+
+- **DeepSeek** (`DEEPSEEK_API_KEY`): <https://platform.deepseek.com> →
+  API Keys, then top up. Very cheap per-token pricing — see
+  <https://api-docs.deepseek.com/quick_start/pricing> (`deepseek-flash`
+  is the current default model name).
+- **Hyperbolic** (`HYPERBOLIC_API_KEY`): <https://app.hyperbolic.ai> →
+  Settings → API Keys (`sk_live_...` keys only). Personal accounts need
+  a funded balance (minimum $5). Models/prices:
+  <https://app.hyperbolic.ai/models>.
+
+**Existing account keys**
+
+- **OpenCode Zen** (`OPENCODE_API_KEY`): key from your OpenCode Zen
+  account at <https://opencode.ai/zen> (model overridable via
+  `LOOP_MODEL_OPENCODE`, e.g. a current `:free` model id).
+- **CrowLLM** (`crowllm`): key from your <https://crowllm.com> account
+  (stored under the literal env name `crowllm`).
+- **`kilo-google`** uses the same `GEMINI_API_KEY` as Google above.
 
 Known dead ends (verified, so the chain skips them fast): kilo gateway
 **paid** models need credits — only its `:free` model works on a $0
@@ -256,6 +432,9 @@ CrowLLM rejects paid models with "API key is not valid" on a free-tier
 key — the loop therefore resolves a `:free` model for it. Google
 retired `gemini-2.5-flash` for new users; groq retired
 `llama-3.3-70b-versatile` — the defaults above are the live ids.
+Ollama is local and free but only works if `ollama serve` is running
+and the model has been pulled — the provider fails over cleanly
+otherwise.
 
 Commands used (probed against `--help` at build time):
 
@@ -299,6 +478,13 @@ loop discards any), `issue_triage` (drafts the "needs more detail"
 ping; template fallback), `issue_creation` (drafts issues from rough
 notes — try it: `python3 loop.py --draft-issue "add a lexer" --repo iolite [--post]`).
 
+Reusable Copilot prompts are available under `.github/prompts/`:
+`find-possible-issues`, `triage-open-issues`, and `repository-cleanup`.
+They cover issue discovery, labeling and milestone triage for current open
+issues, and conservative repository cleanup. Use them in Copilot Chat with
+the repository as context; they do not bypass the loop's test, secret, or
+merge safeguards.
+
 Rules of the format: a line is a built provider name
 (`opencode-groq`, `kilo-openrouter`, …), optionally `= <model-id>` to
 override the model for that activity only, or an alias (`groq`,
@@ -319,13 +505,17 @@ Org/home: `LOOP_ORG=iolite-Team`, `LOOP_HOME` (default: parent of this
 repo), `LOOP_OPERATOR_GITHUB` (ping target; default your `gh` user).
 Throughput: `LOOP_MAX_ISSUES_PER_CYCLE=1` (PRs per cycle),
 `LOOP_MAX_ATTEMPTS_PER_CYCLE=5` (issue attempts incl. failures),
-`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown).
+`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown),
+`LOOP_ALLOW_ISSUE_SKIP=false` (don't skip issues in `_pick_issue`;
+set true to skip already-attempted/failed/deferred/open-PR issues).
 Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
 `LOOP_AGENT_TIMEOUT_SECONDS=1800`, `LOOP_TEST_TIMEOUT_SECONDS=600`,
 `LOOP_RETRY_AFTER_SECONDS=3600`, `LOOP_POLL_SECONDS=300`,
 `LOOP_PROVIDER_COOLDOWN_SECONDS=3600`, `LOOP_REQUIRE_TESTS=true`,
 `LOOP_MIN_ISSUE_SCORE=4`, `LOOP_PROVIDER_ORDER=…`,
 `LOOP_MERGE_MODE=approved`, `LOOP_CRON_INTERVAL_MINUTES=15`.
+Issue routing: `LOOP_LABEL_PREFERRED` and `LOOP_LABEL_LEAST_PREFERRED`
+(comma-separated labels; see `.env.example`).
 Full annotated list: [`.env.example`](.env.example).
 
 ## Scheduling & running persistently
@@ -353,6 +543,50 @@ Alternatives:
 - **manual**: `python3 loop.py --daemon` (dies with the terminal/session).
 
 Templates live in [`deploy/`](deploy/); `install.sh` renders real paths.
+
+## Supported platforms
+
+The loop targets Linux, macOS and Windows. The table shows what is
+supported on each OS and how `install.sh` / scheduling behave.
+
+| Area | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Install script (`./install.sh`) | apt / brew deps | brew deps | winget deps (manual fallback) |
+| Python / git / gh | package manager | brew | winget / python.org / git-scm |
+| Default schedule | cron (flock-guarded) | launchd LaunchAgent | Task Scheduler |
+| Alternative schedule | systemd user timer/daemon | cron (if `crontab` present) | none / manual |
+| File locking | `flock -n` (util-linux) | `flock -n` (brew util-linux) | none — task-scheduler serialises runs |
+| Line endings in generated files | LF | LF | CRLF |
+| Shell | bash | bash/zsh | Git Bash / PowerShell |
+
+### Prerequisites per OS
+
+- **Linux** — `python3 >= 3.9`, `git`, `gh`. `flock` (util-linux) for the cron
+  single-instance guard; `systemctl --user` for the systemd schedules.
+- **macOS** — `python3`, `git`, `gh` via Homebrew. `launchctl` for the
+  launchd schedule (default). `flock` is optional (`brew install util-linux`).
+- **Windows** — `python3` (python.org or `winget install Python.Python.3`),
+  `git` (git-scm.com or `winget install Git.Git`), `gh`
+  (https://cli.github.com/ or `winget install GitHub.cli`). Run `install.sh`
+  in Git Bash. The default schedule is Task Scheduler (`schtasks` + PowerShell);
+  Git Bash does not ship `flock`, so cron-style locking is not used on Windows.
+
+### Known unsupported behaviour (explicit, not silent)
+
+- Windows has no `flock` by default; `install.sh` warns and relies on the
+  Task Scheduler's "skip if a previous instance is still running" instead of
+  silently dropping the guard.
+- `install.sh --schedule systemd|systemd-daemon` requires `systemctl --user`
+  and is Linux-only; on macOS/Windows it errors with a clear message rather
+  than failing part-way through.
+- macOS `launchctl bootstrap` needs an Aqua user session (it fails headless or
+  in CI); `install.sh` warns and tells you to `launchctl load` the LaunchAgent
+  manually instead of silently succeeding.
+- Any OS other than Linux/macOS/Windows raises a clear error instead of
+  guessing at behaviour.
+
+The CI matrix (`.github/workflows/ci.yml`) runs the offline `make test` suite
+on ubuntu-latest, macos-latest and windows-latest on every push and PR.
 
 ## Safety rules baked in
 

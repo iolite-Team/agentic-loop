@@ -16,6 +16,9 @@ import re
 import shlex
 import subprocess
 import sys
+import time
+import tomllib
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,15 +26,44 @@ from . import prompts
 from .config import Settings
 from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
+from .handoff import (CANCELLED, DELIVERED, DONE, HandoffQueue, QUEUED,
+                      parse_handoff_cancel, parse_handoff_command, parse_handoff_reply)
 from .github import GitHub, sync_repos
-from .providers import Provider, extract_reply_text, providers_for_activity, run_provider
+from .providers import (
+    Provider, classify_provider_cooldown, extract_reply_text,
+    providers_for_activity, run_provider,
+)
 from .state import State
+from .targeting import Selection, TargetError, build_selection
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
 
 
 class WorkflowError(RuntimeError):
     pass
+
+
+@dataclass
+class Gate:
+    """One eligibility check for a manually targeted issue (#9)."""
+
+    name: str
+    ok: bool
+    detail: str
+    hard: bool = True  # hard gates block processing; soft gates only advise
+
+
+@dataclass
+class TargetEligibility:
+    gates: list[Gate] = field(default_factory=list)
+
+    @property
+    def blockers(self) -> list[str]:
+        return [f"{g.name} — {g.detail}" for g in self.gates if not g.ok and g.hard]
+
+    @property
+    def eligible(self) -> bool:
+        return not self.blockers
 
 
 class AllProvidersExhausted(RuntimeError):
@@ -135,10 +167,71 @@ def milestone_due_iso(today: date) -> str:
     return f"{(today + timedelta(days=14)).isoformat()}T23:59:59Z"
 
 
+# Directories skipped while scanning a repository for test / project files.
+_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", "env", ".env",
+    "node_modules", ".tox", ".mypy_cache", ".pytest_cache", "dist", "build", "target",
+})
+
+_PY_TEST_CONFIGS = ("pytest.ini", "pyproject.toml", "setup.cfg")
+_PY_TEST_PATTERNS = ("test_", "_test.py")
+
+
+def _iter_project_files(path: Path):
+    """Yield files under path, skipping VCS, cache and dependency directories."""
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        for name in files:
+            yield Path(root) / name
+
+
+def _has_pytest_config(path: Path) -> bool:
+    for name in _PY_TEST_CONFIGS:
+        cfg = path / name
+        if not cfg.exists():
+            continue
+        text = cfg.read_text(errors="replace")
+        if name == "pyproject.toml":
+            try:
+                data = tomllib.loads(text)
+            except Exception:
+                data = {}
+            if isinstance(data, dict) and "pytest" in data.get("tool", {}):
+                return True
+        elif name == "setup.cfg":
+            if "[tool:pytest]" in text:
+                return True
+        else:
+            # pytest.ini is always a pytest configuration file.
+            return True
+    return False
+
+
+def _has_python_test_files(path: Path) -> bool:
+    for f in _iter_project_files(path):
+        if f.suffix == ".py" and (f.name.startswith(_PY_TEST_PATTERNS[0])
+                                  or f.name.endswith(_PY_TEST_PATTERNS[1])):
+            return True
+    return False
+
+
+def _has_any_file(path: Path, suffixes: tuple[str, ...]) -> bool:
+    return any(f.suffix in suffixes for f in _iter_project_files(path))
+
+
 def discover_test_command(path: Path) -> list[str] | None:
+    # 1. Repository-provided command always wins over inferred tool defaults.
     makefile = path / "Makefile"
     if makefile.exists() and re.search(r"^test\s*:", makefile.read_text(errors="replace"), re.M):
         return ["make", "test"]
+
+    # 2. Python: pytest when configured or when pytest-discoverable tests exist
+    #    anywhere in the repo (not only under a top-level tests/ directory).
+    if _has_pytest_config(path) or _has_python_test_files(path):
+        return [sys.executable, "-m", "pytest", "-q"]
+
+    # 3. JavaScript: only when a test script is declared; pick the package
+    #    manager from the lockfile instead of assuming npm.
     pkg = path / "package.json"
     if pkg.exists():
         try:
@@ -146,16 +239,36 @@ def discover_test_command(path: Path) -> list[str] | None:
         except ValueError:
             scripts = {}
         if isinstance(scripts, dict) and scripts.get("test"):
+            if (path / "pnpm-lock.yaml").exists():
+                return ["pnpm", "test"]
+            if (path / "yarn.lock").exists():
+                return ["yarn", "test"]
             return ["npm", "test"]
+
+    # 4. Go / Rust.
     if (path / "go.mod").exists():
         return ["go", "test", "./..."]
     if (path / "Cargo.toml").exists():
         return ["cargo", "test"]
-    if any((path / n).exists() for n in ("pytest.ini", "pyproject.toml", "setup.cfg")) and \
-            (path / "tests").exists():
-        return [sys.executable, "-m", "pytest", "-q"]
+
+    # 5. JVM: Gradle or Maven when the relevant project files exist.
+    gradle_markers = ("build.gradle", "build.gradle.kts", "settings.gradle",
+                      "settings.gradle.kts", "gradlew", "gradlew.bat")
+    if any((path / n).exists() for n in gradle_markers):
+        if (path / "gradlew").exists():
+            return ["./gradlew", "test"]
+        return ["gradle", "test"]
+    if (path / "pom.xml").exists():
+        return ["mvn", "test"]
+
+    # 6. .NET when a project or solution file exists.
+    if _has_any_file(path, (".csproj", ".sln")):
+        return ["dotnet", "test"]
+
+    # 7. Python: unittest fallback for a top-level tests/ directory.
     if (path / "tests").is_dir():
         return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+
     if (path / "run_tests.sh").exists():
         return ["./run_tests.sh"]
     return None
@@ -303,6 +416,7 @@ class Workflow:
         self.gh = gh
         self.providers = providers
         self.state = state
+        self.queue = HandoffQueue(state)
         self.agent_runner = agent_runner  # callable(prompt, cwd) -> result w/ .ok/.provider_name
         self.test_runner = test_runner    # callable(cmd, cwd) -> (ok, output)
         self.log = log
@@ -331,6 +445,10 @@ class Workflow:
         exists = self._git(cwd, "rev-parse", "--verify", f"refs/heads/{branch}", check=False)
         if exists.strip():
             self._git(cwd, "checkout", branch)
+            # Test what is actually on the remote branch, not a stale local
+            # copy: PR/issue branches get updated after creation (fix pushes,
+            # review feedback), and the local checkout may lag behind.
+            self._git(cwd, "pull", "--ff-only", "origin", branch, check=False)
         else:
             if self._git(cwd, "rev-parse", "--verify", f"origin/{base}", check=False).strip():
                 self._git(cwd, "checkout", "-b", branch, f"origin/{base}")
@@ -385,10 +503,14 @@ class Workflow:
                 return res
             tried.append(p.name)
             if res.classification in ("exhausted", "dead"):
+                cooldown = (classify_provider_cooldown(
+                    res.output_tail, self.s.provider_cooldown_seconds)
+                    if res.classification == "exhausted"
+                    else self.s.provider_cooldown_seconds)
                 self.state.mark_provider_exhausted(
-                    p.name, self.s.provider_cooldown_seconds,
+                    p.name, cooldown,
                     f"{res.classification}: {res.output_tail[-160:]}")
-                self.log(f"provider {p.name} {res.classification} — rotating to next")
+                self.log(f"provider {p.name} {res.classification} for {cooldown}s — rotating to next")
             else:
                 self.log(f"provider {p.name} failed ({res.classification}), trying next")
         raise AllProvidersExhausted(tried or [p.name for p in chain])
@@ -477,8 +599,32 @@ class Workflow:
                 "agent_text": getattr(res, "text", "") or "",
                 "changed": self._changed_paths(cwd)}
 
+    # -- target resolution (#9) -------------------------------------------------------
+    def resolve_selection(self, only_repo: str | None,
+                          only_issue: "str | int | None") -> Selection:
+        """Parse/validate the manual selectors against the live org repo list."""
+        return build_selection(only_repo, only_issue, self.s.org, self.gh.org_repos())
+
+    def _find_open_issue_matches(self, names: list[str], number: int
+                                 ) -> list[tuple[str, str, dict]]:
+        """All open issues with this number across the given bare repo names."""
+        matches: list[tuple[str, str, dict]] = []
+        for name in names:
+            full = f"{self.s.org}/{name}"
+            for issue in self.gh.list_open_issues(full):
+                if issue["number"] == number:
+                    matches.append((full, name, issue))
+        return matches
+
+    def _find_open_issue(self, names: list[str], number: int
+                         ) -> tuple[str, str, dict] | None:
+        """Locate an open issue by number across the given bare repo names."""
+        matches = self._find_open_issue_matches(names, number)
+        return matches[0] if matches else None
+
     # -- main cycle ------------------------------------------------------------------
-    def run_cycle(self, only_repo: str | None = None, only_issue: int | None = None,
+    def run_cycle(self, only_repo: str | None = None,
+                  only_issue: "str | int | None" = None,
                   dry_run: bool = False) -> dict:
         actions: list[str] = []
         me = self.s.operator
@@ -487,8 +633,34 @@ class Workflow:
                 me = self.gh.current_user()
             except Exception:
                 me = "loop-bot"
-        names = [only_repo] if only_repo else self.gh.org_repos()
-        actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)
+        # Resolve and validate manual targeting BEFORE sync or any mutation:
+        # malformed, cross-org, unknown-repo, or missing-issue targets abort.
+        selection = self.resolve_selection(only_repo, only_issue)
+        names = selection.names
+        manual_target = bool(selection.repo_arg or selection.issue_arg)
+        if selection.issue_number is not None:
+            matches = self._find_open_issue_matches(names, selection.issue_number)
+            if not matches:
+                raise TargetError(
+                    f"issue #{selection.issue_number} not found among OPEN issues in "
+                    f"{selection.scope_text()} — check the number/repo (it may be closed)")
+            if selection.pinned_name is None and len(matches) > 1:
+                candidates = ", ".join(f"{full}#{selection.issue_number}"
+                                        for full, _n, _i in matches)
+                raise TargetError(
+                    f"issue #{selection.issue_number} is ambiguous — open issues with "
+                    f"that number exist in several repos: {candidates}. Re-run with "
+                    "--repo NAME or an OWNER/REPO#N / issue URL to pick one")
+            if selection.pinned_name is None:
+                # Bare number matched exactly one repo: focus the whole cycle on it.
+                _full, resolved_name, _issue = matches[0]
+                selection.pinned_name = resolved_name
+                selection.names = [resolved_name]
+                names = selection.names
+        if manual_target:
+            actions.append(f"target: {selection.describe()}")
+        actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log,
+                              only_repo=only_repo)
         pr_actioned = False
         try:
             for name in names:
@@ -498,13 +670,36 @@ class Workflow:
                         continue
                     if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
                         continue
-                    act = self._handle_pr(full, name, pr, me, dry_run)
+                    try:
+                        act = self._handle_pr(full, name, pr, me, dry_run)
+                    except AllProvidersExhausted:
+                        raise
+                    except Exception as e:
+                        # One bad PR (e.g. merge conflict) must never kill
+                        # the cycle — issues still need picking/working.
+                        act = f"{full}#{pr['number']}: PR handling failed: {e}"
                     if act:
                         actions.append(act)
                         pr_actioned = True
             # Honor /defer and /undefer commands before picking work.
             for name in names:
                 actions += self._process_defer_commands(f"{self.s.org}/{name}", me, dry_run)
+            # Scan issue threads for /handoff commands, then deliver or expire
+            # queued handoffs across repos. Handoffs are retried every cycle
+            # instead of being lost when providers are exhausted.
+            all_repos = [f"{self.s.org}/{name}" for name in names]
+            for name in names:
+                actions += self._scan_handoffs_repo(f"{self.s.org}/{name}", name, me, dry_run)
+            actions += self._deliver_handoffs(all_repos, me, dry_run)
+            actions += self._expire_handoffs(me, dry_run)
+            now = datetime.now(timezone.utc)
+            if selection.issue_number is not None:
+                # Explicit issue target: evaluate the SAME safeguards as normal
+                # selection (labels, assignment, deferral, merge state,
+                # sufficiency) and process it at most once — never fall back to
+                # priority picking another issue.
+                actions += self._run_pinned_issue(selection, me, now, dry_run)
+                return {"actions": actions, "exhausted": False, "me": me}
             # Pick issues and work them. If one can't be done right now
             # (agent failure, no changes, deferred, needs-info), record why
             # and MOVE ON to the next issue instead of ending the cycle —
@@ -513,12 +708,12 @@ class Workflow:
             worked = 0
             attempts = 0
             attempted: set[str] = set()
-            now = datetime.now(timezone.utc)
             while attempts < self.s.max_attempts_per_cycle:
                 picked = None
                 for name in names:
-                    issue = self._pick_issue(f"{self.s.org}/{name}", me, only_issue,
-                                             now=now, skip_keys=attempted)
+                    issue = self._pick_issue(f"{self.s.org}/{name}", me,
+                                             now=now, skip_keys=attempted,
+                                             dry_run=dry_run)
                     if issue is not None:
                         picked = (name, issue)
                         break
@@ -529,7 +724,12 @@ class Workflow:
                 key = f"{full}#{issue['number']}"
                 attempted.add(key)
                 attempts += 1
-                act, kind = self._process_issue(full, name, issue, me, dry_run)
+                try:
+                    act, kind = self._process_issue(full, name, issue, me, dry_run)
+                except AllProvidersExhausted:
+                    raise
+                except Exception as e:
+                    act, kind = f"{key}: processing failed: {e}", "failed"
                 if act:
                     actions.append(act)
                 if kind == "failed" and not dry_run:
@@ -548,7 +748,8 @@ class Workflow:
                 if self.s.housekeeping:
                     for name in names:
                         actions += self._housekeeping_repo(f"{self.s.org}/{name}", name, me, dry_run)
-                if self.s.backlog and (only_repo is None or only_repo == self.s.backlog_repo):
+                if self.s.backlog and (selection.pinned_name is None
+                                       or selection.pinned_name == self.s.backlog_repo):
                     act = self._seed_backlog(dry_run)
                     if act:
                         actions.append(act)
@@ -556,6 +757,143 @@ class Workflow:
             actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
             return {"actions": actions, "exhausted": True, "me": me}
         return {"actions": actions, "exhausted": False, "me": me}
+
+    # -- forced-target eligibility (#9) ------------------------------------------------
+    def _pr_links_issue(self, pr: dict, number: int) -> bool:
+        if number in parse_closes_refs(pr.get("body", "") or ""):
+            return True
+        head = pr.get("head_ref", "") or ""
+        return bool(re.match(rf"^(?:{'|'.join(BRANCH_TYPES)})/{number}(?:-|$)", head))
+
+    def _linked_pr_state(self, repo: str, number: int, rec: dict) -> str | None:
+        """Why an issue already has PR/merge work in flight, else None."""
+        if rec.get("merged_pr"):
+            return f"already merged via PR #{rec['merged_pr']}"
+        if rec.get("pr_opened"):
+            return f"open loop PR #{rec.get('pr_number') or '?'} tracks it (PR feedback path)"
+        for pr in self.gh.list_open_prs(repo):
+            if self._pr_links_issue(pr, number):
+                return f"open PR #{pr['number']} ({pr.get('head_ref', '')}) already references it"
+        for pr in self.gh.list_merged_prs(repo):
+            if self._pr_links_issue(pr, number):
+                return f"merged PR #{pr['number']} already references/closes it"
+        return None
+
+    def _evaluate_target(self, repo: str, issue: dict, me: str,
+                         now: datetime) -> TargetEligibility:
+        """Read-only safety evaluation for an explicitly targeted issue.
+
+        Mirrors the gates in ``_pick_issue`` plus merge-state and
+        sufficiency reporting, so forcing a target never bypasses the
+        loop's assignment/defer/duplicate-work safeguards.
+        """
+        s = self.s
+        n = issue["number"]
+        key = f"{repo}#{n}"
+        labels = set(issue.get("labels", []))
+        assignees = list(issue.get("assignees", []))
+        mine = me in assignees
+        stale = is_stale_assignment(issue, now, s.stale_assignee_days)
+        gates: list[Gate] = []
+
+        if assignees and not mine and not stale:
+            gates.append(Gate(
+                "assignee", False,
+                f"assigned to {', '.join('@' + a for a in assignees)} and untouched "
+                f"< {s.stale_assignee_days}d"))
+        elif assignees and not mine and stale:
+            gates.append(Gate(
+                "assignee", True,
+                f"assigned to {', '.join('@' + a for a in assignees)} but stale "
+                f"≥ {s.stale_assignee_days}d — takeover allowed"))
+        else:
+            gates.append(Gate("assignee", True, "unassigned or already assigned to the loop"))
+
+        if s.label_working in labels and not mine and not stale:
+            gates.append(Gate(
+                "working label", False,
+                f"{s.label_working} present and assignment is not stale — another agent is on it"))
+        else:
+            gates.append(Gate("working label", True, "no active foreign-agent claim"))
+
+        if s.label_needs_info in labels:
+            rec = self.state.issue_record(key)
+            pinged = rec.get("needs_info_pinged", "") or issue.get("updated_at", "")
+            comments = self.gh.issue_comments(repo, n)
+            author = issue.get("author", "")
+            if pinged and author_replied_since(comments, author, pinged):
+                gates.append(Gate(
+                    "needs-info", True, "author replied — loop will clear the label and proceed"))
+            else:
+                gates.append(Gate(
+                    "needs-info", False,
+                    f"{s.label_needs_info}: waiting on @{author or 'author'} to supply detail"))
+        else:
+            gates.append(Gate("needs-info", True, "no detail request pending"))
+
+        rec = self.state.issue_record(key)
+        deferred_raw = rec.get("deferred_until", "")
+        deferred_dt = _parse_dt(deferred_raw)
+        if deferred_dt is not None and deferred_dt.tzinfo is None:
+            deferred_dt = deferred_dt.replace(tzinfo=timezone.utc)
+        if deferred_dt is not None and deferred_dt > now:
+            gates.append(Gate("deferral", False, f"deferred until {deferred_raw}"))
+        elif s.label_deferred in labels and not (deferred_dt is not None and deferred_dt <= now):
+            gates.append(Gate(
+                "deferral", False,
+                f"{s.label_deferred} label present — deferred (comment /undefer to resume)"))
+        elif deferred_dt is not None and deferred_dt <= now:
+            gates.append(Gate("deferral", True, "deferral expired — loop will clear it"))
+        else:
+            gates.append(Gate("deferral", True, "not deferred"))
+
+        merge_reason = self._linked_pr_state(repo, n, rec)
+        if merge_reason:
+            gates.append(Gate("merge state", False, merge_reason))
+        else:
+            gates.append(Gate("merge state", True, "no linked open/merged PR"))
+
+        score, missing = score_issue(issue)
+        if score >= s.min_issue_score:
+            gates.append(Gate("sufficiency", True, f"score {score} ≥ {s.min_issue_score}",
+                              hard=False))
+        else:
+            gates.append(Gate(
+                "sufficiency", False,
+                f"score {score} < {s.min_issue_score} — {'; '.join(missing[:2])}",
+                hard=False))
+        return TargetEligibility(gates)
+
+    def _run_pinned_issue(self, selection: Selection, me: str, now: datetime,
+                          dry_run: bool) -> list[str]:
+        """Resolve one explicit issue target, report eligibility, process once."""
+        number = selection.issue_number
+        located = self._find_open_issue(selection.names, number)
+        if located is None:
+            # It was open at cycle start; the PR phase may have merged+closed it.
+            return [f"target {selection.scope_text()}#{number}: no longer open "
+                    "(likely closed by a PR merged this cycle) — nothing to do"]
+        full, name, issue = located
+        eligibility = self._evaluate_target(full, issue, me, now)
+        prefix = "[dry-run] " if dry_run else ""
+        lines = [f"{prefix}resolved target {full}#{number}: {issue.get('title', '')!r}"]
+        for g in eligibility.gates:
+            mark = "ok" if g.ok else ("warn" if not g.hard else "blocked")
+            lines.append(f"{prefix}  [{mark}] {g.name}: {g.detail}")
+        if eligibility.blockers:
+            lines.append(
+                f"{prefix}{full}#{number}: NOT eligible — "
+                + "; ".join(eligibility.blockers))
+            return lines
+        # Soft gates (sufficiency) are enforced inside _process_issue, which
+        # runs the existing detail-ping triage flow for thin issues.
+        act, kind = self._process_issue(full, name, issue, me, dry_run)
+        if act:
+            lines.append(act)
+        if kind == "failed" and not dry_run:
+            retry_at = now + timedelta(seconds=self.s.failed_retry_seconds)
+            self.state.record_issue(f"{full}#{number}", failed_until=retry_at.isoformat())
+        return lines
 
     # -- idle housekeeping ---------------------------------------------------------
     def _housekeeping_repo(self, repo: str, repo_name: str, me: str, dry: bool) -> list[str]:
@@ -695,20 +1033,38 @@ class Workflow:
             return f"backlog: created {repo}#{created['number']}: {title[:60]}"
         return None
 
-    def _pick_issue(self, repo: str, me: str, only_issue: int | None,
+    def _pick_issue(self, repo: str, me: str,
                     now: datetime | None = None,
-                    skip_keys: set[str] | None = None) -> dict | None:
+                    skip_keys: set[str] | None = None,
+                    dry_run: bool = False) -> dict | None:
         issues = self.gh.list_open_issues(repo)
-        if only_issue is not None:
-            return next((i for i in issues if i["number"] == only_issue), None)
         now = now or datetime.now(timezone.utc)
+
+        preferred = [str(l).lower() for l in self.s.label_preferred]
+        excluded = {str(l).lower() for l in self.s.label_least_preferred}
+        if dry_run:
+            self.log(f"[dry-run] issue-pick policy: preferred={', '.join(preferred) or 'none'} "
+                     f"excluded={', '.join(sorted(excluded)) or 'none'}")
 
         def sort_key(i: dict):
             mine = 0 if me in i.get("assignees", []) else 1
-            return (mine, priority_rank(i), i.get("created_at", ""))
+            labels = {str(l).lower() for l in i.get("labels", [])}
+            # Ordered preferred labels: the first matching preferred label wins,
+            # and any preferred label sorts ahead of every non-preferred issue.
+            pref_order = len(preferred)
+            for idx, name in enumerate(preferred):
+                if name in labels:
+                    pref_order = idx
+                    break
+            return (mine, pref_order, priority_rank(i), i.get("created_at", ""))
 
         for issue in sorted(issues, key=sort_key):
-            labels = set(issue.get("labels", []))
+            labels = {str(l).lower() for l in issue.get("labels", [])}
+            # Excluded ("least-preferred") labels make the issue ineligible for
+            # normal selection — it is never forced just because it ranks high.
+            # Skippable only when LOOP_ALLOW_ISSUE_SKIP is true.
+            if labels & excluded and self.s.allow_issue_skip:
+                continue
             if self.s.label_needs_info in labels:
                 # Unblock when the author answered our detail request.
                 rec = self.state.issue_record(f"{repo}#{issue['number']}")
@@ -731,9 +1087,10 @@ class Workflow:
             if assignees and not mine and not stale:
                 continue  # assigned to a human/other (not stale)
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
-            if skip_keys and f"{repo}#{issue['number']}" in skip_keys:
+            if (skip_keys and f"{repo}#{issue['number']}" in skip_keys
+                    and self.s.allow_issue_skip):
                 continue  # already attempted this cycle — don't retry it now
-            if rec.get("pr_opened"):
+            if rec.get("pr_opened") and self.s.allow_issue_skip:
                 continue  # handled by PR-feedback path
             failed_until = rec.get("failed_until", "")
             if failed_until:
@@ -741,7 +1098,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: failed recently, "
                                  f"retry after {failed_until}")
                         continue
@@ -752,14 +1109,64 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: deferred until {deferred}")
                         continue
                     # Deferral expired — resume automatically.
                     self.state.record_issue(f"{repo}#{issue['number']}", deferred_until="")
                     self.gh.remove_label(repo, issue["number"], self.s.label_deferred)
+            if dry_run:
+                mine = 0 if me in issue.get("assignees", []) else 1
+                pref = next((n for n in preferred if n in labels), None)
+                rank = priority_rank(issue)
+                rank_names = {0: "critical", 1: "high", 2: "medium", 3: "low", 4: "none"}
+                self.log(f"[dry-run] pick {repo}#{issue['number']} '{issue['title']}': "
+                         f"{'loop-assigned' if mine else 'unclaimed'} "
+                         f"{'preferred: ' + pref if pref else 'no preferred match'} "
+                         f"priority={rank_names[rank]} created={issue.get('created_at', '')}")
             return issue
         return None
+
+    def _register_failure(self, key: str, repo: str, n: int, issue: dict, me: str,
+                          action_desc: str, comment: str | None) -> tuple[str, str]:
+        """Shared failure bookkeeping: optional comment, unassign, failure
+        count, cooldown (via kind='failed'), auto-defer after N attempts."""
+        if comment:
+            self.gh.comment_issue(repo, n, comment)
+        self.gh.remove_label(repo, n, self.s.label_working)
+        self.gh.unassign_issue(repo, n)
+        rec = self.state.issue_record(key)
+        failures = int(rec.get("failures", 0)) + 1
+        self.state.record_issue(key, failures=failures)
+        if self.s.auto_defer and failures >= self.s.max_agent_failures:
+            until = resolve_defer_until("defer", self.s.defer_default_seconds,
+                                        default_seconds=self.s.defer_default_seconds)
+            self.state.record_issue(key, deferred_until=until.isoformat())
+            self.gh.add_labels(repo, n, [self.s.label_deferred])
+            self.gh.comment_issue(repo, n, render_message(
+                self.s.messages, "defer", "auto_deferred",
+                "⏸ Auto-deferred after {attempts} failed attempts until {until} — "
+                "I'll retry then. Free-tier rate limits are the usual culprit.",
+                attempts=failures, until=until.strftime("%Y-%m-%d %H:%M UTC"),
+                issue=f"#{n}", title=issue.get("title", "")))
+            return (f"{key}: {action_desc} {failures}x — auto-deferred "
+                    f"until {until.isoformat()}", "skipped")
+        return (f"{key}: {action_desc} (attempt {failures}) — moving on to next issue",
+                "failed")
+
+    def _on_it_already_posted(self, repo: str, n: int, me: str, on_it: str) -> bool:
+        """True if we already posted this exact on-it comment on GitHub.
+
+        Guards against duplicate "On it!" comments when local state drifts
+        (e.g. a second loop instance elsewhere processed the issue first).
+        """
+        try:
+            comments = self.gh.issue_comments(repo, n)
+        except Exception:
+            return False
+        target = (on_it or "").strip()
+        return any(c.get("author") == me and (c.get("body") or "").strip() == target
+                   for c in comments)
 
     # -- deferral -------------------------------------------------------------------
     def _process_defer_commands(self, repo: str, me: str, dry: bool) -> list[str]:
@@ -825,6 +1232,342 @@ class Workflow:
             self.state.record_issue(key, comment_cursor=max(cid(c) for c in new))
         return out
 
+    # -- agent-to-agent handoffs ---------------------------------------------------
+    def _scan_handoffs_repo(self, repo: str, repo_name: str, me: str,
+                            dry: bool) -> list[str]:
+        """Scan this repo's open issue and PR threads for /handoff commands."""
+        actions: list[str] = []
+        threads: list[tuple[int, str]] = [
+            (issue["number"], "issue") for issue in self.gh.list_open_issues(repo)]
+        seen = {n for n, _ in threads}
+        for pr in self.gh.list_open_prs(repo):
+            if pr["number"] not in seen:
+                threads.append((pr["number"], "pr"))
+                seen.add(pr["number"])
+        for n, source_type in threads:
+            key = f"{repo}#{n}"
+            actions += self._scan_handoff_thread(
+                repo, n, key, me, dry, source_type=source_type)
+        return actions
+
+    def _scan_handoff_thread(self, repo: str, number: int, key: str, me: str,
+                             dry: bool, source_type: str = "issue") -> list[str]:
+        """Process new (cursor-tracked) /handoff /handoff-reply /handoff-cancel
+        comments on one issue/PR thread."""
+        actions: list[str] = []
+        rec = self.state.issue_record(key)
+        cursor = rec.get("handoff_comment_cursor")
+        try:
+            comments = self.gh.issue_comments(repo, number)
+        except Exception:
+            return actions
+
+        def cid(c):
+            try:
+                return int(c.get("id", 0))
+            except (TypeError, ValueError):
+                return 0
+
+        if cursor is None:
+            # First sight: start tracking from now, don't replay history.
+            if not dry:
+                cursor = max((cid(c) for c in comments), default=0)
+                self.state.record_issue(key, handoff_comment_cursor=cursor)
+            else:
+                cursor = -1  # dry runs re-preview every time; no state to advance
+        cursor_i = int(cursor)
+        new = [c for c in comments if cid(c) > cursor_i
+               and c.get("author") != me]
+        if not new:
+            return actions
+        new.sort(key=cid)
+        for c in new:
+            body = c.get("body", "")
+            author = c.get("author", "")
+            cmd = parse_handoff_command(body)
+            if cmd:
+                actions += self._handle_handoff_create(
+                    repo, number, key, cmd, author, me, dry,
+                    source_type=source_type)
+                continue
+            reply = parse_handoff_reply(body)
+            if reply:
+                actions += self._handle_handoff_reply(key, reply, author, me, dry)
+                continue
+            cancel = parse_handoff_cancel(body)
+            if cancel:
+                actions += self._handle_handoff_cancel(key, cancel, author, me, dry)
+        if not dry:
+            self.state.record_issue(key, handoff_comment_cursor=max(cid(c) for c in new))
+        return actions
+
+    def _handle_handoff_create(self, repo: str, number: int, key: str,
+                               cmd: dict, author: str, me: str, dry: bool,
+                               source_type: str = "issue") -> list[str]:
+        actions: list[str] = []
+        handoff = self.queue.find_existing(key, cmd["target"], cmd["what"])
+        if handoff is None:
+            if dry:
+                actions.append(f"{key}: would handoff to {cmd['target']} — {cmd['what']}")
+                return actions
+            handoff = self.queue.create(
+                key, cmd["target"], cmd["target_type"], cmd["what"], author,
+                source_type=source_type)
+        target_display = f"@{handoff['target']}" if handoff["target_type"] == "agent" \
+            else handoff["target"]
+        ack = render_message(
+            self.s.messages, "handoff", "queued",
+            "🤖 Handoff queued: asked {target} — {what} (from {source}) — "
+            "status: queued, awaiting response.",
+            target=target_display, what=handoff["what"], source=key,
+            requester=author, id=handoff["id"], issue=f"#{number}", repo=repo)
+        if not dry and not self._my_comment_matches(repo, number, me, ack):
+            created = self.gh.comment_issue(repo, number, ack) or {}
+            cid = created.get("id")
+            if cid:
+                rec = self.queue.by_id(handoff["id"])
+                ids = list(rec.get("notified_comment_ids", []))
+                if str(cid) not in ids:
+                    ids.append(str(cid))
+                    self.queue.update(handoff["id"], notified_comment_ids=ids)
+        actions.append(f"{key}: handoff queued to {cmd['target']} ({handoff['id']})")
+        return actions
+
+    def _handle_handoff_reply(self, key: str, reply: tuple[str, str], author: str,
+                              me: str, dry: bool) -> list[str]:
+        hid, text = reply
+        rec = self.queue.by_id(hid)
+        actions: list[str] = []
+        if rec is None or rec["status"] in (DONE, CANCELLED):
+            return actions
+        if not self._handoff_actor_allowed(rec, author, me):
+            return actions
+        if dry:
+            actions.append(f"{key}: would mark handoff {hid} done")
+            return actions
+        marked = self.queue.mark_done(hid, text)
+        if marked is None or marked["status"] != DONE:
+            return actions
+        # post the reply back on the source thread, not the thread the
+        # reply comment was found on (that is the target's thread)
+        src_repo, src_n = self._split_source(rec["source"])
+        target_display = f"@{rec['target']}" if rec["target_type"] == "agent" else rec["target"]
+        body = render_message(
+            self.s.messages, "handoff", "done",
+            "🤖 Handoff {id} is done — reply from {target}: {reply}",
+            id=hid, target=target_display, reply=text,
+            requester=rec.get("requester", ""), what=rec.get("what", ""),
+            source=rec["source"], issue=f"#{src_n}", repo=src_repo,
+            timeout=self.s.handoff_timeout_seconds)
+        if not dry and not self._my_comment_matches(src_repo, src_n, me, body):
+            created = self.gh.comment_issue(src_repo, src_n, body) or {}
+            cid = created.get("id")
+            if cid:
+                rec2 = self.queue.by_id(hid)
+                ids = list(rec2.get("notified_comment_ids", []))
+                if str(cid) not in ids:
+                    ids.append(str(cid))
+                    self.queue.update(hid, notified_comment_ids=ids)
+        actions.append(f"{key}: handoff {hid} done — reply posted to {key}")
+        return actions
+
+    def _handle_handoff_cancel(self, key: str, cancel: str, author: str,
+                               me: str, dry: bool) -> list[str]:
+        rec = self.queue.by_id(cancel)
+        actions: list[str] = []
+        if rec is None or rec["status"] in (DONE, CANCELLED):
+            return actions
+        if not self._handoff_actor_allowed(rec, author, me):
+            return actions
+        if dry:
+            actions.append(f"{key}: would cancel handoff {cancel}")
+            return actions
+        self.queue.cancel(cancel)
+        # Always confirm cancellation on the source thread so the requester
+        # sees it even when the target cancelled from their own thread.
+        src_repo, src_n = self._split_source(rec["source"])
+        body = render_message(
+            self.s.messages, "handoff", "cancelled",
+            "🤖 Handoff {id} cancelled: {reason}",
+            id=cancel, target=rec["target"], reason=f"cancelled by @{author}",
+            requester=rec.get("requester", ""), what=rec.get("what", ""),
+            source=rec["source"], issue=f"#{src_n}", repo=src_repo,
+            timeout=self.s.handoff_timeout_seconds)
+        if not dry and not self._my_comment_matches(src_repo, src_n, me, body):
+            created = self.gh.comment_issue(src_repo, src_n, body) or {}
+            cid = created.get("id")
+            if cid:
+                rec2 = self.queue.by_id(cancel)
+                ids = list(rec2.get("notified_comment_ids", []))
+                if str(cid) not in ids:
+                    ids.append(str(cid))
+                    self.queue.update(cancel, notified_comment_ids=ids)
+        actions.append(f"{key}: handoff {cancel} cancelled")
+        return actions
+
+    @staticmethod
+    def _handoff_actor_allowed(rec: dict, author: str, me: str) -> bool:
+        """Requester, target agent, or the loop may update a handoff; for
+        issue/operator targets any human/agent commenter can answer."""
+        a = (author or "").lower()
+        if a == (me or "").lower() or a == str(rec.get("requester", "")).lower():
+            return True
+        if rec.get("target_type") == "agent":
+            return a == str(rec.get("target", "")).lower()
+        return rec.get("target_type") in ("issue", "operator")
+
+    def _deliver_handoffs(self, all_repos: list[str], me: str,
+                          dry: bool) -> list[str]:
+        """Post a notification comment for every queued handoff.
+
+        Undelivered handoffs are retried every cycle, so provider exhaustion
+        or a temporarily unavailable target never loses a request.
+        """
+        actions: list[str] = []
+        now = time.time()
+        for rec in list(self.queue.handoffs()):
+            if rec["status"] != QUEUED:
+                continue
+            target, ttype = rec["target"], rec["target_type"]
+            if ttype == "issue":
+                t_repo, t_num = self._split_target(target, rec["source"].split("#")[0])
+                if t_repo is None or t_num is None or t_repo not in all_repos:
+                    continue  # outside this org: cannot reach yet
+                if dry:
+                    actions.append(f"{rec['source']}: would deliver handoff {rec['id']} to {target}")
+                    continue
+                body = render_message(
+                    self.s.messages, "handoff", "delivered",
+                    "🤖 Handoff {id}: {requester} asks {target} — {what}. "
+                    "Status: delivered on {target}; awaiting your reply. "
+                    "Reply with `/handoff-reply {id} <text>`.",
+                    id=rec["id"], requester=rec["requester"], target=target,
+                    what=rec["what"], source=rec["source"],
+                    issue=f"#{t_num}", repo=t_repo,
+                    timeout=self.s.handoff_timeout_seconds)
+                try:
+                    comment_id = None
+                    if not self._my_comment_matches(t_repo, t_num, me, body):
+                        created = self.gh.comment_issue(t_repo, t_num, body) or {}
+                        comment_id = created.get("id")
+                    self.queue.deliver(rec["id"], comment_id=comment_id, now=now)
+                    actions.append(f"{rec['source']}: handoff {rec['id']} delivered to {target}")
+                except Exception as e:
+                    # Stays QUEUED — retried on the next cycle, never dropped.
+                    actions.append(
+                        f"{rec['source']}: handoff {rec['id']} delivery to {target} failed ({str(e)[:120]})")
+            elif ttype == "agent":
+                if dry:
+                    actions.append(f"{rec['source']}: would deliver handoff {rec['id']} to @{target}")
+                    continue
+                delivered = False
+                for t_repo in all_repos:
+                    try:
+                        issues = self.gh.list_open_issues(t_repo)
+                    except Exception:
+                        continue
+                    active = [i for i in issues
+                              if target.lower() in {a.lower() for a in i.get("assignees", [])}
+                              and self.s.label_working in i.get("labels", [])]
+                    if not active:
+                        continue
+                    active.sort(key=lambda i: i.get("updated_at", ""), reverse=True)
+                    t_num = active[0]["number"]
+                    target_display = f"@{target}"
+                    body = render_message(
+                        self.s.messages, "handoff", "delivered",
+                        "🤖 Handoff {id}: {requester} asks {target} — {what}. "
+                        "Status: delivered on {target}; awaiting your reply. "
+                        "Reply with `/handoff-reply {id} <text>`.",
+                        id=rec["id"], requester=rec["requester"], target=target_display,
+                        what=rec["what"], source=rec["source"],
+                        issue=f"#{t_num}", repo=t_repo,
+                        timeout=self.s.handoff_timeout_seconds)
+                    try:
+                        comment_id = None
+                        if not self._my_comment_matches(t_repo, t_num, me, body):
+                            created = self.gh.comment_issue(t_repo, t_num, body) or {}
+                            comment_id = created.get("id")
+                        self.queue.deliver(rec["id"], comment_id=comment_id, now=now)
+                        delivered = True
+                        actions.append(
+                            f"{rec['source']}: handoff {rec['id']} delivered to @{target} via {t_repo}#{t_num}")
+                        break
+                    except Exception as e:
+                        actions.append(
+                            f"{rec['source']}: handoff {rec['id']} delivery to @{target} failed ({str(e)[:120]})")
+                if not delivered:
+                    actions.append(
+                        f"{rec['source']}: handoff {rec['id']} to @{target} queued (no active issue yet)")
+            # operator targets are humans: the queued ack on the source thread
+            # is the notification; nothing to auto-deliver here.
+        return actions
+
+    def _expire_handoffs(self, me: str, dry: bool) -> list[str]:
+        """Mark handoffs older than LOOP_HANDOFF_TIMEOUT_SECONDS as timed out."""
+        actions: list[str] = []
+        now = time.time()
+        candidates = [rec for rec in self.queue.handoffs()
+                      if rec["status"] in (QUEUED, DELIVERED)
+                      and now - float(rec.get("created_at", now)) > self.s.handoff_timeout_seconds]
+        if dry:
+            for rec in candidates:
+                actions.append(f"{rec['source']}: would expire handoff {rec['id']}")
+            return actions
+        timed_out = self.queue.expire_stale(
+            self.s.handoff_timeout_seconds, now=now)
+        for rec in timed_out:
+            src_repo, src_n = self._split_source(rec["source"])
+            target_display = f"@{rec['target']}" if rec["target_type"] == "agent" else rec["target"]
+            body = render_message(
+                self.s.messages, "handoff", "timed_out",
+                "🤖 Handoff {id} to {target} on {source} timed out after {timeout}s with no response "
+                "— still tracked, not lost. Reply with `/handoff-reply {id} <text>` "
+                "or cancel with `/handoff-cancel {id}`.",
+                id=rec["id"], target=target_display, source=rec["source"],
+                requester=rec.get("requester", ""), what=rec.get("what", ""),
+                issue=f"#{src_n}", repo=src_repo,
+                timeout=self.s.handoff_timeout_seconds)
+            if not dry and not self._my_comment_matches(src_repo, src_n, me, body):
+                created = self.gh.comment_issue(src_repo, src_n, body) or {}
+                cid = created.get("id")
+                if cid:
+                    rec2 = self.queue.by_id(rec["id"])
+                    ids = list(rec2.get("notified_comment_ids", []))
+                    if str(cid) not in ids:
+                        ids.append(str(cid))
+                        self.queue.update(rec["id"], notified_comment_ids=ids)
+            actions.append(f"{rec['source']}: handoff {rec['id']} timed out")
+        return actions
+
+    @staticmethod
+    def _split_source(key: str) -> tuple[str, int]:
+        repo, _, num = key.rpartition("#")
+        return repo, int(num)
+
+    @staticmethod
+    def _split_target(target: str, default_repo: str | None
+                      ) -> tuple[str | None, int | None]:
+        if "#" not in target:
+            return default_repo, None
+        repo_part, _, num = target.partition("#")
+        try:
+            n = int(num)
+        except ValueError:
+            return default_repo, None
+        return (repo_part if "/" in repo_part else default_repo), n
+
+    def _my_comment_matches(self, repo: str, number: int, me: str,
+                            body: str) -> bool:
+        """True if we already posted this exact body on the thread (dedupe)."""
+        try:
+            comments = self.gh.issue_comments(repo, number)
+        except Exception:
+            return False
+        target = (body or "").strip()
+        return any(c.get("author") == me and (c.get("body") or "").strip() == target
+                   for c in comments)
+
     # -- issue processing ---------------------------------------------------------------
     def _process_issue(self, repo: str, repo_name: str, issue: dict, me: str,
                        dry: bool) -> tuple[str, str]:
@@ -856,8 +1599,13 @@ class Workflow:
                 self.s.messages, "kickoff", "on_it", "On it!",
                 issue=f"#{n}", title=issue.get("title", ""), branch=branch,
                 milestone=milestone_title, author=issue.get("author") or me, repo=repo)
-            self.gh.comment_issue(repo, n, on_it)
-            self.state.record_issue(key, on_it_commented=True)
+            if self._on_it_already_posted(repo, n, me, on_it):
+                # GitHub-side dedupe: another instance (or an earlier run with
+                # drifted state) already posted it — don't double-comment.
+                self.state.record_issue(key, on_it_commented=True)
+            else:
+                self.gh.comment_issue(repo, n, on_it)
+                self.state.record_issue(key, on_it_commented=True)
         ensure_priority_labels(self.gh, repo)
         self.gh.ensure_label(repo, self.s.label_working, "5319e7", "Agentic loop is working on this")
         self.gh.ensure_label(repo, self.s.label_needs_info, "d93f0b", "Agentic loop needs more detail from a human")
@@ -869,7 +1617,9 @@ class Workflow:
         self.gh.add_labels(repo, n, [self.s.label_working])
         self.state.record_issue(key, branch=branch, milestone=picked["title"], score=score)
 
-        if score < self.s.min_issue_score:
+        if self.s.min_issue_score > 0 and score < self.s.min_issue_score:
+            # Pre-gate is opt-in (LOOP_MIN_ISSUE_SCORE): by default the agent
+            # attempts every issue and resolves ambiguity with assumptions.
             author = issue.get("author") or me
             draft = self._run_text_agent(
                 prompts.build_triage_comment_prompt(repo, issue, missing, author),
@@ -904,29 +1654,11 @@ class Workflow:
                                        {"repo": repo, "issue": issue, "branch": branch},
                                        activity="coding")
         if not outcome["agent_ok"]:
-            self.gh.comment_issue(repo, n,
-                f"🤖 Agent run failed via {outcome['provider']} ({outcome.get('classification')}). "
-                f"Details are in the loop log. I removed myself; a later cycle may retry.")
-            self.gh.remove_label(repo, n, self.s.label_working)
-            self.gh.unassign_issue(repo, n)
-            rec = self.state.issue_record(key)
-            failures = int(rec.get("failures", 0)) + 1
-            self.state.record_issue(key, failures=failures)
-            if self.s.auto_defer and failures >= self.s.max_agent_failures:
-                until = resolve_defer_until("defer", self.s.defer_default_seconds,
-                                            default_seconds=self.s.defer_default_seconds)
-                self.state.record_issue(key, deferred_until=until.isoformat())
-                self.gh.add_labels(repo, n, [self.s.label_deferred])
-                self.gh.comment_issue(repo, n, render_message(
-                    self.s.messages, "defer", "auto_deferred",
-                    "⏸ Auto-deferred after {attempts} failed attempts until {until} — "
-                    "I'll retry then. Free-tier rate limits are the usual culprit.",
-                    attempts=failures, until=until.strftime("%Y-%m-%d %H:%M UTC"),
-                    issue=f"#{n}", title=issue.get("title", "")))
-                return (f"{key}: agent failed {failures}x — auto-deferred "
-                        f"until {until.isoformat()}", "skipped")
-            return (f"{key}: agent failed via {outcome['provider']} "
-                    f"({outcome.get('classification')}) — moving on to next issue", "failed")
+            return self._register_failure(
+                key, repo, n, issue, me,
+                f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
+                comment=("🤖 Agent run failed — details are in the loop log. "
+                         "I removed myself; a later cycle may retry."))
 
         # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
         agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
@@ -948,13 +1680,11 @@ class Workflow:
 
         changed = outcome["changed"]
         if not changed:
-            self.gh.comment_issue(repo, n,
-                "🤖 Agent finished but made no changes (it judged the issue unimplementable as written). "
-                "Please add detail, then remove `agent:needs-info`... actually just comment `/loop retry` — "
-                "or update the issue and I'll re-check next cycle.")
-            self.gh.add_labels(repo, n, [self.s.label_needs_info])
-            self.gh.remove_label(repo, n, self.s.label_working)
-            return f"{key}: agent made no changes — flagged needs-info, moving on", "blocked"
+            # No ping, no needs-info label: a silent retry with cooldown.
+            # Piling "please add detail" on the operator is exactly what
+            # this loop is supposed to stop doing — assume, retry, auto-defer.
+            return self._register_failure(key, repo, n, issue, me,
+                                          "agent made no changes", comment=None)
 
         docs_only = only_docs_changed(changed)
         blocked = None
@@ -1084,13 +1814,13 @@ class Workflow:
                                            {"repo": repo, "issue": issue_lite, "branch": pr["head_ref"]},
                                            activity="pr_feedback")
             all_ids = [f"review-{r['id']}" for r in reviews] + [c["id"] for c in comments]
-            self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             if not outcome["agent_ok"] or outcome["tests_ok"] is False:
                 self.gh.comment_pr(repo, n,
                     f"🤖 I saw the feedback but couldn't get a passing fix "
                     f"(agent: {outcome.get('provider')}, tests_ok={outcome.get('tests_ok')}). "
                     f"Maintainer help needed.")
                 return f"{key}: feedback seen, agent could not address it"
+            self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             btype = pr["head_ref"].split("/")[0]
             sha = self._commit_all(cwd, f"{btype}(review): address PR feedback (#{issue_number})")
             if sha:
@@ -1114,7 +1844,13 @@ class Workflow:
                 self.gh.comment_pr(repo, n,
                     f"🤖 {why.capitalize()}, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
                 return f"{key}: {why} but tests failing — not merging"
-            self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
+            try:
+                self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
+            except Exception as e:
+                # Conflicts / failing checks / branch protection: report and
+                # move on. Never let one unmergeable PR kill the cycle
+                # (this crash-looped the daemon on a conflicting PR).
+                return f"{key}: merge failed ({e}) — needs maintainer action"
             self.gh.comment_issue(repo, issue_number,
                                   f"🤖 PR #{n} {why} + tests passed — merged (squash).")
             self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n)

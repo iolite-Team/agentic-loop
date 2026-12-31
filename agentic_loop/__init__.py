@@ -6,5 +6,6 @@
 4. Tests must pass → commit → PR → review feedback loop → merge
 """
 
-__all__ = ["config", "github", "providers", "state", "prompts", "workflow", "main"]
+__all__ = ["config", "github", "providers", "state", "prompts", "targeting",
+           "workflow", "main"]
 __version__ = "0.1.0"

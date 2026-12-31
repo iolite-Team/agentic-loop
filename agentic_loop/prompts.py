@@ -29,8 +29,9 @@ RULES (from CONTRIBUTING.md — follow exactly):
 - Keep the diff as small as possible: one issue, no unrelated reformatting, no new dependencies without a compelling reason.
 - Never read, print, copy, or commit `.env` files or any API keys. Do not touch files outside this repo.
 - Do NOT git commit, git push, or open pull requests yourself — the loop commits, pushes, and opens the PR after verifying change and tests.
-- If the issue is impossible as stated, make NO changes and explain why in your final message.
-- Escape hatch: if you genuinely cannot make progress right now (missing dependency, needs hardware/OS access you don't have, blocked on something not built yet), make NO changes and end your final message with a line starting `DEFER:` followed by a duration and reason, e.g. `DEFER: 24h — needs Windows hardware to test`. The loop will retry after that time.
+- Default to ACTION. The issue may be brief, vague, or missing details — that is NOT a reason to stop. Choose the most standard, most plausible interpretation, implement it, and list your assumptions at the end of your final message (they go into the PR body for review).
+- Never ask for more detail — nobody can answer you. If something is unspecified, assume the simplest reasonable thing and proceed. Only make NO changes if the issue gives literally no implementable direction (not even a clear title); in that case state in one sentence what single detail would unblock it.
+- DEFER is a LAST RESORT for environment-impossible work only — needs hardware, an OS, credentials, or dependencies that don't exist here. Never defer because something is ambiguous, hard, or unfamiliar. Format: `DEFER: 24h — needs Windows hardware to test`. The loop retries after that time.
 
 Reuse existing patterns in the codebase. When done, summarize: what you changed, which tests you added, and the exact test command + result."""
 
@@ -116,6 +117,80 @@ Rough note:
 ---
 {rough_text.strip()[:4000]}
 ---"""
+
+
+def build_possible_issues_prompt(repo_name: str) -> str:
+    """Build a prompt that asks the agent to find possible issues before opening them."""
+    return f"""Inspect repo `{repo_name}` in the iolite-Team org and identify concrete, actionable issues that are not already open.
+
+Rules:
+- Do not invent work merely to create issues.
+- Review the code, tests, CI, README, issue templates, and open issues first.
+- Open an issue only when the evidence is clear and the change is actionable.
+- Avoid duplicates: if an existing open issue covers a problem, leave it alone or attach a focused comment.
+- Use one issue per problem. Include goal, acceptance criteria, context, and out-of-scope sections.
+- Do not change repository files or create branches. GitHub issue mutations are allowed only after the checks above pass.
+- Prefer bug, enhancement, documentation, or chore labels that already exist in the repository.
+- Never expose `.env` values or secrets.
+
+For each candidate, report whether you would open it, skip it as a duplicate, or need a human decision."""
+
+
+def build_issue_tagging_prompt(repo_name: str, open_issues: list[dict],
+                               open_milestones: list[dict],
+                               available_labels: list[str]) -> str:
+    """Build a text-only triage plan for labels and milestone assignments."""
+    issues = "\n".join(
+        f"- #{i.get('number')}: {i.get('title','')} "
+        f"[labels: {', '.join(i.get('labels', []) or ['none'])}; "
+        f"milestone: {i.get('milestone') or 'none'}]"
+        for i in open_issues
+    ) or "(none)"
+    milestones = ", ".join(str(m.get("title", "")) for m in open_milestones if m.get("title")) or "(none)"
+    labels = ", ".join(available_labels) or "(none)"
+    return f"""Triage all open issues in repo `{repo_name}` in the iolite-Team org.
+
+Available labels: {labels}
+Open milestones: {milestones}
+
+Open issues:
+{issues}
+
+Return a concise, deterministic plan with one line per issue:
+`#NN -> labels: label-a, label-b -> milestone: title-or-none -> reason: ...`
+
+Rules:
+- Add only existing labels.
+- Preserve unrelated existing labels unless clearly stale.
+- Ensure bug reports have a bug/fix label, feature requests an enhancement/feature label, and docs work a docs label.
+- Assign at most one priority label.
+- Assign milestone only when the issue clearly belongs to an existing milestone or matches the current release.
+- Do not close, assign people, or invent a milestone.
+- Do not edit files; output only the triage plan."""
+
+
+def build_issue_cleanup_prompt(repo_name: str) -> str:
+    """Build a conservative repository-cleanup prompt."""
+    return f"""Perform a conservative cleanup review of repo `{repo_name}` in the iolite-Team org.
+
+Focus on:
+- duplicate or superseded open issues;
+- stale `agent:needs-info`, `agent:working`, and `agent:deferred` labels;
+- issues closed by merged PRs but still left open;
+- stale branches and draft PRs that are no longer actionable;
+- broken or redundant documentation;
+- test gaps and small, safe maintenance tasks.
+
+Rules:
+- Inspect evidence before recommending or making a mutation.
+- Do not close issues or merge, delete, or rewrite content unless the linked evidence is definitive.
+- Prefer comments that explain why an item is stale over destructive cleanup.
+- Do not delete branches, close PRs, or close issues without a concrete linked reason.
+- Do not add duplicate issues for cleanup findings; open a new issue only for a real, scoped gap.
+- Keep changes small and separate; never mix cleanup into an unrelated implementation.
+- Never commit or push secrets, and never mutate `.env`.
+
+Return: actions taken, actions skipped and why, and follow-up issues opened."""
 
 
 def parse_issue_draft(text: str) -> tuple[str, str] | None:

@@ -44,6 +44,39 @@ def classify_failure(text: str) -> str | None:
     return None
 
 
+_RETRY_DELAY_RE = re.compile(r"retrydelay\D{0,6}(\d+)\s*s", re.IGNORECASE)
+_RETRY_IN_RE = re.compile(
+    r"(?:retry|try again|wait)\D{0,15}(\d+)\s*(second|minute|hour)s?\b", re.IGNORECASE)
+_TRANSIENT_RE = re.compile(
+    r"tokens per minute|\btpm\b|rate.?limit|\b429\b|resource.{0,25}exhausted|temporar",
+    re.IGNORECASE)
+_DAILY_RE = re.compile(
+    r"\bdaily\b|per day|\b24 ?hours?\b|resets? (at|in|tomorrow)|free usage limit reached",
+    re.IGNORECASE)
+
+
+def classify_provider_cooldown(text: str, default: int = 3600) -> int:
+    """Cooldown seconds for an exhausted provider, derived from the error.
+
+    Transient limits (per-minute TPM, an explicit retryDelay) recover in
+    minutes and must not be parked for an hour; daily/free-tier caps wait
+    hours; unknown failures keep the configured default.
+    """
+    text = text or ""
+    m = _RETRY_DELAY_RE.search(text)
+    if m:
+        return max(60, min(int(m.group(1)) * 3, 1800))
+    m = _RETRY_IN_RE.search(text)
+    if m:
+        secs = int(m.group(1)) * {"second": 1, "minute": 60, "hour": 3600}[m.group(2).lower()]
+        return max(60, min(secs * 2, 3600))
+    if _DAILY_RE.search(text):
+        return max(default, 6 * 3600)
+    if _TRANSIENT_RE.search(text):
+        return min(default, 300)
+    return default
+
+
 def scrub(text: str, secrets) -> str:
     out = text
     for s in sorted({s for s in secrets if s and len(s) >= 6}, key=len, reverse=True):
@@ -102,10 +135,21 @@ def resolve_crowllm_model(base_url: str, fetcher=None) -> str:
 # repo) because these CLIs' bundled catalogs don't include every provider —
 # verified 2026-12-30: groq/google/openrouter/crowllm work via custom config;
 # kilo has built-in groq/google but its custom-provider schema is broken.
-# Model IDs verified against live catalogs on 2026-12-30.
+# Model IDs verified against live catalogs on 2026-12-30; Ollama checked
+# 2026-12-31 (local, no API key — provider is built whenever opencode is
+# installed; the run fails fast and fails over if Ollama isn't running).
 _GOOGLE_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 _GOOGLE_MODEL = "gemini-3.5-flash-lite"  # gemini-2.5-flash retired for new users
 _GROQ_MODEL_ID = "openai/gpt-oss-120b"  # llama-3.3-70b-versatile retired
+
+def _oc_custom(provider_key, name, base_url, api_key_env, models):
+    """Custom OpenAI-compatible provider config for the opencode CLI."""
+    return {"config_file": "opencode.json", "provider_key": provider_key,
+            "npm": "@ai-sdk/openai-compatible", "name": name,
+            "base_url": base_url, "api_key_env": api_key_env,
+            "models": {short: {"id": mid, "name": mid}
+                       for short, mid in models.items()}}
+
 
 _SPECS = [
     # (name, cli, key_source, inject, model_key, default_model, custom)
@@ -138,6 +182,12 @@ _SPECS = [
     # need credits; on a $0 balance only the :free model works (verified).
     ("kilo-gateway", "kilo", "", {}, "KILO_GATEWAY",
      "kilo/~recursive/flint-latest:free", None),
+    # Ollama: local, completely free, no API key. OpenCode speaks Ollama
+    # natively (no custom config). No .env key is required; the provider is
+    # built whenever the opencode CLI is installed and fails over cleanly if
+    # Ollama isn't running. Set OLLAMA_BASE_URL only if not localhost:11434.
+    ("opencode-ollama", "opencode", "", {"OLLAMA_HOST": "OLLAMA_BASE_URL"}, "OLLAMA",
+     "ollama/llama3.2", None),
     # Key currently exhausted ($0 per-key limit) — kept for when it's topped up.
     ("opencode-openrouter", "opencode", "OPENROUTER_API_KEY",
      {"OPENROUTER_API_KEY": "OPENROUTER_API_KEY"}, "OPENROUTER",
@@ -153,6 +203,77 @@ _SPECS = [
       "npm": "@ai-sdk/openai-compatible", "name": "CrowLLM",
       "base_url": "https://crowllm.com/v1", "api_key_env": "CROWLLM_API_KEY",
       "models": {}}),
+    # --- Additional free-tier / cheap OpenAI-compatible coding APIs ---
+    # Each is built only when its key is present in .env (blank = skipped),
+    # and every model is overridable via LOOP_MODEL_<KEY>. Defaults are
+    # published free-tier models; verify against the provider's catalogue.
+    ("opencode-cerebras", "opencode", "CEREBRAS_API_KEY",
+     {"CEREBRAS_API_KEY": "CEREBRAS_API_KEY"}, "CEREBRAS",
+     "cerebras/qwen-3-32b",
+     _oc_custom("cerebras", "Cerebras", "https://api.cerebras.ai/v1",
+                "CEREBRAS_API_KEY", {"qwen-3-32b": "qwen-3-32b"})),
+    ("opencode-sambanova", "opencode", "SAMBANOVA_API_KEY",
+     {"SAMBANOVA_API_KEY": "SAMBANOVA_API_KEY"}, "SAMBANOVA",
+     "sambanova/DeepSeek-V3.1",
+     _oc_custom("sambanova", "SambaNova", "https://api.sambanova.ai/v1",
+                "SAMBANOVA_API_KEY", {"DeepSeek-V3.1": "DeepSeek-V3.1"})),
+    ("opencode-together", "opencode", "TOGETHER_API_KEY",
+     {"TOGETHER_API_KEY": "TOGETHER_API_KEY"}, "TOGETHER",
+     "together/Qwen2.5-Coder-32B-Instruct",
+     _oc_custom("together", "Together AI", "https://api.together.xyz/v1",
+                "TOGETHER_API_KEY",
+                {"Qwen2.5-Coder-32B-Instruct": "Qwen/Qwen2.5-Coder-32B-Instruct"})),
+    ("opencode-huggingface", "opencode", "HF_TOKEN",
+     {"HF_TOKEN": "HF_TOKEN"}, "HUGGINGFACE",
+     "hf/Qwen2.5-Coder-32B-Instruct",
+     _oc_custom("hf", "Hugging Face", "https://router.huggingface.co/v1",
+                "HF_TOKEN",
+                {"Qwen2.5-Coder-32B-Instruct": "Qwen/Qwen2.5-Coder-32B-Instruct"})),
+    ("opencode-mistral", "opencode", "MISTRAL_API_KEY",
+     {"MISTRAL_API_KEY": "MISTRAL_API_KEY"}, "MISTRAL",
+     "mistral/codestral-latest",
+     _oc_custom("mistral", "Mistral", "https://api.mistral.ai/v1",
+                "MISTRAL_API_KEY", {"codestral-latest": "codestral-latest"})),
+    ("opencode-deepseek", "opencode", "DEEPSEEK_API_KEY",
+     {"DEEPSEEK_API_KEY": "DEEPSEEK_API_KEY"}, "DEEPSEEK",
+     "deepseek/deepseek-flash",
+     _oc_custom("deepseek", "DeepSeek", "https://api.deepseek.com",
+                "DEEPSEEK_API_KEY", {"deepseek-flash": "deepseek-flash"})),
+    ("opencode-fireworks", "opencode", "FIREWORKS_API_KEY",
+     {"FIREWORKS_API_KEY": "FIREWORKS_API_KEY"}, "FIREWORKS",
+     "fireworks/deepseek-v3p1",
+     _oc_custom("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1",
+                "FIREWORKS_API_KEY",
+                {"deepseek-v3p1": "accounts/fireworks/models/deepseek-v3p1"})),
+    # GitHub Models: free tier for PATs with the models permission.
+    ("opencode-githubmodels", "opencode", "GITHUB_MODELS_TOKEN",
+     {"GITHUB_MODELS_TOKEN": "GITHUB_MODELS_TOKEN"}, "GITHUB_MODELS",
+     "ghmodels/gpt-4o-mini",
+     _oc_custom("ghmodels", "GitHub Models", "https://models.github.ai/inference",
+                "GITHUB_MODELS_TOKEN", {"gpt-4o-mini": "openai/gpt-4o-mini"})),
+    # --- More OpenAI-compatible gateways (verified APIs, 2026-12-31) ---
+    ("opencode-siliconflow", "opencode", "SILICONFLOW_API_KEY",
+     {"SILICONFLOW_API_KEY": "SILICONFLOW_API_KEY"}, "SILICONFLOW",
+     "siliconflow/Qwen3-Coder-30B-A3B-Instruct",
+     _oc_custom("siliconflow", "SiliconFlow", "https://api.siliconflow.com/v1",
+                "SILICONFLOW_API_KEY",
+                {"Qwen3-Coder-30B-A3B-Instruct": "Qwen/Qwen3-Coder-30B-A3B-Instruct"})),
+    ("opencode-novita", "opencode", "NOVITA_API_KEY",
+     {"NOVITA_API_KEY": "NOVITA_API_KEY"}, "NOVITA",
+     "novita/deepseek-v4.1-flash",
+     _oc_custom("novita", "Novita AI", "https://api.novita.ai/openai/v1",
+                "NOVITA_API_KEY", {"deepseek-v4.1-flash": "deepseek/deepseek-v4.1-flash"})),
+    ("opencode-chutes", "opencode", "CHUTES_API_KEY",
+     {"CHUTES_API_KEY": "CHUTES_API_KEY"}, "CHUTES",
+     "chutes/Kimi-K2.7-Code",
+     _oc_custom("chutes", "Chutes", "https://llm.chutes.ai/v1",
+                "CHUTES_API_KEY", {"Kimi-K2.7-Code": "moonshotai/Kimi-K2.7-Code"})),
+    # Hyperbolic inference: needs a funded account (personal min. $5).
+    ("opencode-hyperbolic", "opencode", "HYPERBOLIC_API_KEY",
+     {"HYPERBOLIC_API_KEY": "HYPERBOLIC_API_KEY"}, "HYPERBOLIC",
+     "hyperbolic/deepseek-v4.1-flash",
+     _oc_custom("hyperbolic", "Hyperbolic", "https://api.hyperbolic.ai/inference/v1",
+                "HYPERBOLIC_API_KEY", {"deepseek-v4.1-flash": "deepseek-v4.1-flash"})),
 ]
 
 
@@ -232,7 +353,8 @@ def build_providers(settings: Settings, env: dict[str, str],
             custom["models"].setdefault(short, {"id": short, "name": short})
         providers.append(Provider(
             name=name, cli=cli, cli_path=cli_paths[cli], model=model,
-            inject_values={tgt: env.get(src, "") for tgt, src in inject.items()},
+            inject_values={tgt: env.get(src, "") for tgt, src in inject.items()
+                           if env.get(src, "").strip()},
             custom=custom,
             supports_standalone=supports_standalone(cli),
         ))
