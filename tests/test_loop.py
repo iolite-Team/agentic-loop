@@ -349,6 +349,58 @@ class TestConfigAndProviders(unittest.TestCase):
             by_name["opencode-ollama"].inject_values,
             {"OLLAMA_HOST": "http://ollama.local:11434"})
 
+    def test_build_providers_free_coding_providers(self):
+        # The additional free-tier OpenAI-compatible coding providers are
+        # built (with their custom opencode config) when their key is set.
+        env = {"CEREBRAS_API_KEY": "csk-x", "SAMBANOVA_API_KEY": "sn-x",
+               "TOGETHER_API_KEY": "tg-x", "HF_TOKEN": "hf-x",
+               "MISTRAL_API_KEY": "ms-x", "DEEPSEEK_API_KEY": "ds-x",
+               "FIREWORKS_API_KEY": "fw-x", "GITHUB_MODELS_TOKEN": "gh-x"}
+        settings = Settings(repo_root=Path("/tmp"), env=env)
+        providers = build_providers(
+            settings, env,
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertEqual(by_name["opencode-cerebras"].model, "cerebras/qwen-3-32b")
+        self.assertEqual(by_name["opencode-sambanova"].model, "sambanova/DeepSeek-V3.1")
+        self.assertEqual(by_name["opencode-together"].model,
+                         "together/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(by_name["opencode-huggingface"].model,
+                         "hf/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(by_name["opencode-mistral"].model, "mistral/codestral-latest")
+        self.assertEqual(by_name["opencode-deepseek"].model, "deepseek/deepseek-chat")
+        self.assertEqual(by_name["opencode-fireworks"].model, "fireworks/deepseek-v3p1")
+        self.assertEqual(by_name["opencode-githubmodels"].model, "ghmodels/gpt-4o-mini")
+        together = by_name["opencode-together"]
+        self.assertEqual(together.custom["base_url"], "https://api.together.xyz/v1")
+        self.assertEqual(together.custom["api_key_env"], "TOGETHER_API_KEY")
+        self.assertEqual(together.custom["models"]["Qwen2.5-Coder-32B-Instruct"]["id"],
+                         "Qwen/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(together.inject_values, {"TOGETHER_API_KEY": "tg-x"})
+
+    def test_build_providers_skips_free_coding_providers_without_keys(self):
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        providers = build_providers(
+            settings, {},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        names = {p.name for p in providers}
+        for name in ("opencode-cerebras", "opencode-sambanova", "opencode-together",
+                     "opencode-huggingface", "opencode-mistral", "opencode-deepseek",
+                     "opencode-fireworks", "opencode-githubmodels"):
+            self.assertNotIn(name, names)
+
+    def test_free_coding_model_overrides_parse_from_env(self):
+        env = {"LOOP_MODEL_CEREBRAS": "cerebras/llama3.3-70b",
+               "LOOP_MODEL_TOGETHER": "together/Qwen2.5-Coder-32B-Instruct",
+               "LOOP_MODEL_GITHUB_MODELS": "ghmodels/gpt-4o"}
+        settings = Settings.from_env(Path("/tmp"), env=env)
+        self.assertEqual(settings.models["CEREBRAS"], "cerebras/llama3.3-70b")
+        self.assertEqual(settings.models["TOGETHER"],
+                         "together/Qwen2.5-Coder-32B-Instruct")
+        self.assertEqual(settings.models["GITHUB_MODELS"], "ghmodels/gpt-4o")
+
     def test_build_providers_ollama_model_override(self):
         # LOOP_MODEL_OLLAMA overrides the default model.
         settings = Settings.from_env(

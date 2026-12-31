@@ -142,6 +142,15 @@ _GOOGLE_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 _GOOGLE_MODEL = "gemini-3.5-flash-lite"  # gemini-2.5-flash retired for new users
 _GROQ_MODEL_ID = "openai/gpt-oss-120b"  # llama-3.3-70b-versatile retired
 
+def _oc_custom(provider_key, name, base_url, api_key_env, models):
+    """Custom OpenAI-compatible provider config for the opencode CLI."""
+    return {"config_file": "opencode.json", "provider_key": provider_key,
+            "npm": "@ai-sdk/openai-compatible", "name": name,
+            "base_url": base_url, "api_key_env": api_key_env,
+            "models": {short: {"id": mid, "name": mid}
+                       for short, mid in models.items()}}
+
+
 _SPECS = [
     # (name, cli, key_source, inject, model_key, default_model, custom)
     ("opencode-nvidia", "opencode", "buildNvidia",
@@ -194,6 +203,54 @@ _SPECS = [
       "npm": "@ai-sdk/openai-compatible", "name": "CrowLLM",
       "base_url": "https://crowllm.com/v1", "api_key_env": "CROWLLM_API_KEY",
       "models": {}}),
+    # --- Additional free-tier / cheap OpenAI-compatible coding APIs ---
+    # Each is built only when its key is present in .env (blank = skipped),
+    # and every model is overridable via LOOP_MODEL_<KEY>. Defaults are
+    # published free-tier models; verify against the provider's catalogue.
+    ("opencode-cerebras", "opencode", "CEREBRAS_API_KEY",
+     {"CEREBRAS_API_KEY": "CEREBRAS_API_KEY"}, "CEREBRAS",
+     "cerebras/qwen-3-32b",
+     _oc_custom("cerebras", "Cerebras", "https://api.cerebras.ai/v1",
+                "CEREBRAS_API_KEY", {"qwen-3-32b": "qwen-3-32b"})),
+    ("opencode-sambanova", "opencode", "SAMBANOVA_API_KEY",
+     {"SAMBANOVA_API_KEY": "SAMBANOVA_API_KEY"}, "SAMBANOVA",
+     "sambanova/DeepSeek-V3.1",
+     _oc_custom("sambanova", "SambaNova", "https://api.sambanova.ai/v1",
+                "SAMBANOVA_API_KEY", {"DeepSeek-V3.1": "DeepSeek-V3.1"})),
+    ("opencode-together", "opencode", "TOGETHER_API_KEY",
+     {"TOGETHER_API_KEY": "TOGETHER_API_KEY"}, "TOGETHER",
+     "together/Qwen2.5-Coder-32B-Instruct",
+     _oc_custom("together", "Together AI", "https://api.together.xyz/v1",
+                "TOGETHER_API_KEY",
+                {"Qwen2.5-Coder-32B-Instruct": "Qwen/Qwen2.5-Coder-32B-Instruct"})),
+    ("opencode-huggingface", "opencode", "HF_TOKEN",
+     {"HF_TOKEN": "HF_TOKEN"}, "HUGGINGFACE",
+     "hf/Qwen2.5-Coder-32B-Instruct",
+     _oc_custom("hf", "Hugging Face", "https://router.huggingface.co/v1",
+                "HF_TOKEN",
+                {"Qwen2.5-Coder-32B-Instruct": "Qwen/Qwen2.5-Coder-32B-Instruct"})),
+    ("opencode-mistral", "opencode", "MISTRAL_API_KEY",
+     {"MISTRAL_API_KEY": "MISTRAL_API_KEY"}, "MISTRAL",
+     "mistral/codestral-latest",
+     _oc_custom("mistral", "Mistral", "https://api.mistral.ai/v1",
+                "MISTRAL_API_KEY", {"codestral-latest": "codestral-latest"})),
+    ("opencode-deepseek", "opencode", "DEEPSEEK_API_KEY",
+     {"DEEPSEEK_API_KEY": "DEEPSEEK_API_KEY"}, "DEEPSEEK",
+     "deepseek/deepseek-chat",
+     _oc_custom("deepseek", "DeepSeek", "https://api.deepseek.com",
+                "DEEPSEEK_API_KEY", {"deepseek-chat": "deepseek-chat"})),
+    ("opencode-fireworks", "opencode", "FIREWORKS_API_KEY",
+     {"FIREWORKS_API_KEY": "FIREWORKS_API_KEY"}, "FIREWORKS",
+     "fireworks/deepseek-v3p1",
+     _oc_custom("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1",
+                "FIREWORKS_API_KEY",
+                {"deepseek-v3p1": "accounts/fireworks/models/deepseek-v3p1"})),
+    # GitHub Models: free tier for PATs with the models permission.
+    ("opencode-githubmodels", "opencode", "GITHUB_MODELS_TOKEN",
+     {"GITHUB_MODELS_TOKEN": "GITHUB_MODELS_TOKEN"}, "GITHUB_MODELS",
+     "ghmodels/gpt-4o-mini",
+     _oc_custom("ghmodels", "GitHub Models", "https://models.github.ai/inference",
+                "GITHUB_MODELS_TOKEN", {"gpt-4o-mini": "openai/gpt-4o-mini"})),
 ]
 
 
