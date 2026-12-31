@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""aloop — installed Agentic Loop CLI (#51).
+
+Runnable from a checkout (./aloop info); install.sh links/copies
+this into the user's command path.
+"""
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent
+if (_ROOT / "agentic_loop" / "__init__.py").is_file():
+    sys.path.insert(0, str(_ROOT))
+
+from agentic_loop.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

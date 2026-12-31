@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -21,6 +22,66 @@ class State:
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
         tmp.replace(self.path)
+
+    # --- machine-readable status (read by `aloop info`, see status.py) -------
+    # The "status" section is the documented status source for operators:
+    #   pid          process that ran/writes the cycle (liveness check)
+    #   version      installed agentic-loop version when the cycle ran
+    #   phase        "running" while a cycle runs, "idle" after it finishes
+    #   started_at / updated_at / finished_at   epoch seconds
+    #   current_work "owner/repo#N" being worked ("" when idle)
+    #   activity     current activity route (coding, comment_reply, ...)
+    #   provider     provider running the current activity ("" when idle)
+    #   last_cycle   {finished_at, outcome, exhausted, actions[...]} of the
+    #                most recent finished cycle (bounded, truncated strings)
+    def record_status(self, **fields) -> dict:
+        status = self.data.get("status")
+        if not isinstance(status, dict):
+            status = {}
+            self.data["status"] = status
+        status.update(fields)
+        status["updated_at"] = time.time()
+        self.save()
+        return status
+
+    def cycle_started(self, version: str = "") -> dict:
+        prev = self.data.get("status") if isinstance(self.data.get("status"), dict) else {}
+        fields = {
+            "pid": os.getpid(),
+            "version": version,
+            "phase": "running",
+            "started_at": time.time(),
+            "current_work": "",
+            "activity": "",
+            "provider": "",
+        }
+        if prev.get("last_cycle"):
+            fields["last_cycle"] = prev["last_cycle"]
+        return self.record_status(**fields)
+
+    def set_current(self, work: str | None = None, activity: str | None = None,
+                    provider: str | None = None) -> dict:
+        fields = {}
+        if work is not None:
+            fields["current_work"] = work
+        if activity is not None:
+            fields["activity"] = activity
+        if provider is not None:
+            fields["provider"] = provider
+        return self.record_status(**fields)
+
+    def finish_cycle(self, actions, exhausted: bool = False,
+                     outcome: str | None = None) -> dict:
+        now = time.time()
+        last = {
+            "finished_at": now,
+            "outcome": outcome or ("exhausted" if exhausted else "ok"),
+            "exhausted": bool(exhausted),
+            "actions": [str(a)[:300] for a in list(actions)[-20:]],
+        }
+        return self.record_status(
+            phase="idle", current_work="", activity="", provider="",
+            finished_at=now, last_cycle=last)
 
     # --- provider cooldowns -------------------------------------------------
     def provider_cooldown_until(self, name: str) -> float:
@@ -51,6 +112,36 @@ class State:
         current = set(seen.get(key, []))
         current.update(ids)
         seen[key] = sorted(current)[-200:]  # keep state file bounded
+        self.save()
+
+    # --- operator next-work queue -------------------------------------------
+    # Ordered "owner/repo#N" refs the operator asked the loop to work on
+    # before normal priority picking (loop.py --next-work). Consumed first
+    # by run_cycle; an item leaves the queue once processed (worked,
+    # failed, blocked, ineligible, or no longer open) — but stays queued
+    # when providers are exhausted so it is retried next cycle.
+    def next_work(self) -> list[str]:
+        q = self.data.get("next_work", [])
+        return [str(x) for x in q] if isinstance(q, list) else []
+
+    def set_next_work(self, refs: list[str]) -> list[str]:
+        self.data["next_work"] = list(dict.fromkeys(refs))
+        self.save()
+        return self.next_work()
+
+    def add_next_work(self, refs: list[str]) -> list[str]:
+        return self.set_next_work(self.next_work() + list(refs))
+
+    def pop_next_work(self) -> str | None:
+        q = self.next_work()
+        if not q:
+            return None
+        self.data["next_work"] = q[1:]
+        self.save()
+        return q[0]
+
+    def clear_next_work(self) -> None:
+        self.data["next_work"] = []
         self.save()
 
     # --- generic per-issue records ---------------------------------------------

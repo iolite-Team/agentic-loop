@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import prompts
+from . import __version__, prompts
 from .config import Settings
 from .defer import extract_agent_defer, parse_defer_command, resolve_defer_until
 from .messages import render_message
@@ -33,10 +33,17 @@ from .providers import (
     Provider, classify_provider_cooldown, extract_reply_text,
     providers_for_activity, run_provider,
 )
+from .secrets import (
+    SecretFinding, classify_secret_path, format_findings, redact_text,
+    scan_diff, secret_env_values,
+)
 from .state import State
 from .targeting import Selection, TargetError, build_selection
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
+# Queued next-work items are retried until they produce output (a PR),
+# up to this many attempts across cycles, then dropped with a logged reason.
+NEXT_WORK_MAX_ATTEMPTS = 3
 
 
 class WorkflowError(RuntimeError):
@@ -64,6 +71,19 @@ class TargetEligibility:
     @property
     def eligible(self) -> bool:
         return not self.blockers
+
+
+class SecretDetected(WorkflowError):
+    """Raised when the pre-commit secret scan finds credential content.
+
+    Carries safe findings (kind + location only, never the secret value).
+    """
+
+    def __init__(self, findings: list[SecretFinding]):
+        self.findings = findings
+        self.report = format_findings(findings)
+        super().__init__(
+            "refusing to stage/commit secret-bearing content:\n" + self.report)
 
 
 class AllProvidersExhausted(RuntimeError):
@@ -455,6 +475,54 @@ class Workflow:
             else:
                 self._git(cwd, "checkout", "-b", branch)
 
+    def _known_secrets(self) -> list[str]:
+        """Exact secret values to scrub from output (provider keys + env)."""
+        values: list[str] = []
+        for p in getattr(self, "providers", []) or []:
+            values.extend(getattr(p, "inject_values", {}).values())
+        values.extend(secret_env_values(getattr(self.s, "env", {}) or {}))
+        seen: set[str] = set()
+        out: list[str] = []
+        for v in values:
+            if isinstance(v, str) and len(v) >= 6 and v not in seen:
+                seen.add(v)
+                out.append(v)
+        return out
+
+    def _path_secret_findings(self, cwd: Path, paths: list[str]) -> list[SecretFinding]:
+        """Flag secret-bearing file names and symlinks pointing at them.
+
+        Symlinks are inspected with readlink only — the target is never
+        opened/followed, so a link to a file outside the checkout cannot
+        leak its contents into the scan.
+        """
+        findings: list[SecretFinding] = []
+        for p in paths:
+            full = cwd / p
+            try:
+                if full.is_symlink():
+                    target = os.readlink(full)
+                    target_kind = classify_secret_path(target)
+                    if target_kind:
+                        findings.append(SecretFinding(
+                            kind=f"symlink-to-{target_kind}", path=p,
+                            detail=f"link target {target}"))
+                    elif classify_secret_path(p):
+                        # The link itself carries a credential-file name.
+                        findings.append(SecretFinding(
+                            kind=classify_secret_path(p), path=p))
+                    continue
+            except OSError:
+                pass
+            if not full.exists():
+                # Deleted/renamed-away path: removing a secret-bearing file
+                # must not be blocked (scan_diff likewise ignores removals).
+                continue
+            kind = classify_secret_path(p)
+            if kind:
+                findings.append(SecretFinding(kind=kind, path=p))
+        return findings
+
     def _commit_all(self, cwd: Path, message: str) -> str | None:
         # Drop a leftover loop-generated CrowLLM provider config (untracked
         # opencode.json containing our crowllm provider) before committing.
@@ -466,21 +534,79 @@ class Workflow:
             except OSError:
                 pass
         changed = self._changed_paths(cwd)
-        for p in changed:
-            if Path(p).name == ".env" or (p.endswith(".env") and not p.endswith(".env.example")):
-                raise WorkflowError(f"refusing to commit env file: {p}")
+        # 1) Changed paths: env/credential file names + suspicious symlinks,
+        #    checked before anything is staged.
+        findings = self._path_secret_findings(cwd, changed)
+        if findings:
+            raise SecretDetected(findings)
         if not changed:
             return None
         self._git(cwd, "add", "-A")
-        staged = self._git(cwd, "diff", "--cached", "--name-only")
-        if ".env" in [ln.strip() for ln in staged.splitlines()]:
+        staged_names = [ln.strip() for ln in
+                        self._git(cwd, "diff", "--cached", "--name-only").splitlines()
+                        if ln.strip()]
+        # 2) Staged paths (covers untracked directories whose contents only
+        #    become visible after `git add -A`).
+        findings = self._path_secret_findings(cwd, staged_names)
+        # 3) Staged content: scan only added diff lines for token formats,
+        #    private keys, auth headers and credential URLs/query strings.
+        findings.extend(scan_diff(self._git(cwd, "diff", "--cached")))
+        if findings:
+            # Never leave the secret staged: unstage everything, keep the
+            # working tree untouched for the operator to clean.
             self._git(cwd, "reset", check=False)
-            raise WorkflowError("refusing to commit .env")
+            raise SecretDetected(findings)
         self._git(cwd, "commit", "-m", message)
         return self._git(cwd, "rev-parse", "--short", "HEAD").strip()
 
+    def _report_secret_block(self, repo: str, number: int, err: "SecretDetected",
+                             *, pr: bool = False) -> None:
+        """Log + comment a safe warning (kind/location only, no values)."""
+        self.log(f"SECRET SCAN blocked commit for {repo}#{number}:\n{err.report}")
+        body = (
+            "🛑 **Commit blocked by the loop's secret scan.**\n\n"
+            "The loop refused to stage/commit because secret-bearing content or "
+            "credential files were detected in the changes. The secret value is "
+            "not shown here.\n\n"
+            f"```\n{err.report}\n```\n\n"
+            "If this is a real credential, rotate/revoke it, remove it from the "
+            "working tree (and from git history if it was ever committed), then "
+            "comment `/loop retry`."
+        )
+        try:
+            if pr:
+                self.gh.comment_pr(repo, number, body)
+            else:
+                self.gh.comment_issue(repo, number, body)
+        except Exception as e:  # the warning must never crash the cycle
+            self.log(f"secret-block comment failed: {str(e)[:160]}")
+
     def push_branch(self, cwd: Path, branch: str) -> None:
         self._git(cwd, "push", "-u", "origin", branch)
+
+    # -- machine-readable status for `aloop info` (best-effort, never fatal) -----
+    def _status_update(self, **fields) -> None:
+        try:
+            self.state.record_status(**fields)
+        except Exception as e:  # status telemetry must never break a cycle
+            self.log(f"status recording failed (continuing): {e}")
+
+    def _status_cycle_started(self, dry_run: bool) -> None:
+        if dry_run:
+            return
+        try:
+            self.state.cycle_started(__version__)
+        except Exception as e:
+            self.log(f"status recording failed (continuing): {e}")
+
+    def _status_cycle_finished(self, actions, dry_run: bool,
+                                exhausted: bool = False) -> None:
+        if dry_run:
+            return
+        try:
+            self.state.finish_cycle(actions, exhausted=exhausted)
+        except Exception as e:
+            self.log(f"status recording failed (continuing): {e}")
 
     # -- agent execution -----------------------------------------------------------
     def _run_agent(self, prompt: str, cwd: Path, activity: str = "coding"):
@@ -497,6 +623,7 @@ class Workflow:
                 self.log(f"provider {p.name}: in cooldown, skipping")
                 continue
             self.log(f"agent run via {p.name} (model {p.model}) in {cwd}")
+            self._status_update(activity=activity, provider=p.name)
             res = run_provider(p, prompt, cwd, base_env, self.s.agent_timeout_seconds)
             last = res
             if res.ok:
@@ -548,12 +675,17 @@ class Workflow:
     def _run_tests(self, cmd: list[str] | None, cwd: Path) -> tuple[bool | None, str]:
         if cmd is None:
             return None, "no test command discovered"
+        known = self._known_secrets()
         if self.test_runner is not None:
-            return self.test_runner(cmd, cwd)
+            ok, output = self.test_runner(cmd, cwd)
+            # Redact even injected/fake runner output: tests assert on this
+            # boundary and production callers pass real output through it.
+            return ok, redact_text(output or "", known)
         try:
             r = subprocess.run(cmd, cwd=cwd, timeout=self.s.test_timeout_seconds,
                                capture_output=True, text=True)
-            return r.returncode == 0, ((r.stdout or "") + (r.stderr or ""))[-3000:]
+            combined = (r.stdout or "") + (r.stderr or "")
+            return r.returncode == 0, redact_text(combined, known)[-3000:]
         except subprocess.TimeoutExpired:
             return False, "[loop] test command timed out"
 
@@ -659,6 +791,7 @@ class Workflow:
                 names = selection.names
         if manual_target:
             actions.append(f"target: {selection.describe()}")
+        self._status_cycle_started(dry_run)
         actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log,
                               only_repo=only_repo)
         pr_actioned = False
@@ -670,7 +803,14 @@ class Workflow:
                         continue
                     if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
                         continue
-                    act = self._handle_pr(full, name, pr, me, dry_run)
+                    try:
+                        act = self._handle_pr(full, name, pr, me, dry_run)
+                    except AllProvidersExhausted:
+                        raise
+                    except Exception as e:
+                        # One bad PR (e.g. merge conflict) must never kill
+                        # the cycle — issues still need picking/working.
+                        act = f"{full}#{pr['number']}: PR handling failed: {e}"
                     if act:
                         actions.append(act)
                         pr_actioned = True
@@ -692,6 +832,7 @@ class Workflow:
                 # sufficiency) and process it at most once — never fall back to
                 # priority picking another issue.
                 actions += self._run_pinned_issue(selection, me, now, dry_run)
+                self._status_cycle_finished(actions, dry_run)
                 return {"actions": actions, "exhausted": False, "me": me}
             # Pick issues and work them. If one can't be done right now
             # (agent failure, no changes, deferred, needs-info), record why
@@ -701,6 +842,86 @@ class Workflow:
             worked = 0
             attempts = 0
             attempted: set[str] = set()
+            # Operator next-work queue (--next-work) takes precedence over
+            # priority picking. Each queued issue is safety-checked with
+            # the same gates as a forced target and processed once per
+            # cycle; it leaves the queue only when it produces output
+            # (kind == "worked"), after NEXT_WORK_MAX_ATTEMPTS without
+            # output, or when closed/ineligible. Provider exhaustion
+            # propagates before any dequeue, so the item stays queued.
+            if dry_run and self.state.next_work():
+                actions.append(f"[dry-run] next-work queue: "
+                               f"{', '.join(self.state.next_work())} (would be worked first)")
+            while (not dry_run and self.state.next_work()
+                   and attempts < self.s.max_attempts_per_cycle
+                   and worked < self.s.max_issues_per_cycle):
+                ref = self.state.next_work()[0]
+                repo_full, _sep, num = ref.rpartition("#")
+                try:
+                    number = int(num)
+                except ValueError:
+                    self.state.pop_next_work()
+                    actions.append(f"next-work {ref}: malformed ref — dropped from queue")
+                    continue
+                qname = repo_full.split("/", 1)[-1] if "/" in repo_full else repo_full
+                qname = next((n for n in names if n.lower() == qname.lower()), None)
+                if qname is None:
+                    break  # outside this cycle's scope; queue waits
+                located = self._find_open_issue([qname], number)
+                if located is None:
+                    self.state.pop_next_work()
+                    self.state.data.get("next_work_attempts", {}).pop(ref, None)
+                    self.state.save()
+                    actions.append(f"next-work {ref}: no longer open — dropped from queue")
+                    continue
+                full, name, issue = located
+                elig = self._evaluate_target(full, issue, me, now)
+                if elig.blockers:
+                    self.state.pop_next_work()
+                    self.state.data.get("next_work_attempts", {}).pop(ref, None)
+                    self.state.save()
+                    actions.append(f"next-work {ref}: NOT eligible "
+                                   f"({'; '.join(elig.blockers)}) — dropped from queue")
+                    continue
+                key = f"{full}#{issue['number']}"
+                attempted.add(key)
+                attempts += 1
+                try:
+                    act, kind = self._process_issue(full, name, issue, me, dry_run)
+                except AllProvidersExhausted:
+                    raise  # stays queued; retried when providers recover
+                except Exception as e:
+                    act, kind = f"{key}: processing failed: {e}", "failed"
+                if kind == "worked":
+                    # Output produced (PR opened/merged) — dequeue for good.
+                    self.state.data.get("next_work_attempts", {}).pop(ref, None)
+                    self.state.pop_next_work()
+                else:
+                    # No output: stay queued and retry next cycle (one
+                    # queued attempt per cycle), up to the attempt bound.
+                    attempts_map = self.state.data.setdefault("next_work_attempts", {})
+                    attempts_map[ref] = int(attempts_map.get(ref, 0)) + 1
+                    made = attempts_map[ref]
+                    if made >= NEXT_WORK_MAX_ATTEMPTS:
+                        self.state.pop_next_work()
+                        attempts_map.pop(ref, None)
+                        self.state.save()
+                        actions.append(
+                            f"next-work {ref}: giving up after {made} attempts "
+                            "without output — dropped from queue")
+                    else:
+                        self.state.save()
+                        actions.append(
+                            f"next-work {ref}: no output yet "
+                            f"(attempt {made}/{NEXT_WORK_MAX_ATTEMPTS}) — stays queued")
+                if act:
+                    actions.append(f"next-work {ref}: {act}")
+                if kind == "failed":
+                    retry_at = now + timedelta(seconds=self.s.failed_retry_seconds)
+                    self.state.record_issue(key, failed_until=retry_at.isoformat())
+                elif kind == "worked":
+                    worked += 1
+                break  # one queued attempt per cycle; retry next cycle
             while attempts < self.s.max_attempts_per_cycle:
                 picked = None
                 for name in names:
@@ -717,7 +938,12 @@ class Workflow:
                 key = f"{full}#{issue['number']}"
                 attempted.add(key)
                 attempts += 1
-                act, kind = self._process_issue(full, name, issue, me, dry_run)
+                try:
+                    act, kind = self._process_issue(full, name, issue, me, dry_run)
+                except AllProvidersExhausted:
+                    raise
+                except Exception as e:
+                    act, kind = f"{key}: processing failed: {e}", "failed"
                 if act:
                     actions.append(act)
                 if kind == "failed" and not dry_run:
@@ -743,7 +969,9 @@ class Workflow:
                         actions.append(act)
         except AllProvidersExhausted as e:
             actions.append(f"ALL PROVIDERS EXHAUSTED ({', '.join(e.tried)}) — back off and retry later")
+            self._status_cycle_finished(actions, dry_run, exhausted=True)
             return {"actions": actions, "exhausted": True, "me": me}
+        self._status_cycle_finished(actions, dry_run)
         return {"actions": actions, "exhausted": False, "me": me}
 
     # -- forced-target eligibility (#9) ------------------------------------------------
@@ -1050,7 +1278,8 @@ class Workflow:
             labels = {str(l).lower() for l in issue.get("labels", [])}
             # Excluded ("least-preferred") labels make the issue ineligible for
             # normal selection — it is never forced just because it ranks high.
-            if labels & excluded:
+            # Skippable only when LOOP_ALLOW_ISSUE_SKIP is true.
+            if labels & excluded and self.s.allow_issue_skip:
                 continue
             if self.s.label_needs_info in labels:
                 # Unblock when the author answered our detail request.
@@ -1074,9 +1303,10 @@ class Workflow:
             if assignees and not mine and not stale:
                 continue  # assigned to a human/other (not stale)
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
-            if skip_keys and f"{repo}#{issue['number']}" in skip_keys:
+            if (skip_keys and f"{repo}#{issue['number']}" in skip_keys
+                    and self.s.allow_issue_skip):
                 continue  # already attempted this cycle — don't retry it now
-            if rec.get("pr_opened"):
+            if rec.get("pr_opened") and self.s.allow_issue_skip:
                 continue  # handled by PR-feedback path
             failed_until = rec.get("failed_until", "")
             if failed_until:
@@ -1084,7 +1314,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: failed recently, "
                                  f"retry after {failed_until}")
                         continue
@@ -1095,7 +1325,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: deferred until {deferred}")
                         continue
                     # Deferral expired — resume automatically.
@@ -1572,6 +1802,7 @@ class Workflow:
             return (f"[dry-run] {key} '{issue['title']}' score={score} milestone={ms} "
                     f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}",
                     "skipped")
+        self._status_update(current_work=key)
         # FIRST THING: assign ourselves, then immediately post the static
         # on-it comment from messages.ini (default "On it!") — before
         # milestone, labels, or any model call, so the author sees the
@@ -1646,6 +1877,38 @@ class Workflow:
                 comment=("🤖 Agent run failed — details are in the loop log. "
                          "I removed myself; a later cycle may retry."))
 
+        # Force output: a run that changes nothing — including one that
+        # only REFUSES/DEFERs — is not accepted. Re-prompt in-process with
+        # escalating pressure (bounded by LOOP_FORCE_RETRIES) before the
+        # defer/no-changes paths below get their say.
+        for force_attempt in range(self.s.force_retries):
+            if outcome["changed"]:
+                break
+            was_defer = bool(extract_agent_defer(outcome.get("agent_text", "")))
+            self.log(f"{key}: agent produced no changes"
+                     f"{' (DEFER)' if was_defer else ''} — force retry "
+                     f"{force_attempt + 1}/{self.s.force_retries}")
+            force_prompt = prompt + (
+                f"\n\n## FORCE RETRY {force_attempt + 1}/{self.s.force_retries} "
+                "— previous attempt produced NO file changes. "
+                "No file changes = failure. Do not refuse, do not DEFER, "
+                "do not ask for more detail, and do not reply with a plan "
+                "only. You MUST create or modify files in this run. If "
+                "the full scope is too large, implement a working "
+                "subset/skeleton with tests NOW and list assumptions in "
+                "your final summary. Write code first, run the tests, "
+                "iterate until green.")
+            outcome = self._agent_and_test(
+                cwd, force_prompt,
+                {"repo": repo, "issue": issue, "branch": branch},
+                activity="coding")
+            if not outcome["agent_ok"]:
+                return self._register_failure(
+                    key, repo, n, issue, me,
+                    f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
+                    comment=("🤖 Agent run failed — details are in the loop log. "
+                             "I removed myself; a later cycle may retry."))
+
         # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
         agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
         if agent_defer:
@@ -1681,7 +1944,14 @@ class Workflow:
                 blocked = "tests are failing"
         scope = scope_for_paths(changed)
         title = f"{detect_type(issue)}({scope}): {clean_title(issue['title'])} (#{n})"
-        sha = self._commit_all(cwd, title)
+        try:
+            sha = self._commit_all(cwd, title)
+        except SecretDetected as e:
+            # Never push secret-bearing changes; warn the operator and let
+            # the failed-issue cooldown stop immediate re-picking.
+            self._report_secret_block(repo, n, e)
+            return (f"{key}: commit blocked by secret scan — operator warned "
+                     f"({len(e.findings)} finding(s))", "failed")
         self.push_branch(cwd, branch)
         test_evidence = test_command_str(outcome["test_cmd"]) or "none discovered"
         test_result = "PASS" if outcome["tests_ok"] else ("FAIL" if outcome["tests_ok"] is False else "waived (docs-only / no harness)")
@@ -1775,6 +2045,7 @@ class Workflow:
             if bypass_merge:
                 return f"[dry-run] {key}: admin-bypass — would re-run tests and merge (no approval)"
             return None
+        self._status_update(current_work=key)
         if feedback:
             has_changes = any(r["state"] == "CHANGES_REQUESTED" for r in reviews)
             kind = classify_feedback(feedback, has_changes)
@@ -1808,7 +2079,12 @@ class Workflow:
                 return f"{key}: feedback seen, agent could not address it"
             self.state.mark_comments_seen(key, list(dict.fromkeys(new_ids + all_ids)))
             btype = pr["head_ref"].split("/")[0]
-            sha = self._commit_all(cwd, f"{btype}(review): address PR feedback (#{issue_number})")
+            try:
+                sha = self._commit_all(
+                    cwd, f"{btype}(review): address PR feedback (#{issue_number})")
+            except SecretDetected as e:
+                self._report_secret_block(repo, n, e, pr=True)
+                return f"{key}: feedback fix commit blocked by secret scan — operator warned"
             if sha:
                 self.push_branch(cwd, pr["head_ref"])
             test_cmd = test_command_str(outcome["test_cmd"]) or "none (docs-only)"
@@ -1830,7 +2106,13 @@ class Workflow:
                 self.gh.comment_pr(repo, n,
                     f"🤖 {why.capitalize()}, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
                 return f"{key}: {why} but tests failing — not merging"
-            self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
+            try:
+                self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
+            except Exception as e:
+                # Conflicts / failing checks / branch protection: report and
+                # move on. Never let one unmergeable PR kill the cycle
+                # (this crash-looped the daemon on a conflicting PR).
+                return f"{key}: merge failed ({e}) — needs maintainer action"
             self.gh.comment_issue(repo, issue_number,
                                   f"🤖 PR #{n} {why} + tests passed — merged (squash).")
             self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n)

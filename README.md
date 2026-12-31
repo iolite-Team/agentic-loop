@@ -36,6 +36,7 @@ own machine or server; it is not a hosted service.
 | --- | --- |
 | Install and configure a machine | [`install.sh`](install.sh) and [Deploy on a new PC](#deploy-on-a-new-pc-one-script) |
 | Check credentials and provider routes | [`python3 loop.py --doctor`](#run-it-manually) |
+| Check status without running a cycle | `aloop info` (installed by `install.sh`) |
 | Preview a cycle without making changes | [`python3 loop.py --dry-run`](#run-it-manually) |
 | Learn the issue, test, and merge gates | [What a cycle does](#what-a-cycle-does) and [Safety rules](#safety-rules-baked-in) |
 | Configure providers or task routing | [Provider setup](#providers-keys--opencodekilo-rotation) and [`activities.ini`](#task-routing-activitiesini) |
@@ -141,7 +142,26 @@ python3 loop.py --once --issue https://github.com/iolite-Team/agentic-loop/issue
 
 # inspect the resolved target + every eligibility check, change nothing
 python3 loop.py --dry-run --issue iolite-Team/agentic-loop#9
+
+# set the loop's next work: queued issues are worked before normal
+# priority picking, in the order given (daemon picks them up next cycle)
+python3 loop.py --next-work iolite-Team/agentic-loop#51 iolite-Team/agentic-loop#38
+python3 loop.py --next-work-list
+python3 loop.py --next-work-clear
 ```
+
+**Next-work queue.** `--next-work` persists an ordered queue in
+`runtime/state.json` (refs must name a repo: `OWNER/REPO#N`). Each cycle
+works the head of the queue first — still through the same safety gates
+as a forced target — and keeps it queued until it produces output (a
+PR), retrying once per cycle up to 3 attempts before dropping it with a
+logged reason. Queued issues that are closed or ineligible are dropped;
+when all providers are exhausted the item stays queued. A pinned
+`--issue` cycle takes precedence and leaves the queue untouched.
+Agent runs that change nothing / only DEFER are re-prompted in-process
+with escalating force (`LOOP_FORCE_RETRIES`, default 2) instead of
+being accepted: no file changes = failure, write a subset/skeleton with
+tests now and list assumptions.
 
 **Precedence (unambiguous):**
 
@@ -189,6 +209,11 @@ normal PR flow.
    `LOOP_LABEL_LEAST_PREFERRED` (labels that make an issue ineligible); the
    critical/high/medium/low priority order is preserved unless a preferred
    label overrides it.
+   By default (`LOOP_ALLOW_ISSUE_SKIP=false`) the loop does **not** skip an
+   issue for bookkeeping reasons — already attempted this cycle, in a
+   failure/deferral cooldown, or with a PR already open: it works on an
+   issue until it is done. Set `LOOP_ALLOW_ISSUE_SKIP=true` to restore the
+   skip behavior.
    **If the picked issue can't be done right now** (agent failure, no
    changes, deferred), the loop records why and **moves on to the next
    issue in the same cycle** — up to `LOOP_MAX_ATTEMPTS_PER_CYCLE` (5)
@@ -321,7 +346,7 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 | `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ⚠️ free-tier TPM (transient, auto-cools) |
 | `kilo-google` | kilo | `GEMINI_API_KEY` → `GOOGLE_GENERATIVE_AI_API_KEY` | `google/gemini-3.5-flash-lite` (kilo built-in) | ✅ working |
 | `kilo-gateway` | kilo | — (needs `kilo auth login`) | `kilo/~recursive/flint-latest:free` | ✅ working on `:free` only ($0 balance) |
-| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ daily free limit (resets daily) |
+| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/muse-ember-1.1-free` | ⏳ daily free limit (resets daily) |
 | `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ⚠️ 8k TPM: text activities only, never coding |
 | `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
 | `opencode-cerebras` | opencode | `CEREBRAS_API_KEY` | `cerebras/qwen-3-32b` (override via `LOOP_MODEL_CEREBRAS`) | free tier |
@@ -500,7 +525,9 @@ Org/home: `LOOP_ORG=iolite-Team`, `LOOP_HOME` (default: parent of this
 repo), `LOOP_OPERATOR_GITHUB` (ping target; default your `gh` user).
 Throughput: `LOOP_MAX_ISSUES_PER_CYCLE=1` (PRs per cycle),
 `LOOP_MAX_ATTEMPTS_PER_CYCLE=5` (issue attempts incl. failures),
-`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown).
+`LOOP_FAILED_RETRY_SECONDS=3600` (failed-issue cooldown),
+`LOOP_ALLOW_ISSUE_SKIP=false` (don't skip issues in `_pick_issue`;
+set true to skip already-attempted/failed/deferred/open-PR issues).
 Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
 `LOOP_AGENT_TIMEOUT_SECONDS=1800`, `LOOP_TEST_TIMEOUT_SECONDS=600`,
 `LOOP_RETRY_AFTER_SECONDS=3600`, `LOOP_POLL_SECONDS=300`,
@@ -591,10 +618,57 @@ on ubuntu-latest, macos-latest and windows-latest on every push and PR.
   ruleset), squash/rebase only, branches auto-delete on merge.
 - One issue at a time by default; dirty checkouts are skipped, not reset.
 
+## Installed CLI: `aloop`
+
+`install.sh` installs an `aloop` command into the user's command path
+(`~/.local/bin/aloop` by default; override with `AL_LOOP_BIN_DIR`).
+The command is a small launcher; the implementation is
+`agentic_loop/cli.py` (also runnable from a checkout: `./aloop info`).
+
+Commands:
+
+- `aloop info` — read-only status report. It reads the
+  machine-readable `status` section of `runtime/state.json`
+  (written by the loop's cycle tracking) and never writes state. It
+  reports:
+  - loop running/idle/stale and the installed version,
+  - active agent/provider, current work, last cycle,
+  - configured agents (from the registry) with their actions and
+    permissions,
+  - configured provider credentials: key names only, with
+    present/missing (never values),
+  - registry validation problems.
+- `aloop version` (or `aloop --version`) — installed version.
+- `aloop help` — usage.
+
+Missing, stale, or unreadable status is reported explicitly; the CLI
+never writes state.
+
+## Agent registry (`agents.ini`)
+
+`agents.ini` is the canonical registry of which agent handles each
+responsibility/action and which permissions that agent has or
+needs. Actions: `issue_triage`, `issue_creation`, `coding`, `repair`,
+`pr_feedback`, `comment_reply`, `merge`, `handoff`. Agents:
+`loop`, `opencode`, `kilo`, `human`. It is cross-checked against the
+per-activity provider routes in `activities.ini` by
+`validate_registry` / `load_registry_checked` (run by `aloop info`
+and `python3 loop.py --doctor`). Keep it updated whenever agents,
+actions, or permissions change.
+
+## Versioning
+
+agentic-loop uses semantic versions. The version lives in
+`agentic_loop/__init__.py` (`__version__`, currently `0.1.0`).
+Bump it in a PR; `aloop version` and `aloop info` report the
+installed version, and `install.sh` prints the version when it
+installs `aloop`. Releases are tagged `v<version>`.
+
 ## Layout
 
 ```
 loop.py                  entry shim
+aloop                   CLI shim (info/version; installed by install.sh)
 agentic_loop/
   config.py              .env parsing + Settings
   messages.py            static comment templates (messages.ini)
@@ -602,13 +676,17 @@ agentic_loop/
   github.py              gh-based GitHub client + org repo sync
   workflow.py            the cycle: PR feedback, issues, tests, PRs, merges
   prompts.py             agent prompts + GitHub comments
-  state.py               runtime/state.json (cooldowns, cursors)
+  state.py               runtime/state.json (cooldowns, cursors, status)
+  status.py              `aloop info`: status collection + rendering
+  cli.py                 aloop CLI entry (info/version)
+  registry.py            agents.ini registry loading + validation
   main.py                --doctor/--once/--daemon/--dry-run
-install.sh               one-script deploy (deps, clone, env, schedule, doctor)
+install.sh               one-script deploy (deps, clone, env, schedule, doctor, aloop)
 deploy/                  systemd + cron templates
 tests/test_loop.py       offline tests (fakes + temp git repos, no keys spent)
 .env.example             provider keys + every LOOP_* setting
 activities.ini           per-activity provider routing (fallback order)
+agents.ini               canonical agent responsibility/action/permission registry
 messages.ini             static comment templates (kickoff "On it!")
 .env                     real keys — gitignored, local only
 runtime/                 state + logs — gitignored

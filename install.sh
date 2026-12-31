@@ -12,7 +12,8 @@
 #
 # Safe parts: installs missing tools it can (git/python3/gh/opencode/kilo),
 # clones/pulls every repo in the org into LOOP_HOME, creates .env from
-# .env.example if missing (chmod 600), installs the schedule, runs doctor.
+# .env.example if missing (chmod 600), installs the schedule, installs
+# the aloop CLI, runs doctor.
 # Never prints or commits secrets. Re-running is idempotent.
 set -euo pipefail
 
@@ -105,6 +106,18 @@ if ! have kilo && ! have kilocode && [ "$SKIP_DEPS" = 0 ]; then
   info "kilo missing — trying npm @kilocode/cli"
   have npm && { npm install -g @kilocode/cli >/dev/null 2>&1 || warn "kilo install failed — see https://kilo.ai/docs/code-with-ai/platforms/cli"; }
 fi
+
+# --- 1b. aloop CLI (info/version) into the user's command path -------------
+AL_LOOP_BIN_DIR="${AL_LOOP_BIN_DIR:-${HOME}/.local/bin}"
+mkdir -p "$AL_LOOP_BIN_DIR"
+AL_LOOP_BIN="$AL_LOOP_BIN_DIR/aloop"
+if ln -sf "$REPO_DIR/aloop" "$AL_LOOP_BIN" 2>/dev/null; then
+  :
+else
+  printf '#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, "%s")\nfrom agentic_loop.cli import main\nraise SystemExit(main())\n' "$REPO_DIR" > "$AL_LOOP_BIN"
+  chmod +x "$AL_LOOP_BIN"
+fi
+info "aloop CLI installed: $AL_LOOP_BIN (version $(cd "$REPO_DIR" && "$PYTHON" -c 'import agentic_loop; print(agentic_loop.__version__)'))"
 
 # --- 2. clone / sync every org repo -------------------------------------------
 mkdir -p "$LOOP_HOME" "$REPO_DIR/runtime/logs"
@@ -216,6 +229,7 @@ State     : $REPO_DIR/runtime/state.json
 
 Manual runs:
   cd "$REPO_DIR" && python3 loop.py --doctor     # check everything
+  aloop info                                     # installed CLI status (read-only)
   cd "$REPO_DIR" && python3 loop.py --dry-run    # plan a cycle, change nothing
   cd "$REPO_DIR" && python3 loop.py --once       # one cycle now
   cd "$REPO_DIR" && python3 loop.py --daemon     # continuous until killed

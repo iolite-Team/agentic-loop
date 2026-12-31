@@ -3,12 +3,14 @@
 Run: python3 -m unittest discover -s tests -v
 """
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +30,10 @@ from agentic_loop.providers import (
     AgentResult, Provider, build_providers, classify_failure, classify_provider_cooldown,
     extract_reply_text, providers_for_activity, resolve_crowllm_model, run_provider, scrub,
 )
+from agentic_loop.secrets import (
+    REDACTED, RedactingLogFilter, classify_secret_path, format_findings,
+    is_secret_env_key, redact_text, scan_diff, scan_text, secret_env_values,
+)
 from agentic_loop.state import State
 import agentic_loop.github as gh_mod
 from agentic_loop.defer import (
@@ -42,7 +48,7 @@ from agentic_loop.targeting import (
     TargetError, build_selection, parse_issue_arg, parse_repo_arg,
 )
 from agentic_loop.workflow import (
-    Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
+    SecretDetected, Workflow, author_replied_since, branch_name, classify_feedback, detect_type,
     discover_test_command, is_stale_assignment, item_covered, next_milestone_title,
     parse_closes_refs, parse_roadmap_items, pick_milestone, priority_rank, score_issue,
 )
@@ -243,6 +249,12 @@ def make_temp_repo(home: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 class TestConfigAndProviders(unittest.TestCase):
+    def test_allow_issue_skip_env_parses(self):
+        settings = Settings.from_env(Path("/tmp"), env={"LOOP_ALLOW_ISSUE_SKIP": "true"})
+        self.assertTrue(settings.allow_issue_skip)
+        settings = Settings.from_env(Path("/tmp"), env={})
+        self.assertFalse(settings.allow_issue_skip)
+
     def test_parse_env_text(self):
         env = parse_env_text('# c\nexport A=1\nB="two"\nC=\nA=last\nbadline\n')
         self.assertEqual(env, {"A": "last", "B": "two", "C": ""})
@@ -725,7 +737,7 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(ni, [])
 
     def test_no_changes_is_silent_retry_not_needs_info(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
 
         def idle_agent(prompt, cwd):
             return SimpleNamespace(ok=True, provider_name="p", classification=None,
@@ -741,6 +753,46 @@ class TestWorkflow(unittest.TestCase):
         comments = [c[3] for c in gh.calls_of("comment_issue")]
         self.assertFalse(any("no changes" in c for c in comments), comments)
         self.assertTrue(any("moving on" in a for a in result["actions"]))
+
+    def test_force_retry_after_no_changes_produces_output(self):
+        # First agent reply changes nothing; the loop force-reprompts with
+        # an escalating "write files now" prompt and the run then works.
+        wf, gh, _repo, _s = self._setup()
+        calls = []
+
+        def seq_agent(prompt, cwd):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="", text="plan only, no edits")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = seq_agent
+        wf.run_cycle()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(any("FORCE RETRY" in c for c in calls[1:]), calls)
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertTrue(rec.get("pr_opened"), rec)
+
+    def test_force_retry_after_defer_produces_output(self):
+        # A DEFER-only first reply is not accepted when nothing changed:
+        # force-retry first, honour DEFER only after retries are exhausted.
+        wf, gh, _repo, _s = self._setup()
+        calls = []
+
+        def seq_agent(prompt, cwd):
+            calls.append(prompt)
+            if len(calls) == 1:
+                return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                       returncode=0, output_tail="",
+                                       text="Cannot do this.\nDEFER: 24h — needs hardware")
+            return fake_agent(prompt, cwd)
+        wf.agent_runner = seq_agent
+        wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        rec = wf.state.issue_record("iolite-Team/testrepo#42")
+        self.assertTrue(rec.get("pr_opened"), rec)
+        self.assertFalse(rec.get("deferred_until", ""), rec)
 
     def test_no_changes_auto_defers_after_max_failures(self):
         wf, gh, _repo, _s = self._setup()
@@ -896,6 +948,28 @@ class TestWorkflow(unittest.TestCase):
         log = subprocess.run(["git", "log", "--oneline"], cwd=repo,
                              capture_output=True, text=True).stdout
         self.assertIn("seed", log)
+
+
+    def test_run_cycle_records_idle_status(self):
+        # A real cycle leaves a machine-readable "status" section:
+        # phase idle + the last cycle's outcome/actions.
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.run_cycle()
+        status = wf.state.data.get("status")
+        self.assertIsNotNone(status)
+        self.assertEqual(status["phase"], "idle")
+        self.assertEqual(status["current_work"], "")
+        self.assertEqual(status["last_cycle"]["outcome"], "ok")
+        self.assertTrue(status["last_cycle"]["actions"])
+
+    def test_dry_run_records_no_status(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue()]
+        wf.run_cycle(dry_run=True)
+        self.assertNotIn("status", wf.state.data)
 
 
 class TestMaintenancePrompts(unittest.TestCase):
@@ -1172,7 +1246,7 @@ class TestIssuePreferencePolicy(unittest.TestCase):
     def test_excluded_labels_are_ineligible(self):
         # An excluded ("least-preferred") label makes the issue ineligible even
         # though it has the highest priority.
-        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         crit_excluded = self._issue(1, ["priority: critical", "stale"], "2026-01-01T00:00:00Z")
         low_ok = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
         gh.issues[repo] = [crit_excluded, low_ok]
@@ -1180,7 +1254,7 @@ class TestIssuePreferencePolicy(unittest.TestCase):
         self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
 
     def test_all_excluded_returns_none(self):
-        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         gh.issues[repo] = [self._issue(1, ["priority: critical", "stale"],
                                        "2026-01-01T00:00:00Z")]
         now = datetime(2026, 1, 20, tzinfo=timezone.utc)
@@ -1189,7 +1263,7 @@ class TestIssuePreferencePolicy(unittest.TestCase):
     def test_excluded_issue_skipped_even_when_loop_assigned(self):
         # Excluded labels override resume-my-own: a loop-assigned but excluded
         # issue is not forced; the loop falls to an eligible issue instead.
-        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         mine_excluded = self._issue(1, ["priority: low", "stale"], "2026-01-01T00:00:00Z")
         mine_excluded["assignees"] = ["loop-bot"]
         other_ok = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
@@ -1414,7 +1488,7 @@ class TestDefer(unittest.TestCase):
         self.assertIsNone(extract_agent_defer("all tests passed"))
 
     def test_defer_command_skips_pick_and_confirms(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", comment_cursor=500)
@@ -1449,7 +1523,7 @@ class TestDefer(unittest.TestCase):
         self.assertTrue(any("Undeferred" in c for c in comments), comments)
 
     def test_pick_skips_deferred_and_resumes_when_expired(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
         wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
@@ -1460,7 +1534,7 @@ class TestDefer(unittest.TestCase):
         self.assertEqual(wf.state.issue_record(f"{repo}#42").get("deferred_until", ""), "")
 
     def test_agent_defer_marker(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
 
@@ -1478,7 +1552,7 @@ class TestDefer(unittest.TestCase):
                             for c in comments), comments)
 
     def test_auto_defer_after_repeated_failures(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue()]
 
@@ -2013,7 +2087,7 @@ class TestMoveOn(unittest.TestCase):
         return wf, gh, repo_path, settings
 
     def test_failed_issue_moves_to_next_in_same_cycle(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Broken thing"),
                            make_issue(number=11, title="Good thing")]
@@ -2039,7 +2113,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(any("PR #" in a for a in result["actions"]))
 
     def test_failed_issue_is_skipped_during_cooldown(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Broken thing")]
 
@@ -2056,7 +2130,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
 
     def test_attempts_cap_limits_failures_per_cycle(self):
-        wf, gh, _repo, _s = self._setup(max_attempts_per_cycle=2)
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True, max_attempts_per_cycle=2)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=n, title=f"Broken {n}") for n in (10, 11, 12)]
 
@@ -2103,6 +2177,64 @@ class TestMoveOn(unittest.TestCase):
         self.assertEqual(merges, [("merge_pr", "iolite-Team/testrepo", 12, True)])
         self.assertTrue(any("admin-bypass" in c[3] for c in gh.calls_of("comment_issue")))
 
+    def test_admin_bypass_merge_failure_is_reported_not_raised(self):
+        # A conflicting/unmergeable PR must not kill the cycle: merge_pr
+        # raising GhError becomes a reported action, and issue work proceeds.
+        wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
+        head = "feat/42-add-counter-widget"
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text("x\n")
+        (repo_path / "tests" / "test_feature.py").write_text(
+            "import unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_feature(self):\n"
+            "        self.assertTrue(Path('feature.txt').exists())\n")
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat: x")
+        gh.prs["iolite-Team/testrepo"] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": head, "base_ref": "development", "html_url": "",
+            "draft": False, "body": "", "issue_number": 42}]
+        gh.issues["iolite-Team/testrepo"] = [make_issue(number=43, title="Other work")]
+        wf.state.data["prs"] = {"iolite-Team/testrepo#12": {"issue_number": 42, "branch": head}}
+
+        def failing_merge(*a, **kw):
+            raise GhError("merge conflict")
+        gh.merge_pr = failing_merge
+        result = wf.run_cycle()  # must not raise
+        self.assertTrue(any("merge failed" in a for a in result["actions"]), result["actions"])
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)  # issue #43 still worked
+
+    def test_run_cycle_survives_handle_pr_crash(self):
+        # Even an unexpected _handle_pr exception is isolated per-PR.
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good thing")]
+        gh.prs[repo] = [{
+            "number": 12, "title": "feat: x (#42)", "author": "loop-bot",
+            "head_ref": "feat/42-add-counter-widget", "base_ref": "development",
+            "html_url": "", "draft": False, "body": "", "issue_number": 42}]
+
+        def boom(*a, **kw):
+            raise RuntimeError("kaboom")
+        wf._handle_pr = boom
+        result = wf.run_cycle()
+        self.assertTrue(any("PR handling failed" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+
+    def test_run_cycle_survives_process_issue_crash(self):
+        wf, gh, _repo, _s = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Good thing")]
+
+        def boom(*a, **kw):
+            raise RuntimeError("kaboom")
+        wf._process_issue = boom
+        result = wf.run_cycle()
+        self.assertTrue(any("processing failed" in a for a in result["actions"]),
+                        result["actions"])
+
     def test_admin_bypass_blocks_merge_when_tests_fail(self):
         wf, gh, repo_path, _s = self._setup(merge_mode="admin-bypass")
         head = "feat/42-add-counter-widget"
@@ -2122,7 +2254,7 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(any("Not merging" in c[3] for c in gh.calls_of("comment_pr")))
 
     def test_agent_defer_also_moves_on(self):
-        wf, gh, _repo, _s = self._setup()
+        wf, gh, _repo, _s = self._setup(allow_issue_skip=True)
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Needs hardware"),
                            make_issue(number=11, title="Good thing")]
@@ -2142,6 +2274,178 @@ class TestMoveOn(unittest.TestCase):
         self.assertFalse(any("moving on" in a and "#10" in a for a in result["actions"]))
 
 
+class TestGitHubPagination(unittest.TestCase):
+    """Offline pagination tests for the GitHub REST helpers. No network, no keys."""
+
+    @contextmanager
+    def _fake_run(self, stdout: str = "", by_path: dict[str, str] | None = None):
+        """Patch subprocess.run to return the given stdout; yield (mock, call log).
+
+        ``by_path`` maps a path substring to the stdout returned for matching
+        calls; calls matching no substring fall back to ``stdout``. This lets a
+        single fake serve different responses for different endpoints (e.g.
+        conversation comments vs. inline review comments).
+        """
+        calls: list[list[str]] = []
+
+        def fake_run(args, cwd=None, input=None, **kwargs):
+            calls.append(list(args))
+            text = " ".join(args)
+            out = stdout
+            if by_path:
+                for sub, resp in by_path.items():
+                    if sub in text:
+                        out = resp
+                        break
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        with mock.patch.object(gh_mod.subprocess, "run", side_effect=fake_run) as m:
+            yield m, calls
+
+    def _issue(self, number: int, created_at: str) -> dict:
+        return {
+            "number": number, "title": f"issue {number}",
+            "body": "", "user": {"login": "alice"},
+            "labels": [], "assignees": [], "milestone": None,
+            "created_at": created_at, "updated_at": created_at, "html_url": "",
+        }
+
+    def test_api_list_first_page_only(self):
+        g = gh_mod.GitHub("org")
+        page = [self._issue(1, "2026-01-01T00:00:00Z")]
+        with self._fake_run(json.dumps(page)) as (_p, calls):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual(items, page)
+        self.assertIn("--paginate", calls[0])
+
+    def test_api_list_multi_page_concatenated(self):
+        g = gh_mod.GitHub("org")
+        p1 = [self._issue(1, "2026-01-01T00:00:00Z")]
+        p2 = [self._issue(2, "2026-01-02T00:00:00Z"),
+              self._issue(3, "2026-01-03T00:00:00Z")]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)) as (_p, calls):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual([it["number"] for it in items], [1, 2, 3])
+        self.assertIn("--paginate", calls[0])
+
+    def test_api_list_multi_page_newline_separated(self):
+        g = gh_mod.GitHub("org")
+        stdout = (json.dumps([self._issue(1, "2026-01-01T00:00:00Z")]) + "\n"
+                  + json.dumps([self._issue(2, "2026-01-02T00:00:00Z")]))
+        with self._fake_run(stdout):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual([it["number"] for it in items], [1, 2])
+
+    def test_api_list_empty_result(self):
+        g = gh_mod.GitHub("org")
+        with self._fake_run("[]"):
+            self.assertEqual(g._api_list("repos/org/repo/issues?state=open&per_page=100"), [])
+        with self._fake_run(""):
+            self.assertEqual(g._api_list("repos/org/repo/issues?state=open&per_page=100"), [])
+
+    def test_api_list_single_object_page(self):
+        g = gh_mod.GitHub("org")
+        with self._fake_run(json.dumps({"number": 9})):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual(items, [{"number": 9}])
+
+    def test_list_open_issues_consumes_all_pages_and_sorts(self):
+        # Page 1 has the newer issue, page 2 the older one: created_at sort
+        # must still hold across the page boundary.
+        g = gh_mod.GitHub("org")
+        p1 = [self._issue(10, "2026-01-02T00:00:00Z")]
+        p2 = [self._issue(11, "2026-01-01T00:00:00Z")]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)) as (_p, calls):
+            issues = g.list_open_issues("org/repo")
+        self.assertEqual([it["number"] for it in issues], [11, 10])
+        self.assertIn("--paginate", calls[0])
+        # pull_request entries are filtered out
+        p1_pr = [dict(self._issue(12, "2026-01-05T00:00:00Z"), pull_request={})]
+        with self._fake_run(json.dumps(p1_pr)):
+            self.assertEqual(g.list_open_issues("org/repo"), [])
+
+    def test_list_open_milestones_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"number": 1, "title": "m1", "due_on": "2026-02-01T00:00:00Z"}]
+        p2 = [{"number": 2, "title": "m2", "due_on": "2026-03-01T00:00:00Z"}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            ms = g.list_open_milestones("org/repo")
+        self.assertEqual([m["number"] for m in ms], [1, 2])
+
+    def test_list_open_prs_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"number": 20, "title": "pr 20", "user": {"login": "alice"},
+               "head": {"ref": "feature/20"}, "base": {"ref": "development"},
+               "html_url": "", "draft": False, "merged_at": None}]
+        p2 = [{"number": 21, "title": "pr 21", "user": {"login": "bob"},
+               "head": {"ref": "feature/21"}, "base": {"ref": "development"},
+               "html_url": "", "draft": True, "merged_at": None}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            prs = g.list_open_prs("org/repo")
+        self.assertEqual([p["number"] for p in prs], [20, 21])
+        self.assertEqual(prs[0]["draft"], False)
+        self.assertEqual(prs[1]["draft"], True)
+
+    def test_list_merged_prs_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"number": 30, "title": "pr 30", "merged_at": "2026-01-01T00:00:00Z"}]
+        p2 = [{"number": 31, "title": "pr 31", "merged_at": "2026-01-02T00:00:00Z"},
+              {"number": 32, "title": "pr 32", "merged_at": None}]  # not merged -> filtered
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            merged = g.list_merged_prs("org/repo")
+        self.assertEqual([p["number"] for p in merged], [30, 31])
+
+    def test_issue_comments_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"id": 100, "user": {"login": "alice"}, "body": "c1",
+               "created_at": "2026-01-01T00:00:00Z"}]
+        p2 = [{"id": 101, "user": {"login": "bob"}, "body": "c2",
+               "created_at": "2026-01-02T00:00:00Z"}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            comments = g.issue_comments("org/repo", 7)
+        self.assertEqual([c["id"] for c in comments], ["100", "101"])
+        self.assertEqual([c["body"] for c in comments], ["c1", "c2"])
+
+    def test_pr_reviews_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"id": 200, "user": {"login": "alice"}, "state": "APPROVED",
+               "body": "lgtm"}]
+        p2 = [{"id": 201, "user": {"login": "bob"}, "state": "CHANGES_REQUESTED",
+               "body": "fix this"}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            reviews = g.pr_reviews("org/repo", 7)
+        self.assertEqual([r["id"] for r in reviews], ["200", "201"])
+        self.assertEqual([r["state"] for r in reviews], ["APPROVED", "CHANGES_REQUESTED"])
+
+    def test_pr_comments_conversation_and_inline_multi_page(self):
+        g = gh_mod.GitHub("org")
+        convo = [{"id": 300, "user": {"login": "alice"}, "body": "convo c"}]
+        inline = [{"id": 301, "user": {"login": "bob"}, "body": "inline c"}]
+        with self._fake_run(
+            "",
+            by_path={
+                "/issues/": json.dumps(convo),
+                "/pulls/": json.dumps(inline),
+            },
+        ) as (_p, calls):
+            comments = g.pr_comments("org/repo", 7)
+        self.assertEqual([c["id"] for c in comments], ["issue-300", "review-301"])
+        self.assertEqual([c["body"] for c in comments], ["convo c", "inline c"])
+        self.assertEqual(len(calls), 2)  # conversation endpoint + inline endpoint
+
+    def test_org_repos_dedup_preserves_order(self):
+        g = gh_mod.GitHub("org")
+        # --jq ".[].name" emits one name per line; simulate duplicates across pages.
+        out = "alpha\nbeta\nalpha\ngamma\nbeta\n"
+        with self._fake_run(out) as (_p, calls):
+            names = g.org_repos()
+        self.assertEqual(names, ["alpha", "beta", "gamma"])
+        self.assertIn("--paginate", calls[0])
+
+    def test_org_repos_empty(self):
+        g = gh_mod.GitHub("org")
+        with self._fake_run(""):
+            self.assertEqual(g.org_repos(), [])
 class TestOnItDedupe(unittest.TestCase):
     def test_no_duplicate_on_it_when_github_already_has_it(self):
         tmp = tempfile.mkdtemp()
@@ -2740,6 +3044,372 @@ class TestMainTargetCli(unittest.TestCase):
         rc = main_mod.main(["--dry-run", "--issue", "42"])
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+
+    def test_next_work_queues_refs_and_clears(self):
+        import json as _json
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
+                            "testrepo#7"])
+        self.assertEqual(rc, 0)
+        # State file written under the patched settings' runtime dir.
+        import glob as _glob
+        files = _glob.glob("/tmp/tmp*/runtime/state.json")
+        data = {}
+        for f in files:
+            try:
+                data = _json.load(open(f))
+            except Exception:
+                continue
+            if data.get("next_work"):
+                break
+        self.assertEqual(data.get("next_work"),
+                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
+
+    def test_next_work_bare_number_rejected(self):
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "42"])
+        self.assertEqual(rc, 2)
+
+
+class TestSecretRedaction(unittest.TestCase):
+    """Secret detection/redaction hardening (issue #24).
+
+    Fixture credentials are assembled by concatenation so this file never
+    contains a literal credential-shaped string: the loop's own pre-commit
+    scan must stay clean when it later commits changes to this test file.
+    No real credentials are used anywhere.
+    """
+
+    def _wf(self, tmp, env=None):
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        settings = Settings(repo_root=Path(tmp), env=env or {}, home=home,
+                            operator="loop-bot")
+        wf = Workflow(settings, FakeGitHub(), [],
+                      State(Path(tmp) / "state.json"), log=lambda *a: None)
+        return wf, repo_path
+
+    def test_redacts_known_token_formats(self):
+        token = "ghp_" + "A" * 36
+        jwt_tail = "b" * 10 + "." + "c" * 10
+        cases = [
+            (f"leaked {token} end", token, REDACTED),
+            ("key " + "sk-" + "b" * 32 + " end", "sk-" + "b" * 32, REDACTED),
+            ("g " + "gsk_" + "C" * 30, "gsk_" + "C" * 30, REDACTED),
+            ("g " + "AIza" + "D" * 35, "AIza" + "D" * 35, REDACTED),
+            ("aws " + "AKIA" + "E" * 16 + " done", "AKIA" + "E" * 16, REDACTED),
+            ("jwt eyJ" + "a" * 10 + "." + jwt_tail + " x", jwt_tail, REDACTED),
+        ]
+        for text, secret, marker in cases:
+            out = redact_text(text)
+            self.assertNotIn(secret, out, text)
+            self.assertIn(marker, out, text)
+
+    def test_redacts_structural_secrets_preserving_context(self):
+        url = "https://user:" + "passw0rd9" + "@example.com/path"
+        out = redact_text("see " + url + " now")
+        self.assertEqual(out, f"see https://{REDACTED}@example.com/path now")
+
+        query = "GET /x?" + "api_key=" + "q" * 24 + "&page=2 HTTP"
+        out = redact_text(query)
+        self.assertIn(f"api_key={REDACTED}&page=2", out)
+        self.assertNotIn("q" * 24, out)
+
+        header_secret = "t9" * 12
+        out = redact_text("Authorization: Bearer " + header_secret)
+        self.assertEqual(out, f"Authorization: Bearer {REDACTED}")
+
+        block = ("-----BEGIN PRIVATE " + "KEY-----\nQUJDREVGR0hJSg==\n"
+                 "-----END PRIVATE " + "KEY-----")
+        out = redact_text(block)
+        self.assertIn(f"{REDACTED} private-key material", out)
+        self.assertNotIn("QUJDREVGR0hJSg==", out)
+
+        assignment = 'api_token = "' + "abc123def456ghi789" + '"'
+        out = redact_text(assignment)
+        self.assertEqual(out, f'api_token = "{REDACTED}"')
+
+    def test_placeholders_and_templates_survive(self):
+        for text in ("OPENCODE_API_KEY=dummy-not-real",
+                     "KEY=${GROQ_API_KEY}",
+                     "token = 'replace-me-123456'",
+                     "password = 'correcthorsebattery'"):
+            self.assertEqual(redact_text(text), text, text)
+
+    def test_known_values_scrubbed_without_pattern(self):
+        known = "fixture-secret-value-9876"
+        self.assertEqual(redact_text(f"the value is {known} ok", [known]),
+                         "the value is *** ok")
+        self.assertEqual(scrub(f"x {known}", [known]), "x ***")
+
+    def test_scan_text_reports_kind_without_value(self):
+        token = "ghp_" + "A" * 36
+        findings = scan_text(f"line1\nleak {token}\n", path="a.py")
+        self.assertEqual([(f.kind, f.path, f.line) for f in findings],
+                         [("github-token", "a.py", 2)])
+        report = format_findings(findings)
+        self.assertNotIn(token, report)
+        self.assertIn("[github-token]", report)
+
+    def test_scan_diff_added_lines_only_and_line_numbers(self):
+        token = "ghp_" + "A" * 36
+        old_token = "ghp_" + "B" * 36
+        diff = "\n".join([
+            "diff --git a/a.py b/a.py",
+            "--- a/a.py",
+            "+++ b/a.py",
+            "@@ -1,2 +1,3 @@",
+            " context",
+            f"+leaked = '{token}'",
+            f"-old = '{old_token}'",
+            " tail",
+        ])
+        findings = scan_diff(diff)
+        self.assertEqual([(f.kind, f.path, f.line) for f in findings],
+                         [("github-token", "a.py", 2)])
+        self.assertNotIn(token, format_findings(findings))
+
+    def test_classify_secret_paths(self):
+        for p in (".env", "config/.env.local", "prod.env", "id_rsa",
+                  "deploy/key.pem", "credentials.json"):
+            self.assertIsNotNone(classify_secret_path(p), p)
+        for p in (".env.example", "env.example", "src/app.py",
+                  "agentic_loop/secrets.py"):
+            self.assertIsNone(classify_secret_path(p), p)
+
+    def test_secret_env_values(self):
+        self.assertEqual(
+            secret_env_values({"OPENCODE_API_" + "KEY": "abc12345",
+                               "HOME": "/home/user0", "SHORT_TOKEN": "x1"}),
+            ["abc12345"])
+        self.assertTrue(is_secret_env_key("OPENCODE_API_KEY"))
+        self.assertFalse(is_secret_env_key("HOME"))
+        self.assertFalse(is_secret_env_key("KEYBOARD"))
+
+    def test_log_filter_redacts_message_args(self):
+        token = "ghp_" + "A" * 36
+        record = logging.LogRecord("t", logging.INFO, "x.py", 1,
+                                   "failed with %s", (token,), None)
+        self.assertTrue(RedactingLogFilter(()).filter(record))
+        self.assertNotIn(token, record.msg)
+        self.assertEqual(record.args, ())
+
+    def test_github_comment_and_issue_redact(self):
+        token = "ghp_" + "A" * 36
+        g = GitHub("org")
+        with mock.patch.object(g, "_api_json", return_value={}) as m:
+            g.comment_issue("o/r", 7, f"see {token}")
+        body = m.call_args.args[2]["body"]
+        self.assertNotIn(token, body)
+        self.assertIn(REDACTED, body)
+        with mock.patch.object(g, "_api_json",
+                               return_value={"number": 5, "html_url": "u"}) as m:
+            g.create_issue("o/r", f"leak {token}", f"body {token}")
+        payload = m.call_args.args[2]
+        self.assertNotIn(token, payload["title"])
+        self.assertNotIn(token, payload["body"])
+
+    def test_run_tests_output_redacted(self):
+        token = "ghp_" + "A" * 36
+        known = "fixture-secret-value-9876"
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, _repo = self._wf(tmp, env={"MY_TOKEN": known})
+            wf.test_runner = lambda cmd, cwd: (False, f"boom {known} and {token}")
+            ok, out = wf._run_tests(["true"], Path(tmp))
+            self.assertFalse(ok)
+            self.assertNotIn(known, out)
+            self.assertNotIn(token, out)
+            self.assertIn(REDACTED, out)
+
+    def test_commit_all_blocks_secret_content_and_env_file(self):
+        token = "ghp_" + "A" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, repo = self._wf(tmp)
+            (repo / "leaky.txt").write_text(f"token = {token}\n")
+            with self.assertRaises(SecretDetected) as cm:
+                wf._commit_all(repo, "feat: leaky")
+            self.assertIn("leaky.txt", str(cm.exception))
+            self.assertNotIn(token, str(cm.exception))
+            staged = subprocess.run(
+                ["git", "diff", "--cached", "--name-only"], cwd=repo,
+                capture_output=True, text=True).stdout.strip()
+            self.assertEqual(staged, "")  # nothing secret left staged
+            (repo / "leaky.txt").unlink()
+            (repo / ".env").write_text("MY_TOKEN=" + "z" * 20 + "\n")
+            with self.assertRaises(SecretDetected):
+                wf._commit_all(repo, "feat: env")
+
+    def test_commit_all_allows_env_template_and_secret_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, repo = self._wf(tmp)
+            (repo / ".env.example").write_text(
+                "MY_TOKEN=\n# set locally, never commit real values\n")
+            self.assertTrue(wf._commit_all(repo, "docs: env template"))
+            tracked = repo / "key.pem"
+            tracked.write_text("not a real key\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "add pem fixture")
+            tracked.unlink()
+            # Deleting a secret-named file must not be blocked.
+            self.assertTrue(wf._commit_all(repo, "chore: remove pem"))
+
+    def test_path_findings_symlink_deleted_and_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wf, repo = self._wf(tmp)
+            outside = Path(tmp) / "secret.env"
+            outside.write_text("MY_TOKEN=" + "z" * 20 + "\n")
+            (repo / "link.txt").symlink_to(outside)
+            findings = wf._path_secret_findings(repo, ["link.txt"])
+            self.assertEqual([f.kind for f in findings], ["symlink-to-env-file"])
+            self.assertEqual(wf._path_secret_findings(repo, ["gone.pem"]), [])
+            (repo / "gone.pem").write_text("x\n")
+            kinds = [f.kind for f in wf._path_secret_findings(repo, ["gone.pem"])]
+            self.assertEqual(kinds, ["key-file"])
+
+class TestAllowIssueSkip(unittest.TestCase):
+    """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = []
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        return wf, gh, repo
+
+    def test_default_allows_excluded_label_issue(self):
+        wf, gh, repo = self._setup(label_least_preferred=["stale"])
+        gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
+        picked = wf._pick_issue(repo, "loop-bot")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["number"], 1)
+
+    def test_default_allows_already_attempted_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        picked = wf._pick_issue(repo, "loop-bot", skip_keys={f"{repo}#42"})
+        self.assertIsNotNone(picked)
+
+    def test_default_allows_pr_opened_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", pr_opened=True)
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_default_allows_failed_cooldown_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", failed_until="2099-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_default_allows_deferred_issue(self):
+        wf, gh, repo = self._setup()
+        gh.issues[repo] = [make_issue()]
+        wf.state.record_issue(f"{repo}#42", deferred_until="2099-01-01T00:00:00Z")
+        self.assertIsNotNone(wf._pick_issue(repo, "loop-bot"))
+
+    def test_opt_in_flag_skips_excluded_label_issue(self):
+        wf, gh, repo = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
+        gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
+
+
+class TestNextWorkQueue(unittest.TestCase):
+    """Operator next-work queue (--next-work): consumed before priority picks."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path
+
+    def test_queued_issue_worked_before_higher_priority(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Low queued"),
+                           make_issue(number=11, title="High unqueued",
+                                      labels=["priority: critical"])]
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        self.assertTrue(any("next-work" in a and "#10" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertTrue(wf.state.issue_record(f"{repo}#10").get("pr_opened"))
+        self.assertEqual(wf.state.next_work(), [])  # consumed
+
+    def test_ineligible_queued_issue_dropped_and_next_worked(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Deferred queued"),
+                           make_issue(number=11, title="Good thing")]
+        wf.state.record_issue(f"{repo}#10", deferred_until="2099-01-01T00:00:00Z")
+        wf.state.set_next_work([f"{repo}#10", f"{repo}#11"])
+        result = wf.run_cycle()
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertEqual(wf.state.next_work(), [])
+        self.assertTrue(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
+
+    def test_dry_run_does_not_pop_queue(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued")]
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle(dry_run=True)
+        self.assertTrue(any("next-work" in a for a in result["actions"]), result["actions"])
+        self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
+
+    def test_failed_queued_issue_stays_queued_then_gives_up(self):
+        # No output -> item stays queued across cycles (one attempt per
+        # cycle), and is dropped only after NEXT_WORK_MAX_ATTEMPTS tries.
+        wf, gh, _repo = self._setup(auto_defer=False, max_attempts_per_cycle=1,
+                                     force_retries=0)
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued stubborn")]
+        wf.agent_runner = lambda prompt, cwd: SimpleNamespace(
+            ok=True, provider_name="p", classification=None, returncode=0,
+            output_tail="", text="nothing")
+        ref = f"{repo}#10"
+        wf.state.set_next_work([ref])
+        wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [ref])
+        wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [ref])
+        result = wf.run_cycle()
+        self.assertEqual(wf.state.next_work(), [])
+        self.assertTrue(any("giving up" in a for a in result["actions"]),
+                        result["actions"])
+
+    def test_exhausted_providers_keep_queue(self):
+        from agentic_loop.workflow import AllProvidersExhausted
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued")]
+
+        def boom(*a, **kw):
+            raise AllProvidersExhausted(["x"])
+        wf._process_issue = boom
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle()
+        self.assertTrue(result["exhausted"])
+        self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
+
 
 if __name__ == "__main__":
     unittest.main()

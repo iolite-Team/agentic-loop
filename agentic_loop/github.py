@@ -8,26 +8,9 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote
 
-# GitHub list endpoints return at most 100 items per page. The page walk
-# below is bounded so an unexpected/looping response can never run forever
-# (100 pages * 100 items = 10,000 records per listing).
-MAX_LIST_PAGES = 100
-
-
-def _with_page(path: str, page: int) -> str:
-    """Return ``path`` with its ``page`` query parameter set to ``page``.
-
-    Existing query parameters (``state``, ``per_page``, ...) are preserved;
-    any prior ``page`` value is replaced so pages never duplicate.
-    """
-    parts = urlsplit(path)
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if k != "page"]
-    query.append(("page", str(page)))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                       urlencode(query), parts.fragment))
+from .secrets import redact_text
 
 
 class GhError(RuntimeError):
@@ -51,6 +34,32 @@ def _git(args: list[str], cwd: Path) -> str:
     return _run(["git", *args], cwd=cwd)
 
 
+def _decode_pages(out: str) -> list[dict]:
+    """Decode one or more concatenated JSON documents into a flat item list.
+
+    ``gh api --paginate`` prints each page's body as its own JSON document
+    (for list endpoints, e.g. ``[{...}][{...}]``, possibly newline-separated),
+    so decode them one at a time and flatten the result.
+    """
+    data: list[dict] = []
+    decoder = json.JSONDecoder()
+    text = out.strip()
+    idx = 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = decoder.raw_decode(text, idx)
+        idx = end
+        if isinstance(obj, list):
+            data.extend(obj)
+        elif isinstance(obj, dict):
+            data.append(obj)
+    return data
+
+
 class GitHub:
     def __init__(self, org: str):
         self.org = org
@@ -60,15 +69,15 @@ class GitHub:
         return _run(["gh", "api", "user", "--jq", ".login"]).strip()
 
     def org_repos(self) -> list[str]:
-        repos = self._api_list_all(f"orgs/{self.org}/repos?per_page=100")
-        names: list[str] = []
+        out = _run(["gh", "api", "--paginate", f"orgs/{self.org}/repos",
+                    "--jq", ".[].name"])
         seen: set[str] = set()
-        for repo in repos:
-            name = (repo or {}).get("name")
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            names.append(name)
+        names: list[str] = []
+        for ln in out.splitlines():
+            name = ln.strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
         return names
 
     def repo_default_branch(self, repo: str) -> str:
@@ -92,36 +101,19 @@ class GitHub:
         return json.loads(out) if out.strip() else {}
 
     def _api_list(self, path: str) -> list[dict]:
-        out = _run(["gh", "api", path])
-        data = json.loads(out) if out.strip() else []
-        return data if isinstance(data, list) else []
+        """Return every item from a paginated REST list endpoint.
 
-    def _api_list_all(self, path: str) -> list[dict]:
-        """Fetch every page of a GitHub list endpoint.
-
-        Walks ``?page=N`` starting at 1 until a page comes back empty or
-        shorter than the requested ``per_page`` (the partial last page).
-        The walk is capped at ``MAX_LIST_PAGES`` as a safety bound. Pages
-        are disjoint by number, so items are concatenated in order.
+        Uses ``gh api --paginate`` so all pages are consumed (gh follows the
+        ``Link``/next-page metadata) instead of stopping after the default
+        100-result page. Each page body is a separate JSON document; they are
+        decoded and flattened into one list.
         """
-        query = dict(parse_qsl(urlsplit(path).query))
-        try:
-            per_page = int(query.get("per_page", "100"))
-        except (TypeError, ValueError):
-            per_page = 100
-        items: list[dict] = []
-        for page in range(1, MAX_LIST_PAGES + 1):
-            batch = self._api_list(_with_page(path, page))
-            if not batch:
-                break
-            items.extend(batch)
-            if len(batch) < per_page:
-                break
-        return items
+        out = _run(["gh", "api", "--paginate", path])
+        return _decode_pages(out)
 
     # -- issues ---------------------------------------------------------------------
     def list_open_issues(self, repo: str) -> list[dict]:
-        items = self._api_list_all(f"repos/{repo}/issues?state=open&per_page=100")
+        items = self._api_list(f"repos/{repo}/issues?state=open&per_page=100")
         issues = []
         for it in items:
             if "pull_request" in it:
@@ -140,7 +132,8 @@ class GitHub:
         return sorted(issues, key=lambda i: i["created_at"])
 
     def create_issue(self, repo: str, title: str, body: str) -> dict:
-        data = self._api_json("POST", f"repos/{repo}/issues", {"title": title, "body": body})
+        payload = {"title": redact_text(title or ""), "body": redact_text(body or "")}
+        data = self._api_json("POST", f"repos/{repo}/issues", payload)
         return {"number": data.get("number", 0), "url": data.get("html_url", "")}
 
     def patch_issue(self, repo: str, number: int, payload: dict) -> None:
@@ -156,7 +149,10 @@ class GitHub:
         self.patch_issue(repo, number, {"milestone": milestone_number})
 
     def comment_issue(self, repo: str, number: int, body: str) -> None:
-        self._api_json("POST", f"repos/{repo}/issues/{number}/comments", {"body": body})
+        # Persistence boundary: never send a credential to GitHub even if an
+        # upstream redaction step was missed.
+        self._api_json("POST", f"repos/{repo}/issues/{number}/comments",
+                       {"body": redact_text(body or "")})
 
     def comment_pr(self, repo: str, number: int, body: str) -> None:
         # PR conversation comments live on the issue thread endpoint.
@@ -183,7 +179,7 @@ class GitHub:
 
     # -- milestones -------------------------------------------------------------------
     def list_open_milestones(self, repo: str) -> list[dict]:
-        items = self._api_list_all(f"repos/{repo}/milestones?state=open&per_page=100")
+        items = self._api_list(f"repos/{repo}/milestones?state=open&per_page=100")
         return [{"number": m["number"], "title": m.get("title", ""),
                  "due_on": m.get("due_on")} for m in items]
 
@@ -194,11 +190,11 @@ class GitHub:
 
     # -- pull requests ------------------------------------------------------------------
     def list_open_prs(self, repo: str) -> list[dict]:
-        items = self._api_list_all(f"repos/{repo}/pulls?state=open&per_page=100")
+        items = self._api_list(f"repos/{repo}/pulls?state=open&per_page=100")
         return [self._pr_dict(p) for p in items]
 
     def list_merged_prs(self, repo: str, per_page: int = 50) -> list[dict]:
-        items = self._api_list_all(f"repos/{repo}/pulls?state=closed&per_page={per_page}")
+        items = self._api_list(f"repos/{repo}/pulls?state=closed&per_page={per_page}")
         merged = [p for p in items if p.get("merged_at")]
         return [self._pr_dict(p) for p in merged]
 
@@ -216,7 +212,7 @@ class GitHub:
         }
 
     def issue_comments(self, repo: str, number: int) -> list[dict]:
-        items = self._api_list_all(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        items = self._api_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
         return [{"id": str(c.get("id")), "author": (c.get("user") or {}).get("login", ""),
                  "body": c.get("body") or "", "created_at": c.get("created_at", "")}
                 for c in items]
@@ -228,13 +224,13 @@ class GitHub:
         self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": False})
 
     def pr_reviews(self, repo: str, number: int) -> list[dict]:
-        items = self._api_list_all(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        items = self._api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
         return [{"id": str(r.get("id")), "author": (r.get("user") or {}).get("login", ""),
                  "state": r.get("state", ""), "body": r.get("body") or ""} for r in items]
 
     def pr_comments(self, repo: str, number: int) -> list[dict]:
-        convo = self._api_list_all(f"repos/{repo}/issues/{number}/comments?per_page=100")
-        inline = self._api_list_all(f"repos/{repo}/pulls/{number}/comments?per_page=100")
+        convo = self._api_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        inline = self._api_list(f"repos/{repo}/pulls/{number}/comments?per_page=100")
         out = []
         for c in convo:
             out.append({"id": f"issue-{c.get('id')}",
@@ -250,7 +246,7 @@ class GitHub:
                   draft: bool = False, cwd: Path | None = None,
                   reviewers: list[str] | None = None) -> dict:
         args = ["gh", "pr", "create", "-R", repo, "--base", base, "--head", head,
-                "--title", title, "--body", body]
+                "--title", redact_text(title or ""), "--body", redact_text(body or "")]
         if draft:
             args.append("--draft")
         for r in (reviewers or []):

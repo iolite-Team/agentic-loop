@@ -195,6 +195,7 @@ class Settings:
     merge_mode: str = "approved"  # approved | admin-bypass
     max_issues_per_cycle: int = 1
     max_repair_attempts: int = 2
+    force_retries: int = 2  # in-process re-prompts when an agent run changes nothing / only defers
     agent_timeout_seconds: int = 1800
     test_timeout_seconds: int = 600
     retry_after_seconds: int = 3600  # wait before retrying exhausted providers
@@ -233,6 +234,9 @@ class Settings:
     # one only after LOOP_FAILED_RETRY_SECONDS.
     max_attempts_per_cycle: int = 5  # issue attempts (incl. failures) per cycle
     failed_retry_seconds: int = 3600  # cooldown before re-picking a failed issue
+    # When false (default), _pick_issue does not skip issues for bookkeeping
+    # reasons (already attempted this cycle, in a failure/deferral cooldown).
+    allow_issue_skip: bool = False
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -308,6 +312,7 @@ class Settings:
             merge_mode=merge_mode,
             max_issues_per_cycle=max(1, _int(merged, "LOOP_MAX_ISSUES_PER_CYCLE", 1)),
             max_repair_attempts=max(0, _int(merged, "LOOP_MAX_REPAIR_ATTEMPTS", 2)),
+            force_retries=max(0, _int(merged, "LOOP_FORCE_RETRIES", 2)),
             agent_timeout_seconds=max(60, _int(merged, "LOOP_AGENT_TIMEOUT_SECONDS", 1800)),
             test_timeout_seconds=max(30, _int(merged, "LOOP_TEST_TIMEOUT_SECONDS", 600)),
             retry_after_seconds=max(60, _int(merged, "LOOP_RETRY_AFTER_SECONDS", 3600)),
@@ -334,6 +339,7 @@ class Settings:
             max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
+            allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
             messages_file=messages_file,
             messages=messages,
         )
