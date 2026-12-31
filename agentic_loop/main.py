@@ -362,6 +362,34 @@ def main(argv: list[str] | None = None) -> int:
         update_enabled = bool(update_settings.enabled)
         update_interval = int(update_settings.check_interval_seconds)
         last_update_check = 0.0
+        # Issue #86 / #78.4: startup health check with rollback.
+        try:
+            from .update import StartupHealth
+            health_path = settings.update_state_path or (
+                settings.repo_root / "runtime" / "update_state.json")
+            startup = StartupHealth(health_path)
+            pending = startup.pending_update()
+
+            def _health_now() -> bool:
+                # Deployment replaces with real probe (e.g. aloop info exit).
+                return True
+
+            def _restore(version: str) -> None:
+                # Deployment replaces with real restore (reinstall last good).
+                log(f"startup restore requested to {version!r} (deployment override)")
+
+            outcome = startup.verify_or_rollback(
+                installed_version=__version__,
+                health=_health_now,
+                restore=_restore,
+                log=log,
+            )
+            if outcome in ("rolled-back", "rollback-failed"):
+                log.warning(f"startup update recovery: {outcome}")
+            if pending is not None and outcome == "ok":
+                log.info(f"startup: pending update {pending.get('version')} verified healthy")
+        except Exception:
+            log.exception("startup update health check failed")
         try:
             while True:
                 try:

@@ -22,7 +22,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 CHANNELS = ("stable", "nightly", "dev")
 _CHANNEL_REF = {"stable": None, "nightly": "nightly", "dev": "development"}
@@ -300,6 +300,100 @@ def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+class StartupHealth:
+    """Issue #86 / #78.4: on startup, verify the installed version matches a
+    known-good and restore last-known-good if a post-update startup failed.
+
+    A small state file records the last good version and the pending update
+    so a crash between apply and successful startup can be recovered.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _read(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
+        tmp.replace(self.path)
+
+    def last_good_version(self) -> str | None:
+        return self._read().get("last_good_version")
+
+    def pending_update(self) -> dict | None:
+        p = self._read().get("pending")
+        return p if isinstance(p, dict) else None
+
+    def mark_pending(self, update: dict) -> None:
+        data = self._read()
+        data["pending"] = update
+        self._write(data)
+
+    def clear_pending(self) -> None:
+        data = self._read()
+        data.pop("pending", None)
+        self._write(data)
+
+    def mark_good(self, version: str) -> None:
+        data = self._read()
+        data["last_good_version"] = version
+        self._write(data)
+
+    def verify_or_rollback(
+        self,
+        *,
+        installed_version: str | None,
+        health: Callable[[], bool],
+        restore: Callable[[str], None],
+        log=print,
+    ) -> str:
+        """Return 'ok' if healthy/current, else 'rolled-back' after restore.
+
+        If a pending update exists and health fails, restore last known good
+        and clear the pending marker.
+        """
+        pending = self.pending_update()
+        if pending is None:
+            # No pending update: just health-check current install.
+            if health():
+                if installed_version:
+                    self.mark_good(installed_version)
+                return "ok"
+            log("startup health check failed with no pending update; "
+                "deployment should handle")
+            return "unhealthy"
+
+        # A pending update exists: if healthy, it's good; else roll back.
+        if health():
+            self.clear_pending()
+            if installed_version:
+                self.mark_good(installed_version)
+            return "ok"
+
+        last_good = self.last_good_version()
+        log(f"post-update startup unhealthy; rolling back to "
+            f"{last_good or 'last known good'}")
+        try:
+            restore(last_good or "")  # type: ignore[arg-type]
+        except Exception as e:  # noqa: BLE001
+            log(f"rollback failed: {e}")
+            return "rollback-failed"
+        self.clear_pending()
+        # After restore the running version is the previous one; if we know it
+        # keep it as good.
+        if last_good:
+            self.mark_good(last_good)
+        return "rolled-back"
 
 
 def load_update_settings(path: Path) -> UpdateSettings:

@@ -363,5 +363,64 @@ class TestDaemonTick(unittest.TestCase):
         self.assertEqual(status, "rolled-back")
 
 
+class TestStartupHealthRollback(unittest.TestCase):
+    """Issue #86 / #78.4: startup health check restores last known good."""
+
+    def _health(self, tmp: Path):
+        from agentic_loop.update import StartupHealth
+        return StartupHealth(tmp / "update_state.json")
+
+    def test_ok_when_no_pending_and_healthy(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        h = self._health(tmp)
+        self.assertEqual(
+            h.verify_or_rollback(installed_version="v1.0.0",
+                                health=lambda: True,
+                                restore=lambda v: None), "ok")
+        self.assertEqual(h.last_good_version(), "v1.0.0")
+        self.assertIsNone(h.pending_update())
+
+    def test_pending_healthy_clears_pending(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        h = self._health(tmp)
+        h.mark_pending({"version": "v2.0.0", "channel": "stable"})
+        self.assertEqual(
+            h.verify_or_rollback(installed_version="v2.0.0",
+                                health=lambda: True,
+                                restore=lambda v: None), "ok")
+        self.assertIsNone(h.pending_update())
+        self.assertEqual(h.last_good_version(), "v2.0.0")
+
+    def test_pending_unhealthy_restores_last_good(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        h = self._health(tmp)
+        h.mark_good("v1.0.0")
+        h.mark_pending({"version": "v2.0.0", "channel": "stable"})
+        restored = []
+        outcome = h.verify_or_rollback(
+            installed_version="v2.0.0",
+            health=lambda: False,
+            restore=lambda v: restored.append(v))
+        self.assertEqual(outcome, "rolled-back")
+        self.assertEqual(restored, ["v1.0.0"])
+        self.assertIsNone(h.pending_update())
+        self.assertEqual(h.last_good_version(), "v1.0.0")
+
+    def test_rollback_failure_reported(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        h = self._health(tmp)
+        h.mark_good("v1.0.0")
+        h.mark_pending({"version": "v2.0.0"})
+        outcome = h.verify_or_rollback(
+            installed_version="v2.0.0",
+            health=lambda: False,
+            restore=lambda v: (_ for _ in ()).throw(RuntimeError("nope")))
+        self.assertEqual(outcome, "rollback-failed")
+
+
 if __name__ == "__main__":
     unittest.main()
