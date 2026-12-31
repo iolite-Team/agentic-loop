@@ -32,6 +32,32 @@ def _git(args: list[str], cwd: Path) -> str:
     return _run(["git", *args], cwd=cwd)
 
 
+def _decode_pages(out: str) -> list[dict]:
+    """Decode one or more concatenated JSON documents into a flat item list.
+
+    ``gh api --paginate`` prints each page's body as its own JSON document
+    (for list endpoints, e.g. ``[{...}][{...}]``, possibly newline-separated),
+    so decode them one at a time and flatten the result.
+    """
+    data: list[dict] = []
+    decoder = json.JSONDecoder()
+    text = out.strip()
+    idx = 0
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = decoder.raw_decode(text, idx)
+        idx = end
+        if isinstance(obj, list):
+            data.extend(obj)
+        elif isinstance(obj, dict):
+            data.append(obj)
+    return data
+
+
 class GitHub:
     def __init__(self, org: str):
         self.org = org
@@ -43,7 +69,14 @@ class GitHub:
     def org_repos(self) -> list[str]:
         out = _run(["gh", "api", "--paginate", f"orgs/{self.org}/repos",
                     "--jq", ".[].name"])
-        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+        seen: set[str] = set()
+        names: list[str] = []
+        for ln in out.splitlines():
+            name = ln.strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        return names
 
     def repo_default_branch(self, repo: str) -> str:
         return _run(["gh", "api", f"repos/{repo}", "--jq", ".default_branch"]).strip() or "development"
@@ -66,9 +99,15 @@ class GitHub:
         return json.loads(out) if out.strip() else {}
 
     def _api_list(self, path: str) -> list[dict]:
-        out = _run(["gh", "api", path])
-        data = json.loads(out) if out.strip() else []
-        return data if isinstance(data, list) else []
+        """Return every item from a paginated REST list endpoint.
+
+        Uses ``gh api --paginate`` so all pages are consumed (gh follows the
+        ``Link``/next-page metadata) instead of stopping after the default
+        100-result page. Each page body is a separate JSON document; they are
+        decoded and flattened into one list.
+        """
+        out = _run(["gh", "api", "--paginate", path])
+        return _decode_pages(out)
 
     # -- issues ---------------------------------------------------------------------
     def list_open_issues(self, repo: str) -> list[dict]:

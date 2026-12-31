@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1128,6 +1129,180 @@ class TestMoveOn(unittest.TestCase):
         self.assertTrue(wf.state.issue_record(f"{repo}#10").get("deferred_until"))
         self.assertTrue(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
         self.assertFalse(any("moving on" in a and "#10" in a for a in result["actions"]))
+
+
+class TestGitHubPagination(unittest.TestCase):
+    """Offline pagination tests for the GitHub REST helpers. No network, no keys."""
+
+    @contextmanager
+    def _fake_run(self, stdout: str = "", by_path: dict[str, str] | None = None):
+        """Patch subprocess.run to return the given stdout; yield (mock, call log).
+
+        ``by_path`` maps a path substring to the stdout returned for matching
+        calls; calls matching no substring fall back to ``stdout``. This lets a
+        single fake serve different responses for different endpoints (e.g.
+        conversation comments vs. inline review comments).
+        """
+        calls: list[list[str]] = []
+
+        def fake_run(args, cwd=None, input=None, **kwargs):
+            calls.append(list(args))
+            text = " ".join(args)
+            out = stdout
+            if by_path:
+                for sub, resp in by_path.items():
+                    if sub in text:
+                        out = resp
+                        break
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        with mock.patch.object(gh_mod.subprocess, "run", side_effect=fake_run) as m:
+            yield m, calls
+
+    def _issue(self, number: int, created_at: str) -> dict:
+        return {
+            "number": number, "title": f"issue {number}",
+            "body": "", "user": {"login": "alice"},
+            "labels": [], "assignees": [], "milestone": None,
+            "created_at": created_at, "updated_at": created_at, "html_url": "",
+        }
+
+    def test_api_list_first_page_only(self):
+        g = gh_mod.GitHub("org")
+        page = [self._issue(1, "2026-01-01T00:00:00Z")]
+        with self._fake_run(json.dumps(page)) as (_p, calls):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual(items, page)
+        self.assertIn("--paginate", calls[0])
+
+    def test_api_list_multi_page_concatenated(self):
+        g = gh_mod.GitHub("org")
+        p1 = [self._issue(1, "2026-01-01T00:00:00Z")]
+        p2 = [self._issue(2, "2026-01-02T00:00:00Z"),
+              self._issue(3, "2026-01-03T00:00:00Z")]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)) as (_p, calls):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual([it["number"] for it in items], [1, 2, 3])
+        self.assertIn("--paginate", calls[0])
+
+    def test_api_list_multi_page_newline_separated(self):
+        g = gh_mod.GitHub("org")
+        stdout = (json.dumps([self._issue(1, "2026-01-01T00:00:00Z")]) + "\n"
+                  + json.dumps([self._issue(2, "2026-01-02T00:00:00Z")]))
+        with self._fake_run(stdout):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual([it["number"] for it in items], [1, 2])
+
+    def test_api_list_empty_result(self):
+        g = gh_mod.GitHub("org")
+        with self._fake_run("[]"):
+            self.assertEqual(g._api_list("repos/org/repo/issues?state=open&per_page=100"), [])
+        with self._fake_run(""):
+            self.assertEqual(g._api_list("repos/org/repo/issues?state=open&per_page=100"), [])
+
+    def test_api_list_single_object_page(self):
+        g = gh_mod.GitHub("org")
+        with self._fake_run(json.dumps({"number": 9})):
+            items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
+        self.assertEqual(items, [{"number": 9}])
+
+    def test_list_open_issues_consumes_all_pages_and_sorts(self):
+        # Page 1 has the newer issue, page 2 the older one: created_at sort
+        # must still hold across the page boundary.
+        g = gh_mod.GitHub("org")
+        p1 = [self._issue(10, "2026-01-02T00:00:00Z")]
+        p2 = [self._issue(11, "2026-01-01T00:00:00Z")]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)) as (_p, calls):
+            issues = g.list_open_issues("org/repo")
+        self.assertEqual([it["number"] for it in issues], [11, 10])
+        self.assertIn("--paginate", calls[0])
+        # pull_request entries are filtered out
+        p1_pr = [dict(self._issue(12, "2026-01-05T00:00:00Z"), pull_request={})]
+        with self._fake_run(json.dumps(p1_pr)):
+            self.assertEqual(g.list_open_issues("org/repo"), [])
+
+    def test_list_open_milestones_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"number": 1, "title": "m1", "due_on": "2026-02-01T00:00:00Z"}]
+        p2 = [{"number": 2, "title": "m2", "due_on": "2026-03-01T00:00:00Z"}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            ms = g.list_open_milestones("org/repo")
+        self.assertEqual([m["number"] for m in ms], [1, 2])
+
+    def test_list_open_prs_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"number": 20, "title": "pr 20", "user": {"login": "alice"},
+               "head": {"ref": "feature/20"}, "base": {"ref": "development"},
+               "html_url": "", "draft": False, "merged_at": None}]
+        p2 = [{"number": 21, "title": "pr 21", "user": {"login": "bob"},
+               "head": {"ref": "feature/21"}, "base": {"ref": "development"},
+               "html_url": "", "draft": True, "merged_at": None}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            prs = g.list_open_prs("org/repo")
+        self.assertEqual([p["number"] for p in prs], [20, 21])
+        self.assertEqual(prs[0]["draft"], False)
+        self.assertEqual(prs[1]["draft"], True)
+
+    def test_list_merged_prs_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"number": 30, "title": "pr 30", "merged_at": "2026-01-01T00:00:00Z"}]
+        p2 = [{"number": 31, "title": "pr 31", "merged_at": "2026-01-02T00:00:00Z"},
+              {"number": 32, "title": "pr 32", "merged_at": None}]  # not merged -> filtered
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            merged = g.list_merged_prs("org/repo")
+        self.assertEqual([p["number"] for p in merged], [30, 31])
+
+    def test_issue_comments_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"id": 100, "user": {"login": "alice"}, "body": "c1",
+               "created_at": "2026-01-01T00:00:00Z"}]
+        p2 = [{"id": 101, "user": {"login": "bob"}, "body": "c2",
+               "created_at": "2026-01-02T00:00:00Z"}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            comments = g.issue_comments("org/repo", 7)
+        self.assertEqual([c["id"] for c in comments], ["100", "101"])
+        self.assertEqual([c["body"] for c in comments], ["c1", "c2"])
+
+    def test_pr_reviews_multi_page(self):
+        g = gh_mod.GitHub("org")
+        p1 = [{"id": 200, "user": {"login": "alice"}, "state": "APPROVED",
+               "body": "lgtm"}]
+        p2 = [{"id": 201, "user": {"login": "bob"}, "state": "CHANGES_REQUESTED",
+               "body": "fix this"}]
+        with self._fake_run(json.dumps(p1) + json.dumps(p2)):
+            reviews = g.pr_reviews("org/repo", 7)
+        self.assertEqual([r["id"] for r in reviews], ["200", "201"])
+        self.assertEqual([r["state"] for r in reviews], ["APPROVED", "CHANGES_REQUESTED"])
+
+    def test_pr_comments_conversation_and_inline_multi_page(self):
+        g = gh_mod.GitHub("org")
+        convo = [{"id": 300, "user": {"login": "alice"}, "body": "convo c"}]
+        inline = [{"id": 301, "user": {"login": "bob"}, "body": "inline c"}]
+        with self._fake_run(
+            "",
+            by_path={
+                "/issues/": json.dumps(convo),
+                "/pulls/": json.dumps(inline),
+            },
+        ) as (_p, calls):
+            comments = g.pr_comments("org/repo", 7)
+        self.assertEqual([c["id"] for c in comments], ["issue-300", "review-301"])
+        self.assertEqual([c["body"] for c in comments], ["convo c", "inline c"])
+        self.assertEqual(len(calls), 2)  # conversation endpoint + inline endpoint
+
+    def test_org_repos_dedup_preserves_order(self):
+        g = gh_mod.GitHub("org")
+        # --jq ".[].name" emits one name per line; simulate duplicates across pages.
+        out = "alpha\nbeta\nalpha\ngamma\nbeta\n"
+        with self._fake_run(out) as (_p, calls):
+            names = g.org_repos()
+        self.assertEqual(names, ["alpha", "beta", "gamma"])
+        self.assertIn("--paginate", calls[0])
+
+    def test_org_repos_empty(self):
+        g = gh_mod.GitHub("org")
+        with self._fake_run(""):
+            self.assertEqual(g.org_repos(), [])
 
 
 if __name__ == "__main__":
