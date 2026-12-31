@@ -151,6 +151,12 @@ class FakeGitHub:
     def list_open_prs(self, repo):
         return list(self.prs.get(repo, []))
 
+    def pull_request(self, repo, number):
+        for p in self.prs.get(repo, []):
+            if p.get("number") == number:
+                return dict(p)
+        return {}
+
     def list_merged_prs(self, repo, per_page=50):
         return list(self.merged.get(repo, []))
 
@@ -162,6 +168,9 @@ class FakeGitHub:
 
     def mark_pr_ready(self, repo, number):
         self.calls.append(("mark_pr_ready", repo, number))
+
+    def mark_pr_draft(self, repo, number):
+        self.calls.append(("mark_pr_draft", repo, number))
 
     def create_issue(self, repo, title, body):
         self.next_issue += 1
@@ -2993,6 +3002,145 @@ class TestPinnedIssueCycle(unittest.TestCase):
             sync_mock.assert_not_called()
 
 
+class TestPRConflictUpdate(unittest.TestCase):
+    """Issue #75: conflicted loop PRs get their branch updated automatically."""
+
+    REPO = "iolite-Team/testrepo"
+    HEAD = "fix/42-widget-fix"
+    NUMBER = 55
+
+    def _git_out(self, repo, *args):
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _setup(self, agent, tests_ok=True, mergeable=False, mergeable_state="dirty"):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(
+            repo_root=Path(tmp), env={}, home=home, operator="loop-bot",
+            merge_mode="approved", max_repair_attempts=0, force_retries=0,
+            housekeeping=False, backlog=False)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=agent, log=lambda *a: None)
+        wf.test_runner = lambda cmd, cwd: (tests_ok, "test-output" if not tests_ok else "ok")
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        wf.state.data.setdefault("prs", {})[f"{self.REPO}#{self.NUMBER}"] = {
+            "issue_number": 42, "branch": self.HEAD}
+        pr = {"number": self.NUMBER, "title": "fix(widget): repair (#42)",
+              "author": "loop-bot", "head_ref": self.HEAD,
+              "base_ref": "development", "html_url": "https://example.test/pr/55",
+              "draft": False, "body": "", "issue_number": self.NUMBER,
+              "mergeable": mergeable, "mergeable_state": mergeable_state,
+              "head_sha": "head-sha-1", "base_sha": "base-sha-1"}
+        gh.prs[self.REPO] = [pr]
+        return wf, gh, repo, pr
+
+    def _seed_branches(self, repo, tmp, conflict):
+        git(repo, "checkout", "-b", self.HEAD)
+        (repo / "feature.txt").write_text("pr version\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-m", "fix(widget): pr work (#42)")
+        pr_tip = self._git_out(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "development")
+        if conflict:
+            (repo / "feature.txt").write_text("base version\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "fix(other): base work")
+        else:
+            (repo / "base.txt").write_text("base work\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "fix(other): base work")
+        bare = Path(tmp) / "origin.git"
+        git(Path(tmp), "init", "--bare", str(bare))
+        git(repo, "remote", "add", "origin", str(bare))
+        git(repo, "push", "origin", "development", self.HEAD)
+        git(repo, "fetch", "origin")
+        return pr_tip
+
+    @staticmethod
+    def _ok_agent(calls):
+        def run(prompt, cwd):
+            calls.append(prompt)
+            Path(cwd, "feature.txt").write_text("merged version\n")
+            return SimpleNamespace(ok=True, provider_name="fake-opencode",
+                                   classification=None, returncode=0,
+                                   output_tail="", text="resolved")
+        return run
+
+    def test_agent_resolved_conflict_pushes_same_branch(self):
+        calls = []
+        wf, gh, repo, pr = self._setup(self._ok_agent(calls))
+        tmp = str(Path(repo).parent.parent)
+        self._seed_branches(repo, tmp, conflict=True)
+        result = wf._handle_pr(self.REPO, "testrepo", pr, "loop-bot", False)
+        self.assertIn("conflicts resolved", result)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(wf.pushed, [self.HEAD])
+        self.assertEqual((repo / "feature.txt").read_text(), "merged version\n")
+        self.assertEqual(self._git_out(repo, "status", "--porcelain"), "")
+        bodies = [c["body"] for c in gh.comments.get((self.REPO, self.NUMBER), [])]
+        self.assertTrue(any("resolved conflicts" in b for b in bodies))
+        self.assertEqual(len(gh.calls_of("request_reviewers")), 1)
+        self.assertEqual(gh.calls_of("merge_pr"), [])
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertEqual(rec.get("conflict_blocked"), "")
+
+    def test_clean_merge_updates_without_agent(self):
+        calls = []
+        wf, gh, repo, pr = self._setup(self._ok_agent(calls))
+        tmp = str(Path(repo).parent.parent)
+        self._seed_branches(repo, tmp, conflict=False)
+        result = wf._handle_pr(self.REPO, "testrepo", pr, "loop-bot", False)
+        self.assertIn("branch updated", result)
+        self.assertEqual(calls, [])  # no tokens spent on a clean merge
+        self.assertEqual(wf.pushed, [self.HEAD])
+        self.assertEqual((repo / "base.txt").read_text(), "base work\n")
+        self.assertEqual((repo / "feature.txt").read_text(), "pr version\n")
+
+    def test_agent_failure_aborts_merge_drafts_and_cools_down(self):
+        calls = []
+
+        def dead_agent(prompt, cwd):
+            calls.append(prompt)
+            return SimpleNamespace(ok=False, provider_name="fake-opencode",
+                                   classification="error", returncode=1,
+                                   output_tail="boom", text="")
+
+        wf, gh, repo, pr = self._setup(dead_agent)
+        tmp = str(Path(repo).parent.parent)
+        pr_tip = self._seed_branches(repo, tmp, conflict=True)
+        result = wf._handle_pr(self.REPO, "testrepo", pr, "loop-bot", False)
+        self.assertIn("conflict update failed", result)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(wf.pushed, [])
+        # Branch intact: still on the PR tip, clean tree, no merge in progress.
+        self.assertEqual(self._git_out(repo, "rev-parse", "HEAD"), pr_tip)
+        self.assertEqual(self._git_out(repo, "status", "--porcelain"), "")
+        self.assertFalse((repo / ".git" / "MERGE_HEAD").exists())
+        self.assertEqual(len(gh.calls_of("mark_pr_draft")), 1)
+        bodies = [c["body"] for c in gh.comments.get((self.REPO, self.NUMBER), [])]
+        self.assertTrue(any("couldn't resolve" in b for b in bodies))
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertEqual(rec.get("conflict_blocked"), "agent")
+        # Immediate retry is inside the failed-retry cooldown: no new agent run.
+        result2 = wf._handle_pr(self.REPO, "testrepo", pr, "loop-bot", False)
+        self.assertIn("cooldown", result2)
+        self.assertEqual(len(calls), 1)
+
+    def test_mergeable_still_computing_is_a_noop(self):
+        calls = []
+        wf, gh, repo, pr = self._setup(
+            self._ok_agent(calls), mergeable=None, mergeable_state=None)
+        result = wf._handle_pr(self.REPO, "testrepo", pr, "loop-bot", False)
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
+        self.assertEqual(wf.pushed, [])
+
+
 class TestMainTargetCli(unittest.TestCase):
     """main() maps bad targets to exit code 2 without loading the real .env."""
 
@@ -3026,6 +3174,35 @@ class TestMainTargetCli(unittest.TestCase):
         rc = main_mod.main(["--dry-run", "--issue", "42"])
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+
+    def test_next_work_queues_refs_and_clears(self):
+        import json as _json
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
+                            "testrepo#7"])
+        self.assertEqual(rc, 0)
+        # State file written under the patched settings' runtime dir.
+        import glob as _glob
+        files = _glob.glob("/tmp/tmp*/runtime/state.json")
+        data = {}
+        for f in files:
+            try:
+                data = _json.load(open(f))
+            except Exception:
+                continue
+            if data.get("next_work"):
+                break
+        self.assertEqual(data.get("next_work"),
+                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
+
+    def test_next_work_bare_number_rejected(self):
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "42"])
+        self.assertEqual(rc, 2)
+
+
 class TestSecretRedaction(unittest.TestCase):
     """Secret detection/redaction hardening (issue #24).
 
@@ -3220,34 +3397,6 @@ class TestSecretRedaction(unittest.TestCase):
             (repo / "gone.pem").write_text("x\n")
             kinds = [f.kind for f in wf._path_secret_findings(repo, ["gone.pem"])]
             self.assertEqual(kinds, ["key-file"])
-
-
-    def test_next_work_queues_refs_and_clears(self):
-        import json as _json
-        gh = FakeGitHub()
-        main_mod = self._patched_main(gh)
-        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
-                            "testrepo#7"])
-        self.assertEqual(rc, 0)
-        # State file written under the patched settings' runtime dir.
-        import glob as _glob
-        files = _glob.glob("/tmp/tmp*/runtime/state.json")
-        data = {}
-        for f in files:
-            try:
-                data = _json.load(open(f))
-            except Exception:
-                continue
-            if data.get("next_work"):
-                break
-        self.assertEqual(data.get("next_work"),
-                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
-
-    def test_next_work_bare_number_rejected(self):
-        gh = FakeGitHub()
-        main_mod = self._patched_main(gh)
-        rc = main_mod.main(["--next-work", "42"])
-        self.assertEqual(rc, 2)
 
 class TestAllowIssueSkip(unittest.TestCase):
     """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""

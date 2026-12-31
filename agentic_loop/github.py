@@ -198,6 +198,16 @@ class GitHub:
         merged = [p for p in items if p.get("merged_at")]
         return [self._pr_dict(p) for p in merged]
 
+    def pull_request(self, repo: str, number: int) -> dict:
+        """Fetch one PR in detail.
+
+        The list endpoint does not reliably compute mergeability, so callers
+        that need it (conflict detection) fetch the single-PR object, which
+        carries ``mergeable``/``mergeable_state`` (``None`` while GitHub is
+        still computing them).
+        """
+        return self._pr_dict(self._api_json("GET", f"repos/{repo}/pulls/{number}"))
+
     @staticmethod
     def _pr_dict(p: dict) -> dict:
         return {
@@ -206,6 +216,10 @@ class GitHub:
             "author": (p.get("user") or {}).get("login", ""),
             "head_ref": (p.get("head") or {}).get("ref", ""),
             "base_ref": (p.get("base") or {}).get("ref", ""),
+            "head_sha": (p.get("head") or {}).get("sha", ""),
+            "base_sha": (p.get("base") or {}).get("sha", ""),
+            "mergeable": p.get("mergeable"),
+            "mergeable_state": p.get("mergeable_state"),
             "html_url": p.get("html_url", ""),
             "draft": bool(p.get("draft", False)),
             "issue_number": p["number"],  # PRs share the issue numbering; filled by workflow if tracked
@@ -222,6 +236,9 @@ class GitHub:
 
     def mark_pr_ready(self, repo: str, number: int) -> None:
         self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": False})
+
+    def mark_pr_draft(self, repo: str, number: int) -> None:
+        self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": True})
 
     def pr_reviews(self, repo: str, number: int) -> list[dict]:
         items = self._api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")

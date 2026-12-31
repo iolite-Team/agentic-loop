@@ -2009,11 +2009,218 @@ class Workflow:
         return prompts.parse_issue_draft(text)
 
     # -- PR feedback / merge handling ------------------------------------------------------
+    # -- conflicted PR branch updates (#75) ----------------------------------------
+    def _pr_detail(self, repo: str, number: int, fallback: dict) -> dict:
+        """Best-effort single-PR detail (mergeability) merged over ``fallback``."""
+        fetch = getattr(self.gh, "pull_request", None)
+        if fetch is None:
+            return dict(fallback)
+        try:
+            detail = fetch(repo, number) or {}
+        except Exception as e:
+            self.log(f"PR detail fetch failed for {repo}#{number}: {str(e)[:200]}")
+            return dict(fallback)
+        merged = dict(fallback)
+        merged.update({k: v for k, v in detail.items() if v not in (None, "")})
+        return merged
+
+    def _conflicted_files(self, cwd: Path) -> list[str]:
+        out = self._git(cwd, "diff", "--name-only", "--diff-filter=U", check=False)
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _abort_merge(self, cwd: Path) -> None:
+        self._git(cwd, "merge", "--abort", check=False)
+        self._git(cwd, "rebase", "--abort", check=False)
+
+    def _mark_pr_draft_quietly(self, repo: str, number: int) -> None:
+        mark = getattr(self.gh, "mark_pr_draft", None)
+        if mark is None:
+            return
+        try:
+            mark(repo, number)
+        except Exception as e:
+            self.log(f"mark_pr_draft failed for {repo}#{number}: {str(e)[:200]}")
+
+    def _update_conflicted_pr(self, repo: str, repo_name: str, pr: dict,
+                              issue_number: int) -> str:
+        """Merge ``origin/<base>`` into a conflicted PR branch and push the fix.
+
+        Clean merges land without spending agent tokens; real conflicts go to
+        the ``pr_feedback`` agent. Failures abort the merge (never push
+        conflict markers), draft the PR, comment the blocker, and are retried
+        after ``failed_retry_seconds``, at most 3 attempts per head/base SHA.
+        """
+        n = pr["number"]
+        key = f"{repo}#{n}"
+        issue_key = f"{repo}#{issue_number}"
+        head_ref = pr.get("head_ref") or ""
+        base_ref = pr.get("base_ref") or "development"
+        if not head_ref or head_ref == base_ref:
+            return f"{key}: conflicted but head/base refs unusable — maintainer action needed"
+        attempt_key = f"{pr.get('head_sha') or '?'}:{pr.get('base_sha') or '?'}"
+        rec = self.state.issue_record(issue_key)
+        same_key = rec.get("conflict_attempt_key") == attempt_key
+        attempts = int(rec.get("conflict_attempts") or 0) if same_key else 0
+        if attempts >= 3:
+            return (f"{key}: still conflicted after {attempts} update attempts "
+                    f"({attempt_key}) — maintainer help needed")
+        last_at = None
+        if same_key and rec.get("conflict_attempted_at"):
+            try:
+                last_at = datetime.fromisoformat(str(rec["conflict_attempted_at"]))
+            except ValueError:
+                last_at = None
+        now = datetime.now(timezone.utc)
+        if last_at is not None and (now - last_at).total_seconds() < self.s.failed_retry_seconds:
+            return f"{key}: conflict update retry in cooldown (attempt {attempts} for {attempt_key})"
+        self.state.record_issue(
+            issue_key, conflict_attempt_key=attempt_key, conflict_attempts=attempts + 1,
+            conflict_attempted_at=now.isoformat(), conflict_blocked="agent")
+        cwd = self.s.home / repo_name
+        btype = head_ref.split("/")[0] or "fix"
+        msg = f"{btype}(pr): update from {base_ref} and resolve conflicts (#{issue_number})"
+        try:
+            self._checkout_branch(cwd, head_ref, base_ref)
+            self._abort_merge(cwd)
+            if self._changed_paths(cwd):
+                self.gh.comment_pr(
+                    repo, n,
+                    "🤖 This PR is marked conflicted, but the loop checkout has "
+                    "uncommitted changes, so I did not update the branch. "
+                    "Maintainer: please clean the checkout or update the branch manually.")
+                self.state.record_issue(issue_key, conflict_blocked="dirty-checkout")
+                return f"{key}: conflict update blocked (dirty checkout)"
+            cur = self._git(cwd, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+            if cur != head_ref:
+                self.state.record_issue(issue_key, conflict_blocked="wrong-branch")
+                return f"{key}: conflict update blocked (on {cur!r}, expected {head_ref!r})"
+            self._git(cwd, "merge", "--no-commit", "--no-ff",
+                      f"origin/{base_ref}", check=False)
+            conflicted = self._conflicted_files(cwd)
+            if not conflicted:
+                cmd = discover_test_command(cwd)
+                ok, out = self._run_tests(cmd, cwd)
+                sha = self._commit_all(cwd, msg)
+                if ok is False:
+                    if sha:
+                        self.push_branch(cwd, head_ref)
+                    self._mark_pr_draft_quietly(repo, n)
+                    self.gh.comment_pr(
+                        repo, n,
+                        f"🤖 Updated this branch from `{base_ref}` ({sha or 'no new commit'}), "
+                        f"but the test gate failed (`{test_command_str(cmd)}`). "
+                        "The PR is kept **draft** until tests pass.\n\n"
+                        f"Blocker: branch update left tests failing.\n\n```\n{(out or '')[-1500:]}\n```")
+                    self.state.record_issue(issue_key, conflict_blocked="tests",
+                                            conflict_error=(out or "")[-500:])
+                    return f"{key}: branch updated from {base_ref}; tests failing — kept draft"
+                if sha:
+                    self.push_branch(cwd, head_ref)
+                if pr.get("draft"):
+                    try:
+                        self.gh.mark_pr_ready(repo, n)
+                    except Exception:
+                        pass
+                self.gh.comment_pr(
+                    repo, n,
+                    f"🤖 Updated this branch from `{base_ref}` ({sha or 'already up to date'}); "
+                    f"tests: `{test_command_str(cmd) or 'none (docs-only)'}` -> PASS. "
+                    "Re-review requested.")
+                self.gh.request_reviewers(repo, n, [f"{self.s.org}/maintainers", f"{self.s.org}/reviewers"])
+                self.state.record_issue(issue_key, conflict_blocked="", conflict_attempts=0,
+                                        conflict_attempt_key="", conflict_error="")
+                return f"{key}: branch updated from {base_ref}, pushed {sha or 'no-change'}"
+            issue_lite = {"number": issue_number, "title": pr.get("title", "")}
+            prompt = prompts.build_conflict_prompt(
+                repo, dict(pr, issue_number=issue_number), base_ref, conflicted)
+            outcome = self._agent_and_test(
+                cwd, prompt, {"repo": repo, "issue": issue_lite, "branch": head_ref},
+                activity="pr_feedback")
+            # Files the agent rewrote without markers are resolved once staged
+            # (the agent is told not to commit; staging completes its work and
+            # lets the merge commit below record the resolution).
+            for rel in self._conflicted_files(cwd):
+                try:
+                    content = (cwd / rel).read_text(errors="ignore")
+                except OSError:
+                    continue
+                if any(ln.startswith(("<<<<<<<", ">>>>>>>", "|||||||"))
+                       for ln in content.splitlines()):
+                    continue
+                self._git(cwd, "add", "--", rel, check=False)
+            remaining = self._conflicted_files(cwd)
+            if not outcome["agent_ok"] or remaining:
+                self._abort_merge(cwd)
+                self._mark_pr_draft_quietly(repo, n)
+                self.gh.comment_pr(
+                    repo, n,
+                    "🤖 I tried to update this conflicted branch but couldn't resolve it "
+                    f"(agent: {outcome.get('provider')}, classification: "
+                    f"{outcome.get('classification')}).\n\n"
+                    f"Still conflicted: {', '.join(remaining or conflicted) or '(unknown file)'}\n\n"
+                    "The merge was aborted — the branch is unchanged. "
+                    "The loop will retry after a cooldown; maintainer help is welcome.")
+                self.state.record_issue(
+                    issue_key, conflict_blocked="agent",
+                    conflict_error=(outcome.get("test_output") or "")[-500:])
+                return f"{key}: conflict update failed — aborted, PR kept draft, will retry"
+            sha = self._commit_all(cwd, msg)
+            cmd_str = test_command_str(outcome["test_cmd"]) or "none (docs-only)"
+            if outcome["tests_ok"] is False:
+                if sha:
+                    self.push_branch(cwd, head_ref)
+                self._mark_pr_draft_quietly(repo, n)
+                self.gh.comment_pr(
+                    repo, n,
+                    f"🤖 I resolved the conflicts ({sha or 'no new commit'}), but tests are "
+                    f"still failing (`{cmd_str}`), so this PR stays/becomes a **draft** "
+                    "until they pass.\n\n"
+                    f"Blocker: conflict resolution left tests failing.\n\n"
+                    f"```\n{(outcome.get('test_output') or '')[-1500:]}\n```")
+                self.state.record_issue(
+                    issue_key, conflict_blocked="tests",
+                    conflict_error=(outcome.get("test_output") or "")[-500:])
+                return f"{key}: conflicts resolved but tests failing — pushed draft"
+            if sha:
+                self.push_branch(cwd, head_ref)
+            if pr.get("draft"):
+                try:
+                    self.gh.mark_pr_ready(repo, n)
+                except Exception:
+                    pass
+            self.gh.comment_pr(
+                repo, n,
+                f"🤖 Updated this branch from `{base_ref}` and resolved conflicts in "
+                f"{sha or '(no new commit)'}; tests: `{cmd_str}` -> PASS. Re-review requested.")
+            self.gh.request_reviewers(repo, n, [f"{self.s.org}/maintainers", f"{self.s.org}/reviewers"])
+            self.state.record_issue(issue_key, conflict_blocked="", conflict_attempts=0,
+                                    conflict_attempt_key="", conflict_error="")
+            return f"{key}: conflicts resolved, pushed {sha or 'no-change'}"
+        except SecretDetected as e:
+            self._abort_merge(cwd)
+            self.state.record_issue(issue_key, conflict_blocked="secret")
+            self._report_secret_block(repo, n, e, pr=True)
+            return f"{key}: conflict update blocked by secret scan — operator warned"
+        except Exception as e:
+            self._abort_merge(cwd)
+            self.log(f"conflict update failed for {key}: {str(e)[:300]}")
+            self.state.record_issue(issue_key, conflict_blocked="error",
+                                    conflict_error=str(e)[-500:])
+            return f"{key}: conflict update failed ({str(e)[:160]}) — will retry after cooldown"
+
     def _handle_pr(self, repo: str, repo_name: str, pr: dict, me: str, dry: bool) -> str | None:
         n = pr["number"]
         key = f"{repo}#{n}"
         tracked = self.state.data.get("prs", {}).get(key, {})
         issue_number = tracked.get("issue_number", pr["number"])
+        # Conflicted PRs get their branch updated first (#75): feedback/merge
+        # paths assume a mergeable branch.
+        detail = self._pr_detail(repo, n, pr)
+        if detail.get("mergeable") is False or detail.get("mergeable_state") == "dirty":
+            if dry:
+                return (f"[dry-run] {key}: conflicted against "
+                        f"{detail.get('base_ref') or pr.get('base_ref')} — would update PR branch")
+            return self._update_conflicted_pr(repo, repo_name, {**pr, **detail}, issue_number)
         reviews = self.gh.pr_reviews(repo, n)
         comments = self.gh.pr_comments(repo, n)
         seen = self.state.seen_comments(key)
