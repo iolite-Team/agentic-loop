@@ -2787,6 +2787,33 @@ class TestMainTargetCli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
 
+    def test_next_work_queues_refs_and_clears(self):
+        import json as _json
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
+                            "testrepo#7"])
+        self.assertEqual(rc, 0)
+        # State file written under the patched settings' runtime dir.
+        import glob as _glob
+        files = _glob.glob("/tmp/tmp*/runtime/state.json")
+        data = {}
+        for f in files:
+            try:
+                data = _json.load(open(f))
+            except Exception:
+                continue
+            if data.get("next_work"):
+                break
+        self.assertEqual(data.get("next_work"),
+                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
+
+    def test_next_work_bare_number_rejected(self):
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "42"])
+        self.assertEqual(rc, 2)
+
 class TestAllowIssueSkip(unittest.TestCase):
     """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
 
@@ -2839,6 +2866,74 @@ class TestAllowIssueSkip(unittest.TestCase):
         wf, gh, repo = self._setup(allow_issue_skip=True, label_least_preferred=["stale"])
         gh.issues[repo] = [make_issue(number=1, labels=["stale"])]
         self.assertIsNone(wf._pick_issue(repo, "loop-bot"))
+
+
+class TestNextWorkQueue(unittest.TestCase):
+    """Operator next-work queue (--next-work): consumed before priority picks."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=fake_agent, log=lambda *a: None)
+        wf.pushed = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path
+
+    def test_queued_issue_worked_before_higher_priority(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Low queued"),
+                           make_issue(number=11, title="High unqueued",
+                                      labels=["priority: critical"])]
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle()
+        self.assertEqual(len(gh.calls_of("create_pr")), 1)
+        self.assertTrue(any("next-work" in a and "#10" in a for a in result["actions"]),
+                        result["actions"])
+        self.assertTrue(wf.state.issue_record(f"{repo}#10").get("pr_opened"))
+        self.assertEqual(wf.state.next_work(), [])  # consumed
+
+    def test_ineligible_queued_issue_dropped_and_next_worked(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Deferred queued"),
+                           make_issue(number=11, title="Good thing")]
+        wf.state.record_issue(f"{repo}#10", deferred_until="2099-01-01T00:00:00Z")
+        wf.state.set_next_work([f"{repo}#10", f"{repo}#11"])
+        result = wf.run_cycle()
+        joined = "\n".join(result["actions"])
+        self.assertIn("NOT eligible", joined)
+        self.assertEqual(wf.state.next_work(), [])
+        self.assertTrue(wf.state.issue_record(f"{repo}#11").get("pr_opened"))
+
+    def test_dry_run_does_not_pop_queue(self):
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued")]
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle(dry_run=True)
+        self.assertTrue(any("next-work" in a for a in result["actions"]), result["actions"])
+        self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
+
+    def test_exhausted_providers_keep_queue(self):
+        from agentic_loop.workflow import AllProvidersExhausted
+        wf, gh, _repo = self._setup()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = [make_issue(number=10, title="Queued")]
+
+        def boom(*a, **kw):
+            raise AllProvidersExhausted(["x"])
+        wf._process_issue = boom
+        wf.state.set_next_work([f"{repo}#10"])
+        result = wf.run_cycle()
+        self.assertTrue(result["exhausted"])
+        self.assertEqual(wf.state.next_work(), [f"{repo}#10"])
 
 
 if __name__ == "__main__":

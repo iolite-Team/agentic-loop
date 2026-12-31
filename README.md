@@ -141,7 +141,21 @@ python3 loop.py --once --issue https://github.com/iolite-Team/agentic-loop/issue
 
 # inspect the resolved target + every eligibility check, change nothing
 python3 loop.py --dry-run --issue iolite-Team/agentic-loop#9
+
+# set the loop's next work: queued issues are worked before normal
+# priority picking, in the order given (daemon picks them up next cycle)
+python3 loop.py --next-work iolite-Team/agentic-loop#51 iolite-Team/agentic-loop#38
+python3 loop.py --next-work-list
+python3 loop.py --next-work-clear
 ```
+
+**Next-work queue.** `--next-work` persists an ordered queue in
+`runtime/state.json` (refs must name a repo: `OWNER/REPO#N`). Each cycle
+works the head of the queue first — still through the same safety gates
+as a forced target — processes it once, then dequeues it. Queued issues
+that are closed or ineligible are dropped with a logged reason; when all
+providers are exhausted the item stays queued for the next cycle. A
+pinned `--issue` cycle takes precedence and leaves the queue untouched.
 
 **Precedence (unambiguous):**
 
