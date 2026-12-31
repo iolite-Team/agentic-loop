@@ -8,7 +8,26 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+
+# GitHub list endpoints return at most 100 items per page. The page walk
+# below is bounded so an unexpected/looping response can never run forever
+# (100 pages * 100 items = 10,000 records per listing).
+MAX_LIST_PAGES = 100
+
+
+def _with_page(path: str, page: int) -> str:
+    """Return ``path`` with its ``page`` query parameter set to ``page``.
+
+    Existing query parameters (``state``, ``per_page``, ...) are preserved;
+    any prior ``page`` value is replaced so pages never duplicate.
+    """
+    parts = urlsplit(path)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if k != "page"]
+    query.append(("page", str(page)))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(query), parts.fragment))
 
 
 class GhError(RuntimeError):
@@ -41,9 +60,16 @@ class GitHub:
         return _run(["gh", "api", "user", "--jq", ".login"]).strip()
 
     def org_repos(self) -> list[str]:
-        out = _run(["gh", "api", "--paginate", f"orgs/{self.org}/repos",
-                    "--jq", ".[].name"])
-        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+        repos = self._api_list_all(f"orgs/{self.org}/repos?per_page=100")
+        names: list[str] = []
+        seen: set[str] = set()
+        for repo in repos:
+            name = (repo or {}).get("name")
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+        return names
 
     def repo_default_branch(self, repo: str) -> str:
         return _run(["gh", "api", f"repos/{repo}", "--jq", ".default_branch"]).strip() or "development"
@@ -70,9 +96,32 @@ class GitHub:
         data = json.loads(out) if out.strip() else []
         return data if isinstance(data, list) else []
 
+    def _api_list_all(self, path: str) -> list[dict]:
+        """Fetch every page of a GitHub list endpoint.
+
+        Walks ``?page=N`` starting at 1 until a page comes back empty or
+        shorter than the requested ``per_page`` (the partial last page).
+        The walk is capped at ``MAX_LIST_PAGES`` as a safety bound. Pages
+        are disjoint by number, so items are concatenated in order.
+        """
+        query = dict(parse_qsl(urlsplit(path).query))
+        try:
+            per_page = int(query.get("per_page", "100"))
+        except (TypeError, ValueError):
+            per_page = 100
+        items: list[dict] = []
+        for page in range(1, MAX_LIST_PAGES + 1):
+            batch = self._api_list(_with_page(path, page))
+            if not batch:
+                break
+            items.extend(batch)
+            if len(batch) < per_page:
+                break
+        return items
+
     # -- issues ---------------------------------------------------------------------
     def list_open_issues(self, repo: str) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/issues?state=open&per_page=100")
+        items = self._api_list_all(f"repos/{repo}/issues?state=open&per_page=100")
         issues = []
         for it in items:
             if "pull_request" in it:
@@ -134,7 +183,7 @@ class GitHub:
 
     # -- milestones -------------------------------------------------------------------
     def list_open_milestones(self, repo: str) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/milestones?state=open&per_page=100")
+        items = self._api_list_all(f"repos/{repo}/milestones?state=open&per_page=100")
         return [{"number": m["number"], "title": m.get("title", ""),
                  "due_on": m.get("due_on")} for m in items]
 
@@ -145,11 +194,11 @@ class GitHub:
 
     # -- pull requests ------------------------------------------------------------------
     def list_open_prs(self, repo: str) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/pulls?state=open&per_page=100")
+        items = self._api_list_all(f"repos/{repo}/pulls?state=open&per_page=100")
         return [self._pr_dict(p) for p in items]
 
     def list_merged_prs(self, repo: str, per_page: int = 50) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/pulls?state=closed&per_page={per_page}")
+        items = self._api_list_all(f"repos/{repo}/pulls?state=closed&per_page={per_page}")
         merged = [p for p in items if p.get("merged_at")]
         return [self._pr_dict(p) for p in merged]
 
@@ -167,7 +216,7 @@ class GitHub:
         }
 
     def issue_comments(self, repo: str, number: int) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        items = self._api_list_all(f"repos/{repo}/issues/{number}/comments?per_page=100")
         return [{"id": str(c.get("id")), "author": (c.get("user") or {}).get("login", ""),
                  "body": c.get("body") or "", "created_at": c.get("created_at", "")}
                 for c in items]
@@ -179,13 +228,13 @@ class GitHub:
         self._api_json("PATCH", f"repos/{repo}/pulls/{number}", {"draft": False})
 
     def pr_reviews(self, repo: str, number: int) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+        items = self._api_list_all(f"repos/{repo}/pulls/{number}/reviews?per_page=100")
         return [{"id": str(r.get("id")), "author": (r.get("user") or {}).get("login", ""),
                  "state": r.get("state", ""), "body": r.get("body") or ""} for r in items]
 
     def pr_comments(self, repo: str, number: int) -> list[dict]:
-        convo = self._api_list(f"repos/{repo}/issues/{number}/comments?per_page=100")
-        inline = self._api_list(f"repos/{repo}/pulls/{number}/comments?per_page=100")
+        convo = self._api_list_all(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        inline = self._api_list_all(f"repos/{repo}/pulls/{number}/comments?per_page=100")
         out = []
         for c in convo:
             out.append({"id": f"issue-{c.get('id')}",
