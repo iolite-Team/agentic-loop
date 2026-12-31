@@ -428,20 +428,128 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(pick_milestone(ms)["title"], "a")
         self.assertIsNone(pick_milestone([]))
 
-    def test_discover_test_command(self):
+    def test_discover_test_command_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(discover_test_command(Path(td)))
+
+    def test_discover_test_command_makefile_wins(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            self.assertIsNone(discover_test_command(p))
             (p / "Makefile").write_text("test:\n\ttrue\n")
+            (p / "pytest.ini").write_text("[pytest]\n")
             self.assertEqual(discover_test_command(p), ["make", "test"])
+
+    def test_discover_test_command_pytest_config(self):
+        for cfg, section in (
+            ("pytest.ini", "[pytest]\n"),
+            ("setup.cfg", "[tool:pytest]\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                (p / "tests").mkdir()
+                (p / "tests" / "test_sample.py").write_text("def test_x():\n    assert True\n")
+                (p / cfg).write_text(section)
+                self.assertEqual(discover_test_command(p),
+                                 [sys.executable, "-m", "pytest", "-q"])
+
+    def test_discover_test_command_pytest_outside_tests_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
-            (p / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"}}))
-            self.assertEqual(discover_test_command(p), ["npm", "test"])
+            (p / "src").mkdir()
+            (p / "src" / "test_foo.py").write_text("def test_x():\n    assert True\n")
+            self.assertEqual(discover_test_command(p),
+                             [sys.executable, "-m", "pytest", "-q"])
+
+    def test_discover_test_command_pytest_suffix_pattern(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package").mkdir()
+            (p / "package" / "foo_test.py").write_text("def test_x():\n    assert True\n")
+            self.assertEqual(discover_test_command(p),
+                             [sys.executable, "-m", "pytest", "-q"])
+
+    def test_discover_test_command_unittest_tests_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             (p / "tests").mkdir()
             self.assertIn("unittest", " ".join(discover_test_command(p)))
+
+    def test_discover_test_command_js_package_manager(self):
+        pkg = json.dumps({"scripts": {"test": "vitest"}})
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(pkg)
+            self.assertEqual(discover_test_command(p), ["npm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(pkg)
+            (p / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n")
+            self.assertEqual(discover_test_command(p), ["pnpm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(pkg)
+            (p / "yarn.lock").write_text("# yarn lockfile\n")
+            self.assertEqual(discover_test_command(p), ["yarn", "test"])
+
+    def test_discover_test_command_js_no_test_script(self):
+        # No test script: must not fall back to guessing "npm test".
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(json.dumps({"scripts": {}}))
+            self.assertIsNone(discover_test_command(p))
+
+    def test_discover_test_command_go_rust(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "go.mod").write_text("module example.com/x\n")
+            self.assertEqual(discover_test_command(p), ["go", "test", "./..."])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "Cargo.toml").write_text('[package]\nname = "x"\nversion = "0.1.0"\n')
+            self.assertEqual(discover_test_command(p), ["cargo", "test"])
+
+    def test_discover_test_command_gradle_maven(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "build.gradle").write_text("plugins { id 'java' }\n")
+            (p / "gradlew").write_text("#!/bin/sh\n")
+            self.assertEqual(discover_test_command(p), ["./gradlew", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "settings.gradle.kts").write_text("rootProject.name = \"x\"\n")
+            self.assertEqual(discover_test_command(p), ["gradle", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "pom.xml").write_text("<?xml version=\"1.0\"?><project/>\n")
+            self.assertEqual(discover_test_command(p), ["mvn", "test"])
+
+    def test_discover_test_command_dotnet(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "src").mkdir()
+            (p / "src" / "app.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"/>\n')
+            self.assertEqual(discover_test_command(p), ["dotnet", "test"])
+
+    def test_discover_test_command_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"}}))
+            (p / "go.mod").write_text("module example.com/x\n")
+            # JavaScript test script wins over Go.
+            self.assertEqual(discover_test_command(p), ["npm", "test"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "tests").mkdir()
+            (p / "pom.xml").write_text("<?xml version=\"1.0\"?><project/>\n")
+            # Maven project file wins over the unittest fallback.
+            self.assertEqual(discover_test_command(p), ["mvn", "test"])
+
+    def test_discover_test_command_run_tests_sh_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "run_tests.sh").write_text("#!/bin/sh\ntrue\n")
+            self.assertEqual(discover_test_command(p), ["./run_tests.sh"])
 
 
 class TestProviderRotation(unittest.TestCase):

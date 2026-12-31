@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -138,10 +139,71 @@ def milestone_due_iso(today: date) -> str:
     return f"{(today + timedelta(days=14)).isoformat()}T23:59:59Z"
 
 
+# Directories skipped while scanning a repository for test / project files.
+_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", "env", ".env",
+    "node_modules", ".tox", ".mypy_cache", ".pytest_cache", "dist", "build", "target",
+})
+
+_PY_TEST_CONFIGS = ("pytest.ini", "pyproject.toml", "setup.cfg")
+_PY_TEST_PATTERNS = ("test_", "_test.py")
+
+
+def _iter_project_files(path: Path):
+    """Yield files under path, skipping VCS, cache and dependency directories."""
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        for name in files:
+            yield Path(root) / name
+
+
+def _has_pytest_config(path: Path) -> bool:
+    for name in _PY_TEST_CONFIGS:
+        cfg = path / name
+        if not cfg.exists():
+            continue
+        text = cfg.read_text(errors="replace")
+        if name == "pyproject.toml":
+            try:
+                data = tomllib.loads(text)
+            except Exception:
+                data = {}
+            if isinstance(data, dict) and "pytest" in data.get("tool", {}):
+                return True
+        elif name == "setup.cfg":
+            if "[tool:pytest]" in text:
+                return True
+        else:
+            # pytest.ini is always a pytest configuration file.
+            return True
+    return False
+
+
+def _has_python_test_files(path: Path) -> bool:
+    for f in _iter_project_files(path):
+        if f.suffix == ".py" and (f.name.startswith(_PY_TEST_PATTERNS[0])
+                                  or f.name.endswith(_PY_TEST_PATTERNS[1])):
+            return True
+    return False
+
+
+def _has_any_file(path: Path, suffixes: tuple[str, ...]) -> bool:
+    return any(f.suffix in suffixes for f in _iter_project_files(path))
+
+
 def discover_test_command(path: Path) -> list[str] | None:
+    # 1. Repository-provided command always wins over inferred tool defaults.
     makefile = path / "Makefile"
     if makefile.exists() and re.search(r"^test\s*:", makefile.read_text(errors="replace"), re.M):
         return ["make", "test"]
+
+    # 2. Python: pytest when configured or when pytest-discoverable tests exist
+    #    anywhere in the repo (not only under a top-level tests/ directory).
+    if _has_pytest_config(path) or _has_python_test_files(path):
+        return [sys.executable, "-m", "pytest", "-q"]
+
+    # 3. JavaScript: only when a test script is declared; pick the package
+    #    manager from the lockfile instead of assuming npm.
     pkg = path / "package.json"
     if pkg.exists():
         try:
@@ -149,16 +211,36 @@ def discover_test_command(path: Path) -> list[str] | None:
         except ValueError:
             scripts = {}
         if isinstance(scripts, dict) and scripts.get("test"):
+            if (path / "pnpm-lock.yaml").exists():
+                return ["pnpm", "test"]
+            if (path / "yarn.lock").exists():
+                return ["yarn", "test"]
             return ["npm", "test"]
+
+    # 4. Go / Rust.
     if (path / "go.mod").exists():
         return ["go", "test", "./..."]
     if (path / "Cargo.toml").exists():
         return ["cargo", "test"]
-    if any((path / n).exists() for n in ("pytest.ini", "pyproject.toml", "setup.cfg")) and \
-            (path / "tests").exists():
-        return [sys.executable, "-m", "pytest", "-q"]
+
+    # 5. JVM: Gradle or Maven when the relevant project files exist.
+    gradle_markers = ("build.gradle", "build.gradle.kts", "settings.gradle",
+                      "settings.gradle.kts", "gradlew", "gradlew.bat")
+    if any((path / n).exists() for n in gradle_markers):
+        if (path / "gradlew").exists():
+            return ["./gradlew", "test"]
+        return ["gradle", "test"]
+    if (path / "pom.xml").exists():
+        return ["mvn", "test"]
+
+    # 6. .NET when a project or solution file exists.
+    if _has_any_file(path, (".csproj", ".sln")):
+        return ["dotnet", "test"]
+
+    # 7. Python: unittest fallback for a top-level tests/ directory.
     if (path / "tests").is_dir():
         return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+
     if (path / "run_tests.sh").exists():
         return ["./run_tests.sh"]
     return None
