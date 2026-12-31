@@ -193,6 +193,13 @@ class Settings:
     default_branch: str = "development"
     label_working: str = "agent:working"
     label_needs_info: str = "agent:needs-info"
+    # Issue-routing policy (issue #22): operators may prefer or deprioritize
+    # labels without changing the base safety rules (priority, deferral,
+    # needs-info, agent state). Preferred (ordered) labels sort eligible
+    # issues ahead of the rest; excluded ("least-preferred") labels make
+    # matching issues ineligible for normal selection.
+    label_preferred: list[str] = field(default_factory=list)
+    label_least_preferred: list[str] = field(default_factory=list)
     provider_order: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDER_ORDER))
     models: dict[str, str] = field(default_factory=dict)
     activities_file: Path | None = None
@@ -297,6 +304,8 @@ class Settings:
             backlog_max_open=max(1, _int(merged, "LOOP_BACKLOG_MAX_OPEN", 8)),
             stale_needs_info_days=max(1, _int(merged, "LOOP_STALE_NEEDS_INFO_DAYS", 14)),
             label_deferred=merged.get("LOOP_LABEL_DEFERRED", "agent:deferred").strip() or "agent:deferred",
+            label_preferred=[l.strip() for l in merged.get("LOOP_LABEL_PREFERRED", "").split(",") if l.strip()],
+            label_least_preferred=[l.strip() for l in merged.get("LOOP_LABEL_LEAST_PREFERRED", "").split(",") if l.strip()],
             defer_default_seconds=parse_defer_default(merged.get("LOOP_DEFER_DEFAULT", "24h")),
             auto_defer=_bool(merged, "LOOP_AUTO_DEFER", True),
             max_agent_failures=max(1, _int(merged, "LOOP_MAX_AGENT_FAILURES", 3)),

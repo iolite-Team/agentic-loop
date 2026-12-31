@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -991,6 +992,121 @@ class TestPriorityStaleAndMessages(unittest.TestCase):
         self.assertEqual(settings.messages[("kickoff", "on_it")], "On it!")
         self.assertEqual(settings.stale_assignee_days, 7)
 
+
+class TestIssuePreferencePolicy(unittest.TestCase):
+    """Issue-routing preference/exclusion policy (issue #22)."""
+
+    def _setup(self, **overrides):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", **overrides)
+        gh = FakeGitHub()
+        repo = "iolite-Team/testrepo"
+        gh.issues[repo] = []
+        logs: list[str] = []
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      log=lambda *a: logs.append(" ".join(map(str, a))))
+        return wf, gh, repo, logs
+
+    def _issue(self, number: int, labels: list[str], created_at: str) -> dict:
+        return make_issue(number=number, labels=labels,
+                          created_at=created_at, updated_at=created_at)
+
+    def test_empty_policy_preserves_priority_order(self):
+        # No preference policy: critical > high > medium > low > none,
+        # then oldest — exactly as before.
+        wf, gh, repo, _logs = self._setup()
+        low_old = self._issue(1, ["priority: low"], "2026-01-01T00:00:00Z")
+        high_new = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_old, high_new]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+
+    def test_preferred_labels_sort_ahead_of_priority(self):
+        # A preferred (low-priority) issue beats a non-preferred critical one:
+        # the preferred policy explicitly overrides the priority order.
+        wf, gh, repo, _logs = self._setup(label_preferred=["bug"])
+        low_pref = self._issue(1, ["priority: low", "bug"], "2026-01-01T00:00:00Z")
+        crit = self._issue(2, ["priority: critical"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_pref, crit]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 1)
+
+    def test_preferred_label_order_matters(self):
+        # Ordered preferences: the first listed matching label wins.
+        wf, gh, repo, _logs = self._setup(label_preferred=["bug", "enhancement"])
+        enh = self._issue(1, ["priority: low", "enhancement"], "2026-01-01T00:00:00Z")
+        bug = self._issue(2, ["priority: low", "bug"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [enh, bug]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+
+    def test_excluded_labels_are_ineligible(self):
+        # An excluded ("least-preferred") label makes the issue ineligible even
+        # though it has the highest priority.
+        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        crit_excluded = self._issue(1, ["priority: critical", "stale"], "2026-01-01T00:00:00Z")
+        low_ok = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [crit_excluded, low_ok]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+
+    def test_all_excluded_returns_none(self):
+        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        gh.issues[repo] = [self._issue(1, ["priority: critical", "stale"],
+                                       "2026-01-01T00:00:00Z")]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot", None, now=now))
+
+    def test_excluded_issue_skipped_even_when_loop_assigned(self):
+        # Excluded labels override resume-my-own: a loop-assigned but excluded
+        # issue is not forced; the loop falls to an eligible issue instead.
+        wf, gh, repo, _logs = self._setup(label_least_preferred=["stale"])
+        mine_excluded = self._issue(1, ["priority: low", "stale"], "2026-01-01T00:00:00Z")
+        mine_excluded["assignees"] = ["loop-bot"]
+        other_ok = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [mine_excluded, other_ok]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+
+    def test_tie_breaking_picks_oldest_eligible(self):
+        # Same priority and no preferred match -> oldest created_at wins.
+        wf, gh, repo, _logs = self._setup()
+        newer = self._issue(1, ["priority: medium"], "2026-01-10T00:00:00Z")
+        older = self._issue(2, ["priority: medium"], "2026-01-05T00:00:00Z")
+        gh.issues[repo] = [newer, older]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+
+    def test_fallback_when_no_issue_matches_preferred(self):
+        # Preferred policy set but nothing matches -> fall back to the normal
+        # priority/date ordering, never forcing a stale or disallowed assignee.
+        wf, gh, repo, _logs = self._setup(label_preferred=["bug"])
+        low_old = self._issue(1, ["priority: low"], "2026-01-01T00:00:00Z")
+        high_new = self._issue(2, ["priority: high"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_old, high_new]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", None, now=now)["number"], 2)
+
+    def test_dry_run_reports_policy_and_ranking_reason(self):
+        wf, gh, repo, logs = self._setup(label_preferred=["bug"],
+                                          label_least_preferred=["stale"])
+        low_pref = self._issue(1, ["priority: low", "bug"], "2026-01-01T00:00:00Z")
+        crit = self._issue(2, ["priority: critical"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [low_pref, crit]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        picked = wf._pick_issue(repo, "loop-bot", None, now=now, dry_run=True)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["number"], 1)
+        text = "\n".join(logs)
+        self.assertIn("issue-pick policy", text)
+        self.assertIn("preferred=bug", text)
+        self.assertIn("excluded=stale", text)
+        self.assertIn("preferred: bug", text)
+        self.assertIn("priority=low", text)
 
 class TestHousekeeping(unittest.TestCase):
     def _setup(self, **overrides):

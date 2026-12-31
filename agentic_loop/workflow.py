@@ -611,7 +611,8 @@ class Workflow:
                 picked = None
                 for name in names:
                     issue = self._pick_issue(f"{self.s.org}/{name}", me, only_issue,
-                                             now=now, skip_keys=attempted)
+                                             now=now, skip_keys=attempted,
+                                             dry_run=dry_run)
                     if issue is not None:
                         picked = (name, issue)
                         break
@@ -790,18 +791,37 @@ class Workflow:
 
     def _pick_issue(self, repo: str, me: str, only_issue: int | None,
                     now: datetime | None = None,
-                    skip_keys: set[str] | None = None) -> dict | None:
+                    skip_keys: set[str] | None = None,
+                    dry_run: bool = False) -> dict | None:
         issues = self.gh.list_open_issues(repo)
         if only_issue is not None:
             return next((i for i in issues if i["number"] == only_issue), None)
         now = now or datetime.now(timezone.utc)
 
+        preferred = [str(l).lower() for l in self.s.label_preferred]
+        excluded = {str(l).lower() for l in self.s.label_least_preferred}
+        if dry_run:
+            self.log(f"[dry-run] issue-pick policy: preferred={', '.join(preferred) or 'none'} "
+                     f"excluded={', '.join(sorted(excluded)) or 'none'}")
+
         def sort_key(i: dict):
             mine = 0 if me in i.get("assignees", []) else 1
-            return (mine, priority_rank(i), i.get("created_at", ""))
+            labels = {str(l).lower() for l in i.get("labels", [])}
+            # Ordered preferred labels: the first matching preferred label wins,
+            # and any preferred label sorts ahead of every non-preferred issue.
+            pref_order = len(preferred)
+            for idx, name in enumerate(preferred):
+                if name in labels:
+                    pref_order = idx
+                    break
+            return (mine, pref_order, priority_rank(i), i.get("created_at", ""))
 
         for issue in sorted(issues, key=sort_key):
-            labels = set(issue.get("labels", []))
+            labels = {str(l).lower() for l in issue.get("labels", [])}
+            # Excluded ("least-preferred") labels make the issue ineligible for
+            # normal selection — it is never forced just because it ranks high.
+            if labels & excluded:
+                continue
             if self.s.label_needs_info in labels:
                 # Unblock when the author answered our detail request.
                 rec = self.state.issue_record(f"{repo}#{issue['number']}")
@@ -851,6 +871,15 @@ class Workflow:
                     # Deferral expired — resume automatically.
                     self.state.record_issue(f"{repo}#{issue['number']}", deferred_until="")
                     self.gh.remove_label(repo, issue["number"], self.s.label_deferred)
+            if dry_run:
+                mine = 0 if me in issue.get("assignees", []) else 1
+                pref = next((n for n in preferred if n in labels), None)
+                rank = priority_rank(issue)
+                rank_names = {0: "critical", 1: "high", 2: "medium", 3: "low", 4: "none"}
+                self.log(f"[dry-run] pick {repo}#{issue['number']} '{issue['title']}': "
+                         f"{'loop-assigned' if mine else 'unclaimed'} "
+                         f"{'preferred: ' + pref if pref else 'no preferred match'} "
+                         f"priority={rank_names[rank]} created={issue.get('created_at', '')}")
             return issue
         return None
 
