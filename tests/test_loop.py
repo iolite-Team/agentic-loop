@@ -71,6 +71,7 @@ class FakeGitHub:
         self.comments: dict[tuple, list[dict]] = {}
         self.issue_comments_map: dict[tuple, list[dict]] = {}
         self.calls: list[tuple] = []
+        self.created_prs: list[dict] = []
         self.next_pr = 100
         self.next_issue = 10
         self.next_comment = 1
@@ -163,6 +164,9 @@ class FakeGitHub:
     def mark_pr_ready(self, repo, number):
         self.calls.append(("mark_pr_ready", repo, number))
 
+    def mark_pr_draft(self, repo, number):
+        self.calls.append(("mark_pr_draft", repo, number))
+
     def create_issue(self, repo, title, body):
         self.next_issue += 1
         self.calls.append(("create_issue", repo, title, body))
@@ -178,8 +182,13 @@ class FakeGitHub:
 
     def create_pr(self, repo, title, body, head, base, draft=False, cwd=None, reviewers=None):
         self.next_pr += 1
+        number = self.next_pr
         self.calls.append(("create_pr", repo, title, head, base, draft, tuple(reviewers or [])))
-        return {"number": self.next_pr, "url": f"https://example.test/{repo}/pull/{self.next_pr}"}
+        self.created_prs.append({
+            "number": number, "title": title, "body": body, "head": head,
+            "base": base, "draft": draft, "reviewers": list(reviewers or []),
+            "url": f"https://example.test/{repo}/pull/{number}"})
+        return {"number": number, "url": f"https://example.test/{repo}/pull/{number}"}
 
     def request_reviewers(self, repo, number, teams):
         self.calls.append(("request_reviewers", repo, number, tuple(teams)))
@@ -971,6 +980,321 @@ class TestWorkflow(unittest.TestCase):
         wf.run_cycle(dry_run=True)
         self.assertNotIn("status", wf.state.data)
 
+
+class TestIssueToPRLifecycle(unittest.TestCase):
+    """Issue #6: the deterministic issue -> fresh branch -> commit -> test
+    evidence -> PR/draft -> feedback -> approval -> merge/blocked contract."""
+
+    REPO = "iolite-Team/testrepo"
+    HEAD = "feat/42-add-counter-widget"
+    EVIDENCE = "EXACT-FAILURE-EVIDENCE-4242: AssertionError: expected 'fixed' but was 'broken'"
+
+    def _setup(self, merge_mode="approved", tests_ok=True, test_output="",
+               agent=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        repo_path = make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues[self.REPO] = [make_issue()]
+        settings = Settings(
+            repo_root=Path(tmp), env={}, home=home, operator="loop-bot",
+            merge_mode=merge_mode, max_attempts_per_cycle=1,
+            max_repair_attempts=0, force_retries=0,
+            housekeeping=False, backlog=False)
+        wf = Workflow(settings, gh, [], State(Path(tmp) / "state.json"),
+                      agent_runner=agent or self._coding_agent,
+                      log=lambda *a: None)
+        # Deterministic, offline test gate; the temp repo's Makefile still
+        # makes the discovered command `make test`.
+        wf.test_runner = lambda cmd, cwd: (tests_ok, test_output)
+        wf.pushed: list[str] = []
+        wf.push_branch = lambda cwd, branch: wf.pushed.append(branch)
+        return wf, gh, repo_path, settings
+
+    @staticmethod
+    def _coding_agent(prompt, cwd):
+        # A .py change (not a docs-only .md/.txt change) so the test gate is
+        # enforced for both the green and red outcomes.
+        Path(cwd, "feature.py").write_text("VALUE = 'implemented'\n")
+        return SimpleNamespace(ok=True, provider_name="fake-opencode",
+                               classification=None, returncode=0,
+                               output_tail="", text="done")
+
+    @staticmethod
+    def _git_out(repo, *args):
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def _seed_pr_branch(self, repo_path, head=HEAD, content="before\n"):
+        git(repo_path, "checkout", "-b", head)
+        (repo_path / "feature.txt").write_text(content)
+        git(repo_path, "add", "-A")
+        git(repo_path, "commit", "-m", "feat(ui): initial work (#42)")
+
+    def _pr_dict(self, number, head=HEAD, draft=False, body=""):
+        return {"number": number, "title": "feat(ui): counter (#42)",
+                "author": "loop-bot", "head_ref": head, "base_ref": "development",
+                "html_url": f"https://example.test/{self.REPO}/pull/{number}",
+                "draft": draft, "body": body, "issue_number": number}
+
+    def _track_pr(self, wf, number, head=HEAD):
+        wf.state.data.setdefault("prs", {})[f"{self.REPO}#{number}"] = {
+            "issue_number": 42, "branch": head}
+
+    # -- outcome 1: issue-only (no PR) -------------------------------------
+    def test_issue_only_agent_failure_comments_state_no_pr_no_default_commit(self):
+        def dead_agent(prompt, cwd):
+            return SimpleNamespace(ok=False, provider_name="fake-opencode",
+                                   classification="error", returncode=1,
+                                   output_tail="boom", text="")
+        wf, gh, repo, _s = self._setup(agent=dead_agent)
+        seed = self._git_out(repo, "rev-parse", "development")
+        result = wf.run_cycle()
+        # No code result -> no branch push, no PR.
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(wf.pushed, [])
+        # The loop still cut/checked-out the issue branch, never committed to
+        # the default branch, and left an actionable comment + failure state.
+        self.assertEqual(self._git_out(repo, "rev-parse", "development"), seed)
+        self.assertEqual(self._git_out(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+                         self.HEAD)
+        self.assertEqual(self._git_out(repo, "log", "--oneline", "development..HEAD"), "")
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("Agent run failed" in c for c in comments), comments)
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertEqual(rec.get("failures"), 1)
+        self.assertTrue(rec.get("failed_until"))
+        self.assertFalse(result["exhausted"])
+
+    # -- outcome 2: draft (red tests) ---------------------------------------
+    def test_draft_outcome_red_tests_opens_draft_with_exact_evidence(self):
+        wf, gh, repo, _s = self._setup(tests_ok=False, test_output=self.EVIDENCE)
+        seed = self._git_out(repo, "rev-parse", "development")
+        wf.run_cycle()
+        prs = gh.calls_of("create_pr")
+        self.assertEqual(len(prs), 1, gh.calls)
+        _kind, _r, title, head, base, draft, _reviewers = prs[0]
+        self.assertTrue(draft)
+        self.assertEqual(base, "development")
+        self.assertEqual(head, self.HEAD)
+        self.assertIn("(#42)", title)
+        body = gh.created_prs[0]["body"]
+        self.assertIn("Closes #42", body)
+        self.assertIn("🤖 Agent: fake-opencode · Operator: @loop-bot", body)
+        self.assertIn("make test", body)
+        self.assertIn("FAIL", body)
+        self.assertIn(self.EVIDENCE, body)  # exact evidence retained
+        self.assertIn("Draft", body)
+        self.assertIn("tests are failing", body)  # blocker retained
+        # Commit lives on the feature branch only; development is untouched.
+        self.assertEqual(self._git_out(repo, "rev-parse", "development"), seed)
+        self.assertIn("(#42)", self._git_out(repo, "log", "--format=%s", head))
+        self.assertEqual(wf.pushed, [head])
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertTrue(rec.get("pr_opened"))
+        self.assertEqual(rec.get("pr_number"), gh.created_prs[0]["number"])
+        self.assertIn("agent:needs-info",
+                      [c for c in gh.calls_of("add_labels")][-1][3])
+
+    # -- outcome 3: ready (green tests) -------------------------------------
+    def test_ready_outcome_green_opens_normal_pr_with_contract_body(self):
+        wf, gh, repo, _s = self._setup(tests_ok=True, test_output="all green")
+        seed = self._git_out(repo, "rev-parse", "development")
+        wf.run_cycle()
+        prs = gh.calls_of("create_pr")
+        self.assertEqual(len(prs), 1)
+        _kind, _r, title, head, base, draft, _rev = prs[0]
+        self.assertFalse(draft)  # green -> normal (ready) PR
+        self.assertEqual(base, "development")
+        body = gh.created_prs[0]["body"]
+        self.assertTrue(body.startswith("Closes #42"))
+        self.assertIn("🤖 Agent: fake-opencode · Operator: @loop-bot", body)
+        self.assertIn("## Test evidence", body)
+        self.assertIn("**PASS**", body)
+        self.assertIn("all green", body)
+        # No self-merge in the default approved mode.
+        self.assertEqual(gh.calls_of("merge_pr"), [])
+        self.assertEqual(self._git_out(repo, "rev-parse", "development"), seed)
+        self.assertIn("(#42)", self._git_out(repo, "log", "--format=%s", head))
+        self.assertTrue(any("review requested" in c[3]
+                            for c in gh.calls_of("comment_pr")))
+
+    # -- outcome 4: approved -> merge only after gates ----------------------
+    def test_approved_green_pr_merges_in_approved_mode(self):
+        wf, gh, repo, _s = self._setup(tests_ok=True, test_output="green")
+        self._seed_pr_branch(repo)
+        gh.prs[self.REPO] = [self._pr_dict(201)]
+        gh.reviews[(self.REPO, 201)] = [
+            {"id": "r1", "author": "maintainer", "state": "APPROVED", "body": "lgtm"}]
+        gh.issues[self.REPO] = []
+        self._track_pr(wf, 201)
+        wf.run_cycle()
+        self.assertEqual(gh.calls_of("merge_pr"),
+                         [("merge_pr", self.REPO, 201, False)])  # not admin
+        self.assertTrue(any("merged (squash)" in c[3]
+                            for c in gh.calls_of("comment_issue")))
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertEqual(rec.get("merged_pr"), 201)
+        self.assertFalse(rec.get("merge_failed"))
+
+    def test_approved_pr_with_red_tests_is_kept_draft_and_not_merged(self):
+        wf, gh, repo, _s = self._setup(tests_ok=False, test_output=self.EVIDENCE)
+        self._seed_pr_branch(repo)
+        gh.prs[self.REPO] = [self._pr_dict(202, draft=False)]
+        gh.reviews[(self.REPO, 202)] = [
+            {"id": "r2", "author": "maintainer", "state": "APPROVED", "body": "lgtm"}]
+        gh.issues[self.REPO] = []
+        self._track_pr(wf, 202)
+        wf.run_cycle()
+        self.assertEqual(gh.calls_of("merge_pr"), [])
+        self.assertIn(("mark_pr_draft", self.REPO, 202), gh.calls)
+        pr_comments = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("Not merging" in c and self.EVIDENCE in c
+                            for c in pr_comments), pr_comments)
+        self.assertEqual(
+            wf.state.issue_record(f"{self.REPO}#42").get("merge_blocked"), "tests")
+
+    def test_stale_approval_after_changes_requested_does_not_merge(self):
+        # An earlier APPROVED followed by CHANGES_REQUESTED is not a green gate.
+        wf, gh, repo, _s = self._setup(tests_ok=True)
+        self._seed_pr_branch(repo)
+        gh.prs[self.REPO] = [self._pr_dict(203)]
+        gh.reviews[(self.REPO, 203)] = [
+            {"id": "r3", "author": "maintainer", "state": "APPROVED", "body": "ok"},
+            {"id": "r4", "author": "maintainer", "state": "CHANGES_REQUESTED",
+             "body": "please rework"}]
+        gh.issues[self.REPO] = []
+        self._track_pr(wf, 203)
+        wf.run_cycle()
+        self.assertEqual(gh.calls_of("merge_pr"), [])
+
+    # -- outcome 5: merge failure -> comment + state, no silent abandon ----
+    def test_merge_failure_comments_and_records_state(self):
+        wf, gh, repo, _s = self._setup(tests_ok=True, test_output="green")
+        self._seed_pr_branch(repo)
+        gh.prs[self.REPO] = [self._pr_dict(204)]
+        gh.reviews[(self.REPO, 204)] = [
+            {"id": "r5", "author": "maintainer", "state": "APPROVED", "body": "lgtm"}]
+        gh.issues[self.REPO] = []
+        self._track_pr(wf, 204)
+
+        def failing_merge(*a, **k):
+            raise GhError("gh pr merge failed: conflict")
+        gh.merge_pr = failing_merge
+        result = wf.run_cycle()  # must not raise
+        self.assertEqual(len(gh.calls_of("merge_pr")), 0)  # fake replaced; call attempted
+        pr_comments = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("Merge failed" in c and "conflict" in c
+                            and "maintainer" in c for c in pr_comments), pr_comments)
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertTrue(rec.get("merge_failed"))
+        self.assertIn("conflict", rec.get("merge_error", ""))
+        self.assertNotIn("merged_pr", rec)
+        self.assertTrue(any("merge failed" in a for a in result["actions"]))
+
+    # -- PR feedback stays on the same PR branch ---------------------------
+    def test_green_feedback_fix_pushes_same_branch_and_marks_draft_ready(self):
+        wf, gh, repo, _s = self._setup(tests_ok=True, test_output="feedback green")
+        self._seed_pr_branch(repo, content="before\n")
+        gh.prs[self.REPO] = [self._pr_dict(301, draft=True)]
+        gh.reviews[(self.REPO, 301)] = [
+            {"id": "r7", "author": "maintainer", "state": "CHANGES_REQUESTED",
+             "body": "please add the guard"}]
+        gh.issues[self.REPO] = []
+        self._track_pr(wf, 301)
+        wf.run_cycle()
+        # No new PR; the fix is committed and pushed to the existing head.
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(wf.pushed, [self.HEAD])
+        self.assertIn(("mark_pr_ready", self.REPO, 301), gh.calls)
+        replies = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any("Addressed feedback" in c for c in replies), replies)
+        self.assertIn("review-r7", wf.state.seen_comments(f"{self.REPO}#301"))
+        # The feedback commit really landed on the PR branch.
+        self.assertIn("address PR feedback",
+                      self._git_out(repo, "log", "--format=%s", self.HEAD))
+
+    def test_red_feedback_fix_preserves_draft_with_evidence_and_retries(self):
+        wf, gh, repo, _s = self._setup(tests_ok=False, test_output=self.EVIDENCE)
+        self._seed_pr_branch(repo, content="before\n")
+        gh.prs[self.REPO] = [self._pr_dict(302, draft=False)]
+        gh.reviews[(self.REPO, 302)] = [
+            {"id": "r8", "author": "maintainer", "state": "CHANGES_REQUESTED",
+             "body": "guard missing"}]
+        gh.issues[self.REPO] = []
+        self._track_pr(wf, 302)
+        wf.run_cycle()
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(wf.pushed, [self.HEAD])  # red repair preserved on PR branch
+        self.assertIn(("mark_pr_draft", self.REPO, 302), gh.calls)
+        replies = [c[3] for c in gh.calls_of("comment_pr")]
+        self.assertTrue(any(self.EVIDENCE in c and "draft" in c.lower()
+                            for c in replies), replies)
+        # Not marked seen -> the same feedback is retried next cycle.
+        self.assertNotIn("review-r8", wf.state.seen_comments(f"{self.REPO}#302"))
+
+    # -- later cycles: existing PR is reused, never duplicated --------------
+    def test_existing_pr_is_reused_across_cycles_without_duplicate(self):
+        wf, gh, _repo, _s = self._setup(tests_ok=True)
+        issue = gh.issues[self.REPO][0]
+        head = branch_name(issue)
+        gh.prs[self.REPO] = [self._pr_dict(401, head=head, body="Closes #42")]
+        first = wf.run_cycle()
+        second = wf.run_cycle()  # later cycle: same issue + same open PR
+        self.assertEqual(gh.calls_of("create_pr"), [])
+        self.assertEqual(wf.pushed, [])
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertTrue(rec.get("pr_opened"))
+        self.assertEqual(rec.get("pr_number"), 401)
+        for result in (first, second):
+            self.assertTrue(any("existing PR #401" in a for a in result["actions"]),
+                            result["actions"])
+
+    # -- branch safety / remote tracking ------------------------------------
+    def test_assert_coding_branch_refuses_default_branch(self):
+        wf, _gh, repo, _s = self._setup()
+        with self.assertRaises(workflow_mod.WorkflowError):
+            wf._assert_coding_branch(repo, self.HEAD, "development")
+        git(repo, "checkout", "-b", self.HEAD)
+        wf._assert_coding_branch(repo, self.HEAD, "development")  # no raise
+
+    def test_checkout_tracks_existing_remote_pr_branch(self):
+        wf, _gh, repo, _s = self._setup()
+        # Build a PR branch with a commit, expose it as a remote-tracking ref
+        # (as `git fetch origin` would), then drop the local branch.
+        git(repo, "checkout", "-b", self.HEAD)
+        (repo / "pr_work.txt").write_text("from-pr\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-m", "feat(ui): pr work (#42)")
+        pr_sha = self._git_out(repo, "rev-parse", "HEAD")
+        git(repo, "update-ref", f"refs/remotes/origin/{self.HEAD}", pr_sha)
+        git(repo, "checkout", "development")
+        git(repo, "branch", "-D", self.HEAD)
+        wf._checkout_branch(repo, self.HEAD, "development")
+        self.assertEqual(self._git_out(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+                         self.HEAD)
+        self.assertEqual(self._git_out(repo, "rev-parse", "HEAD"), pr_sha)
+        self.assertTrue((repo / "pr_work.txt").exists())
+
+    # -- PR creation failure leaves comment + state -------------------------
+    def test_pr_creation_failure_comments_and_records_state(self):
+        wf, gh, _repo, _s = self._setup(tests_ok=True)
+        attempts = []
+
+        def failing_create(*a, **k):
+            attempts.append(1)
+            raise GhError("gh pr create failed: HTTP 500")
+        gh.create_pr = failing_create
+        wf.run_cycle()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(wf.pushed, [self.HEAD])  # code was pushed first
+        comments = [c[3] for c in gh.calls_of("comment_issue")]
+        self.assertTrue(any("pull-request creation" in c and "HTTP 500" in c
+                            for c in comments), comments)
+        rec = wf.state.issue_record(f"{self.REPO}#42")
+        self.assertEqual(rec.get("lifecycle_blocked"), "pull-request creation")
+        self.assertIn("HTTP 500", rec.get("lifecycle_error", ""))
 
 class TestMaintenancePrompts(unittest.TestCase):
     def test_possible_issues_prompt_requires_duplicate_check_and_safe_scope(self):
@@ -3026,6 +3350,35 @@ class TestMainTargetCli(unittest.TestCase):
         rc = main_mod.main(["--dry-run", "--issue", "42"])
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+
+    def test_next_work_queues_refs_and_clears(self):
+        import json as _json
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
+                            "testrepo#7"])
+        self.assertEqual(rc, 0)
+        # State file written under the patched settings' runtime dir.
+        import glob as _glob
+        files = _glob.glob("/tmp/tmp*/runtime/state.json")
+        data = {}
+        for f in files:
+            try:
+                data = _json.load(open(f))
+            except Exception:
+                continue
+            if data.get("next_work"):
+                break
+        self.assertEqual(data.get("next_work"),
+                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
+
+    def test_next_work_bare_number_rejected(self):
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "42"])
+        self.assertEqual(rc, 2)
+
+
 class TestSecretRedaction(unittest.TestCase):
     """Secret detection/redaction hardening (issue #24).
 
@@ -3220,34 +3573,6 @@ class TestSecretRedaction(unittest.TestCase):
             (repo / "gone.pem").write_text("x\n")
             kinds = [f.kind for f in wf._path_secret_findings(repo, ["gone.pem"])]
             self.assertEqual(kinds, ["key-file"])
-
-
-    def test_next_work_queues_refs_and_clears(self):
-        import json as _json
-        gh = FakeGitHub()
-        main_mod = self._patched_main(gh)
-        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
-                            "testrepo#7"])
-        self.assertEqual(rc, 0)
-        # State file written under the patched settings' runtime dir.
-        import glob as _glob
-        files = _glob.glob("/tmp/tmp*/runtime/state.json")
-        data = {}
-        for f in files:
-            try:
-                data = _json.load(open(f))
-            except Exception:
-                continue
-            if data.get("next_work"):
-                break
-        self.assertEqual(data.get("next_work"),
-                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
-
-    def test_next_work_bare_number_rejected(self):
-        gh = FakeGitHub()
-        main_mod = self._patched_main(gh)
-        rc = main_mod.main(["--next-work", "42"])
-        self.assertEqual(rc, 2)
 
 class TestAllowIssueSkip(unittest.TestCase):
     """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
