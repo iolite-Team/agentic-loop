@@ -189,12 +189,28 @@ class GitHub:
         return {"number": m["number"], "title": m.get("title", title), "due_on": due_on_iso}
 
     # -- pull requests ------------------------------------------------------------------
+    def _pulls_list(self, repo: str, query: str) -> list[dict]:
+        """List PRs, tolerating GitHub's 404s on the pulls endpoint.
+
+        Some repositories answer 404 for every pulls REST call (list and
+        single) while issues REST and GraphQL PR listing work — observed on
+        iolite-Team/iolite. Treating that as "no PRs" keeps a cycle from
+        dying before issue picking; any other failure still propagates.
+        """
+        try:
+            return self._api_list(f"repos/{repo}/pulls?{query}")
+        except GhError as e:
+            out = e.output or ""
+            if "404" in out or "Not Found" in out:
+                return []
+            raise
+
     def list_open_prs(self, repo: str) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/pulls?state=open&per_page=100")
+        items = self._pulls_list(repo, "state=open&per_page=100")
         return [self._pr_dict(p) for p in items]
 
     def list_merged_prs(self, repo: str, per_page: int = 50) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/pulls?state=closed&per_page={per_page}")
+        items = self._pulls_list(repo, f"state=closed&per_page={per_page}")
         merged = [p for p in items if p.get("merged_at")]
         return [self._pr_dict(p) for p in merged]
 
