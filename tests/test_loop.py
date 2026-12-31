@@ -3056,14 +3056,16 @@ class TestMainTargetCli(unittest.TestCase):
         self.assertEqual(rc, 0)
         # State file written under the patched settings' runtime dir.
         import glob as _glob
-        files = _glob.glob("/tmp/tmp*/runtime/state.json")
         data = {}
-        for f in files:
+        matches = _glob.glob("/tmp/tmp*/runtime/state.json")
+        self.assertTrue(matches, "expected a state.json under the patched tmp runtime")
+        for f in matches:
             try:
-                data = _json.load(open(f))
+                cand = _json.load(open(f))
             except Exception:
                 continue
-            if data.get("next_work"):
+            if cand.get("next_work"):
+                data = cand
                 break
         self.assertEqual(data.get("next_work"),
                          ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
