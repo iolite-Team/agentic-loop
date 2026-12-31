@@ -3026,6 +3026,35 @@ class TestMainTargetCli(unittest.TestCase):
         rc = main_mod.main(["--dry-run", "--issue", "42"])
         self.assertEqual(rc, 0)
         self.assertEqual(gh.calls_of("create_pr"), [])  # dry-run made no PR
+
+    def test_next_work_queues_refs_and_clears(self):
+        import json as _json
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
+                            "testrepo#7"])
+        self.assertEqual(rc, 0)
+        # State file written under the patched settings' runtime dir.
+        import glob as _glob
+        files = _glob.glob("/tmp/tmp*/runtime/state.json")
+        data = {}
+        for f in files:
+            try:
+                data = _json.load(open(f))
+            except Exception:
+                continue
+            if data.get("next_work"):
+                break
+        self.assertEqual(data.get("next_work"),
+                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
+
+    def test_next_work_bare_number_rejected(self):
+        gh = FakeGitHub()
+        main_mod = self._patched_main(gh)
+        rc = main_mod.main(["--next-work", "42"])
+        self.assertEqual(rc, 2)
+
+
 class TestSecretRedaction(unittest.TestCase):
     """Secret detection/redaction hardening (issue #24).
 
@@ -3221,33 +3250,6 @@ class TestSecretRedaction(unittest.TestCase):
             kinds = [f.kind for f in wf._path_secret_findings(repo, ["gone.pem"])]
             self.assertEqual(kinds, ["key-file"])
 
-
-    def test_next_work_queues_refs_and_clears(self):
-        import json as _json
-        gh = FakeGitHub()
-        main_mod = self._patched_main(gh)
-        rc = main_mod.main(["--next-work", "iolite-Team/testrepo#42",
-                            "testrepo#7"])
-        self.assertEqual(rc, 0)
-        # State file written under the patched settings' runtime dir.
-        import glob as _glob
-        files = _glob.glob("/tmp/tmp*/runtime/state.json")
-        data = {}
-        for f in files:
-            try:
-                data = _json.load(open(f))
-            except Exception:
-                continue
-            if data.get("next_work"):
-                break
-        self.assertEqual(data.get("next_work"),
-                         ["iolite-Team/testrepo#42", "iolite-Team/testrepo#7"])
-
-    def test_next_work_bare_number_rejected(self):
-        gh = FakeGitHub()
-        main_mod = self._patched_main(gh)
-        rc = main_mod.main(["--next-work", "42"])
-        self.assertEqual(rc, 2)
 
 class TestAllowIssueSkip(unittest.TestCase):
     """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
