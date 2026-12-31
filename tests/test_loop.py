@@ -2428,6 +2428,26 @@ class TestGitHubPagination(unittest.TestCase):
         g = gh_mod.GitHub("org")
         with self._fake_run(""):
             self.assertEqual(g.org_repos(), [])
+
+    def test_list_open_prs_tolerates_pulls_endpoint_404(self):
+        # Some repos 404 every pulls REST call while issues/GraphQL work
+        # (observed on iolite-Team/iolite); that must read as "no PRs",
+        # not crash the cycle before issue picking.
+        g = gh_mod.GitHub("org")
+        err = GhError("command failed (1): gh api --paginate ...",
+                      output='{"message":"Not Found","status":"404"}\ngh: Not Found (HTTP 404)')
+        with mock.patch.object(gh_mod, "_run", side_effect=err):
+            self.assertEqual(g.list_open_prs("org/repo"), [])
+            self.assertEqual(g.list_merged_prs("org/repo"), [])
+
+    def test_list_open_prs_propagates_non_404_errors(self):
+        g = gh_mod.GitHub("org")
+        err = GhError("command failed (1)", output="HTTP 500 Internal Server Error")
+        with mock.patch.object(gh_mod, "_run", side_effect=err):
+            with self.assertRaises(GhError):
+                g.list_open_prs("org/repo")
+
+
 class TestOnItDedupe(unittest.TestCase):
     def test_no_duplicate_on_it_when_github_already_has_it(self):
         tmp = tempfile.mkdtemp()
