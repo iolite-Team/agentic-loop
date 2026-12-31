@@ -152,10 +152,15 @@ python3 loop.py --next-work-clear
 **Next-work queue.** `--next-work` persists an ordered queue in
 `runtime/state.json` (refs must name a repo: `OWNER/REPO#N`). Each cycle
 works the head of the queue first — still through the same safety gates
-as a forced target — processes it once, then dequeues it. Queued issues
-that are closed or ineligible are dropped with a logged reason; when all
-providers are exhausted the item stays queued for the next cycle. A
-pinned `--issue` cycle takes precedence and leaves the queue untouched.
+as a forced target — and keeps it queued until it produces output (a
+PR), retrying once per cycle up to 3 attempts before dropping it with a
+logged reason. Queued issues that are closed or ineligible are dropped;
+when all providers are exhausted the item stays queued. A pinned
+`--issue` cycle takes precedence and leaves the queue untouched.
+Agent runs that change nothing / only DEFER are re-prompted in-process
+with escalating force (`LOOP_FORCE_RETRIES`, default 2) instead of
+being accepted: no file changes = failure, write a subset/skeleton with
+tests now and list assumptions.
 
 **Precedence (unambiguous):**
 
