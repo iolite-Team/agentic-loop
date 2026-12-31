@@ -13,6 +13,7 @@ from agentic_loop.update import (
     apply_update, fetch_update_info, normalize_interval, verify_observed,
     save_update_settings, load_update_settings,
 )
+from agentic_loop.config import Settings
 
 
 class FakeGitHub:
@@ -488,6 +489,88 @@ class TestInterruptedUpdateJournal(unittest.TestCase):
                      observed_digest="sha256:ok", journal=j)
         self.assertIsNone(j.pending())
         self.assertEqual((repo / "core.txt").read_text(), "new")
+
+
+class TestRealInstallAndRestart(unittest.TestCase):
+    """Issue #78.5/#86 wiring: real ref install via git + health/restart hooks."""
+
+    def _repo_with_commit(self, tmp: Path, tag: str = "v9.9.9") -> Path:
+        import subprocess
+        src = tmp / "src"
+        src.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=src, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=src, check=True)
+        (src / "core.txt").write_text("old")
+        subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+        subprocess.run(["git", "commit", "-qm", "old"], cwd=src, check=True)
+        (src / "core.txt").write_text("new")
+        subprocess.run(["git", "add", "-A"], cwd=src, check=True)
+        subprocess.run(["git", "commit", "-qm", "new"], cwd=src, check=True)
+        subprocess.run(["git", "tag", tag], cwd=src, check=True)
+        # Local install fetches from the checkout itself (as if origin were the
+        # remote); add a self-remote so git fetch works in tests.
+        subprocess.run(["git", "remote", "add", "origin", str(src)], cwd=src,
+                       check=False)
+        # The dev channel tracks `development`; create it locally so the
+        # self-remote has the branch to fetch.
+        subprocess.run(["git", "branch", "-M", "development"], cwd=src,
+                       check=False)
+        return src
+
+    def _install_hook(self, settings, log):
+        from agentic_loop.main import _default_install
+        return _default_install(settings, log)
+
+    def test_install_ref_into_staging(self):
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        src = self._repo_with_commit(tmp)
+        settings = Settings(repo_root=src, env={}, home=tmp)
+        install = self._install_hook(settings, lambda *a: None)
+        staging = tmp / "staging"
+        upd = AvailableUpdate(channel="dev", source="ref:development",
+                             version="new", commit=self._head(src),
+                             notes=None, expected_commit=self._head(src))
+        install(upd, staging, observed_commit=upd.expected_commit)
+        self.assertEqual((staging / "core.txt").read_text(), "new")
+
+    def test_install_stable_tag(self):
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        src = self._repo_with_commit(tmp, tag="v9.9.9")
+        settings = Settings(repo_root=src, env={}, home=tmp)
+        install = self._install_hook(settings, lambda *a: None)
+        staging = tmp / "staging2"
+        upd = AvailableUpdate(channel="stable", source="release:v9.9.9",
+                             version="v9.9.9", commit=None, notes=None,
+                             expected_commit=None)
+        install(upd, staging)
+        self.assertEqual((staging / "core.txt").read_text(), "new")
+
+    def test_install_requires_verified_commit(self):
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        src = self._repo_with_commit(tmp)
+        settings = Settings(repo_root=src, env={}, home=tmp)
+        install = self._install_hook(settings, lambda *a: None)
+        staging = tmp / "staging3"
+        upd = AvailableUpdate(channel="dev", source="ref:development",
+                             version="new", commit=self._head(src),
+                             notes=None, expected_commit="deadbeefdead")
+        with self.assertRaises(UpdateError):
+            install(upd, staging, observed_commit="cafebabe1234")
+
+    def _head(self, repo: Path) -> str:
+        import subprocess
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                             capture_output=True, text=True).stdout.strip()
 
 
 if __name__ == "__main__":
