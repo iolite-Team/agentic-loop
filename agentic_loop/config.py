@@ -63,6 +63,10 @@ def _bool(env: dict, key: str, default: bool) -> bool:
 ACTIVITY_NAMES = ("coding", "repair", "pr_feedback", "comment_reply",
                   "issue_triage", "issue_creation")
 
+# Per-agent work types. Each runs independently; only "worker" activity
+# shows up in the shared activity feed.
+WORK_TYPE_NAMES = ("conversation", "work", "work_checker", "pr_checker", "worker")
+
 DEFAULT_ACTIVITIES_TEXT = """\
 ; Agentic loop — per-activity provider routing.
 ; One section per activity. Lines are providers in FALLBACK ORDER:
@@ -228,6 +232,12 @@ class Settings:
     defer_default_seconds: int = 86400  # LOOP_DEFER_DEFAULT ("24h")
     handoff_timeout_seconds: int = 86400  # LOOP_HANDOFF_TIMEOUT_SECONDS: queued handoff TTL
     auto_defer: bool = True  # defer after repeated coding failures
+    # Per-agent work type counts (default one of each except workers).
+    work_type_counts: dict = field(default_factory=lambda: {
+        "conversation": 1, "work": 1, "work_checker": 1,
+        "pr_checker": 1, "worker": 3})
+    work_checker_interval_seconds: int = 600
+    repo_discovery_script: str = "scripts/discover_repos.py"
     max_agent_failures: int = 3  # failures before auto-defer kicks in
     # If the picked issue can't be done right now (agent failure, no changes),
     # move on to the next issue instead of ending the cycle; retry the failed
