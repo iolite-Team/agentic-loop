@@ -18,6 +18,7 @@ from .secrets import RedactingLogFilter, secret_env_values
 from .state import State
 from .targeting import TargetError, parse_issue_arg, parse_repo_arg
 from .workflow import Workflow
+from .tui import resolve_pending_target, tui_paths, write_snapshot as write_tui_snapshot
 
 log = logging.getLogger("agentic-loop")
 
@@ -61,6 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
     parser.add_argument("--post", action="store_true",
                         help="with --draft-issue: actually create the issue in --repo (default iolite)")
+    parser.add_argument("--tui-snapshot", action="store_true",
+                        help="write the redacted TUI status/control snapshot files and exit")
     return parser
 
 
@@ -196,6 +199,14 @@ def _setup_logging(settings: Settings) -> None:
     root.setLevel(logging.INFO)
 
 
+def refresh_tui_snapshot(settings) -> None:
+    """Best-effort refresh of the redacted TUI status/control snapshot."""
+    try:
+        write_tui_snapshot(settings)
+    except Exception as e:
+        log.warning("tui snapshot failed: %s", e)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -207,6 +218,21 @@ def main(argv: list[str] | None = None) -> int:
     providers = build_providers(settings, env)
     gh = GitHub(settings.org)
     wf = Workflow(settings, gh, providers, State(settings.state_path), log=log.info)
+
+    if args.tui_snapshot:
+        try:
+            write_tui_snapshot(settings)
+        except Exception as e:
+            log.error("tui snapshot failed: %s", e)
+            return 1
+        log.info("TUI snapshot written: %s", tui_paths(settings)[0])
+        return 0
+
+    # TUI control target (issue #38): a validated control file may pin
+    # the next cycle's repository/issue target.
+    tui_repo, tui_issue = resolve_pending_target(settings)
+    target_repo = args.repo or tui_repo
+    target_issue = args.issue if args.issue is not None else tui_issue
 
     if args.next_work_clear or args.next_work_list or args.next_work:
         if args.next_work_clear:
@@ -287,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while True:
                 try:
-                    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
+                    result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue)
                 except TargetError as e:
                     # Fixed CLI target is invalid/out-of-org; sleeping won't fix it.
                     log.error("invalid target — exiting: %s", e)
@@ -300,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 for a in result["actions"]:
                     log.info("cycle: %s", a)
+                refresh_tui_snapshot(settings)
                 if result["exhausted"]:
                     wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
                     log.warning("all providers exhausted — earliest provider retryable "
@@ -312,7 +339,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
-        result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
+        result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue,
+                              dry_run=args.dry_run)
     except TargetError as e:
         log.error("invalid target — no changes made: %s", e)
         return 2
@@ -320,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         log.info("cycle: %s", a)
     if not result["actions"]:
         log.info("cycle: nothing to do (no eligible issues, no PR feedback)")
+    refresh_tui_snapshot(settings)
     return 2 if result["exhausted"] else 0
 
 

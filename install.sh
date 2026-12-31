@@ -144,6 +144,23 @@ if [ "$SKIP_CLONE" = 0 ] && have gh; then
   fi
 fi
 
+# --- 2b. TUI repo (agentic-loop-tui) ----------------------------------------
+TUI_NAME="agentic-loop-tui"
+TUI_DIR="$LOOP_HOME/$TUI_NAME"
+if [ ! -d "$TUI_DIR/.git" ]; then
+  if have gh; then
+    info "TUI repo $TUI_NAME missing at $TUI_DIR — cloning"
+    gh repo clone "$ORG/$TUI_NAME" "$TUI_DIR" >/dev/null 2>&1 && info "  cloned $TUI_NAME" || warn "clone $TUI_NAME failed"
+  else
+    warn "gh missing — install $TUI_NAME manually (see its README)"
+  fi
+elif [ -z "$(git -C "$TUI_DIR" status --porcelain 2>/dev/null)" ]; then
+  git -C "$TUI_DIR" fetch -q origin 2>/dev/null || true
+  git -C "$TUI_DIR" pull -q --ff-only >/dev/null 2>&1 || warn "pull $TUI_NAME failed (dirty or diverged?) — skipped"
+else
+  warn "  $TUI_NAME has local changes — skipped pull"
+fi
+
 # --- 3. env ---------------------------------------------------------------------
 if [ ! -f "$REPO_DIR/.env" ]; then
   cp "$REPO_DIR/.env.example" "$REPO_DIR/.env"
@@ -226,6 +243,8 @@ Repo      : $REPO_DIR
 Schedule  : $SCHEDULE ($INTERVAL min)
 Logs      : $REPO_DIR/runtime/logs/agentic-loop.log
 State     : $REPO_DIR/runtime/state.json
+TUI       : $TUI_DIR (if cloned)
+Launch    : agentic-loop-tui (from $TUI_DIR) — see $TUI_DIR/README.md
 
 Manual runs:
   cd "$REPO_DIR" && python3 loop.py --doctor     # check everything

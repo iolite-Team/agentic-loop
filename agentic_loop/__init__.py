@@ -7,5 +7,5 @@
 """
 
 __all__ = ["config", "github", "providers", "state", "prompts", "targeting",
-           "workflow", "main", "status", "cli", "registry"]
+           "workflow", "main", "status", "cli", "registry", "tui"]
 __version__ = "0.1.0"
