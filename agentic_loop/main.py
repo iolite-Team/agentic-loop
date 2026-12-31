@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         last_update_check = 0.0
         # Issue #86 / #78.4: startup health check with rollback.
         try:
-            from .update import StartupHealth
+            from .update import StartupHealth, UpdateJournal
             health_path = settings.update_state_path or (
                 settings.repo_root / "runtime" / "update_state.json")
             startup = StartupHealth(health_path)
@@ -414,6 +414,11 @@ def main(argv: list[str] | None = None) -> int:
                                 update_settings = persisted
                                 update_interval = int(
                                     update_settings.check_interval_seconds)
+                            from .update import UpdateJournal
+                            journal_path = (settings.update_state_path or
+                                            (settings.repo_root / "runtime" /
+                                             "update_state.json"))
+                            journal = UpdateJournal(journal_path)
                             status = run_update_tick(
                                 settings=update_settings,
                                 state_path=settings.state_path,
@@ -424,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
                                 apply=_apply_update_hook(settings, log),
                                 health=lambda: _health_hook(settings, log),
                                 restart=lambda: _restart_hook(settings, log),
+                                journal=journal,
                                 log=log,
                             )
                             if status != "up-to-date":

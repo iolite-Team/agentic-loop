@@ -45,6 +45,7 @@ def run_update_tick(
     apply: Callable[..., None],
     health: Callable[[], bool],
     restart: Callable[[], None],
+    journal=None,
     log=print,
 ) -> str:
     """One tick. Returns one of: 'ok', 'up-to-date', 'deferred', 'disabled',
@@ -60,6 +61,12 @@ def run_update_tick(
     if is_cycle_active(state_path):
         log("update tick deferred: cycle active")
         return "deferred"
+
+    # Issue #87: recover any interrupted update from a previous run.
+    if journal is not None and journal.pending() is not None:
+        outcome = journal.recover(health=health, restore=restore, log=log)
+        if outcome in ("recovered", "restore-failed"):
+            return outcome
 
     info = fetch_update_info(client, settings, repo_slug, installed_version)
     if info is None:
