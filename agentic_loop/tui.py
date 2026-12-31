@@ -36,7 +36,8 @@ from .targeting import TargetError, parse_issue_arg, parse_repo_arg
 # "targeted" = the control's repo/issue target is used for the next cycle.
 WORK_MODES = ("auto", "targeted")
 
-CONTROL_KEYS = ("work_mode", "repo", "issue", "goal", "work_spec", "read_only")
+CONTROL_KEYS = ("work_mode", "repo", "issue", "goal", "work_spec", "read_only",
+                "update")
 READ_ONLY_FLAGS = ("edit_goal", "edit_work_spec", "change_target")
 
 GOAL_MAX = 4000
@@ -60,6 +61,7 @@ def default_control() -> dict:
         "goal": "",
         "work_spec": "",
         "read_only": {"edit_goal": True, "edit_work_spec": True, "change_target": True},
+        "update": {},
     }
 
 
@@ -108,10 +110,12 @@ def parse_control(payload, org_repos=None, env=None) -> dict:
     """
     if not isinstance(payload, dict):
         raise TuiControlError("control payload must be a JSON object")
+    # "update" is optional (defaults to empty); all other keys are required.
+    optional = {"update"}
     unknown = sorted(set(payload) - set(CONTROL_KEYS))
     if unknown:
         raise TuiControlError(f"unknown control keys: {', '.join(unknown)}")
-    missing = sorted(set(CONTROL_KEYS) - set(payload))
+    missing = sorted(set(CONTROL_KEYS) - optional - set(payload))
     if missing:
         raise TuiControlError(f"missing control keys: {', '.join(missing)}")
 
@@ -152,7 +156,53 @@ def parse_control(payload, org_repos=None, env=None) -> dict:
         if not isinstance(ro[flag], bool):
             raise TuiControlError(f"read_only.{flag} must be a boolean")
     control["read_only"] = dict(ro)
+    # Issue #88: optional update settings block (channel/interval/enable/disable/pin).
+    upd = payload.get("update")
+    if upd is None:
+        control["update"] = {}
+    else:
+        if not isinstance(upd, dict):
+            raise TuiControlError("update must be an object or null")
+        control["update"] = _parse_update_control(upd, env)
     return control
+
+
+def _parse_update_control(upd: dict, env: dict | None) -> dict:
+    """Validate and normalize an update-settings block.
+
+    Keys: channel (stable|nightly|dev), interval (e.g. 30m/6h/seconds),
+    enabled (bool), pin (version string). Unknown keys are rejected. Values
+    are validated via update.normalize_interval / UpdateSettings.
+    """
+    from .update import UpdateSettings, normalize_interval
+
+    unknown = sorted(set(upd) - {"channel", "interval", "enabled", "pin",
+                                "check_interval_seconds"})
+    if unknown:
+        raise TuiControlError(f"unknown update keys: {', '.join(unknown)}")
+    out: dict = {}
+    if "channel" in upd:
+        ch = upd["channel"]
+        if not isinstance(ch, str) or ch.lower() not in ("stable", "nightly", "dev"):
+            raise TuiControlError(
+                f"update.channel must be stable|nightly|dev (got {ch!r})")
+        out["channel"] = ch.lower()
+    if "interval" in upd:
+        try:
+            out["check_interval_seconds"] = normalize_interval(upd["interval"])
+            out["interval"] = upd["interval"]  # keep the operator-facing string
+        except ValueError as e:
+            raise TuiControlError(f"update.interval: {e}") from None
+    if "enabled" in upd:
+        if not isinstance(upd["enabled"], bool):
+            raise TuiControlError("update.enabled must be a boolean")
+        out["enabled"] = upd["enabled"]
+    if "pin" in upd:
+        pin = upd["pin"]
+        if pin is not None and not isinstance(pin, str):
+            raise TuiControlError("update.pin must be a string or null")
+        out["pinned_version"] = pin or None
+    return out
 
 
 def load_control(path) -> dict:
