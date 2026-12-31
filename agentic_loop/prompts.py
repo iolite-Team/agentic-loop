@@ -62,6 +62,19 @@ Reviewers / the issue thread left feedback that must be addressed:
 Read the linked issue #{pr.get('issue_number', '?')} context in the repo if needed (CONTRIBUTING.md, specs). Make the smallest changes that fully address every point. Update/add tests, run the repo's test command until it passes. Do not git commit or push (the loop does). Never touch `.env` or secrets. In your final message, summarize per feedback point what you changed."""
 
 
+def build_conflict_prompt(repo: str, pr: dict, base_ref: str, files: list[str]) -> str:
+    joined = "\n".join(f"- {f}" for f in files)
+    return f"""You are an autonomous coding agent in repo {repo}, branch `{pr['head_ref']}`, PR #{pr['number']}: {pr['title']}.
+
+This PR branch is conflicted against `{base_ref}` because other work merged while it was open. The loop has already merged `origin/{base_ref}` into your branch; the merge stopped with conflicts in:
+
+{joined}
+
+Resolve every conflict so the result preserves the intent of BOTH sides (the PR's changes and the newer `{base_ref}` changes). Read each conflicted hunk in context, including the linked issue #{pr.get('issue_number', '?')} if needed. Remove all conflict markers. Make the smallest changes that produce one coherent result — do not drop either side's work unless the code proves it obsolete. Update/add tests where the resolution changes behavior, and run the repo's test command until it passes.
+
+Do not git commit, merge, or push (the loop finishes the merge commit and pushes). Never touch `.env` or secrets. In your final message, summarize per file how you resolved it."""
+
+
 def needs_info_comment(author: str, missing: list[str], repo: str, number: int) -> str:
     bullets = "\n".join(f"- {m}" for m in missing)
     return f"""@{author} 🤖 Agentic loop here — I looked at this issue but it doesn't contain enough detail to code safely, so I'm not starting yet.

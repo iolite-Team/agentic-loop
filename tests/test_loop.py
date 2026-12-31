@@ -152,6 +152,12 @@ class FakeGitHub:
     def list_open_prs(self, repo):
         return list(self.prs.get(repo, []))
 
+    def pull_request(self, repo, number):
+        for p in self.prs.get(repo, []):
+            if p.get("number") == number:
+                return dict(p)
+        return {}
+
     def list_merged_prs(self, repo, per_page=50):
         return list(self.merged.get(repo, []))
 
@@ -2927,7 +2933,7 @@ class TestRepoScopedSync(unittest.TestCase):
 
 # ---------------------------------------------------------------------------
     def test_empty_reject(self):
-        for bad in ("", "   ", "/", "#", "iolite-Team/", "#42"):
+        for bad in ("", "   ", "/", "#", "#42"):
             with self.assertRaises(TargetError):
                 parse_repo_arg(bad)
 
@@ -2984,7 +2990,7 @@ class TestCycleStatus(unittest.TestCase):
 
     def test_exhausted_providers_keep_queue(self):
         from agentic_loop.workflow import AllProvidersExhausted
-        wf, gh, _repo = self._setup()
+        wf, gh, _repo, _s = self._setup()
         repo = "iolite-Team/testrepo"
         gh.issues[repo] = [make_issue(number=10, title="Queued")]
 

@@ -217,24 +217,7 @@ def refresh_tui_snapshot(settings) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-<<<<<<< HEAD
     parser = build_parser()
-=======
-    parser = argparse.ArgumentParser(prog="agentic-loop", description=__doc__)
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--once", action="store_true", help="run one cycle and exit (cron/timer mode; default)")
-    group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
-    group.add_argument("--doctor", action="store_true", help="check environment and exit")
-    parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
-    parser.add_argument("--json", action="store_true",
-                        help="emit the cycle result as a single JSON line (machine-readable); human logs are suppressed")
-    parser.add_argument("--repo", help="limit to one repo name in the org")
-    parser.add_argument("--issue", type=int, help="force a specific issue number")
-    parser.add_argument("--draft-issue", metavar="TEXT",
-                        help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
-    parser.add_argument("--post", action="store_true",
-                        help="with --draft-issue: actually create the issue in --repo (default iolite)")
->>>>>>> origin/feat/25-feature-add-structured-cycle-status-and
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -338,30 +321,15 @@ def main(argv: list[str] | None = None) -> int:
                  settings.org, settings.home, len(providers), settings.merge_mode)
         try:
             while True:
-<<<<<<< HEAD
                 try:
                     result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue)
                 except TargetError as e:
-                    # Fixed CLI target is invalid/out-of-org; sleeping won't fix it.
                     log.error("invalid target — exiting: %s", e)
                     return 2
                 except Exception:
-                    # A crashed cycle must never kill the daemon: log, wait
-                    # one poll interval, and keep cycling.
                     log.exception("cycle crashed — continuing after poll sleep")
                     time.sleep(settings.poll_seconds)
                     continue
-                for a in result["actions"]:
-                    log.info("cycle: %s", a)
-                refresh_tui_snapshot(settings)
-=======
-                result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue)
-                if args.json:
-                    sys.stdout.write(json.dumps(result) + "\n")
-                else:
-                    for a in result["actions"]:
-                        log.info("cycle: %s", a)
->>>>>>> origin/feat/25-feature-add-structured-cycle-status-and
                 if result["exhausted"]:
                     wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
                     log.warning("all providers exhausted — earliest provider retryable "
@@ -373,29 +341,18 @@ def main(argv: list[str] | None = None) -> int:
             log.info("daemon stopped by user")
             return 0
 
-<<<<<<< HEAD
     try:
         result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue,
                               dry_run=args.dry_run)
     except TargetError as e:
         log.error("invalid target — no changes made: %s", e)
         return 2
-=======
-    result = wf.run_cycle(only_repo=args.repo, only_issue=args.issue, dry_run=args.dry_run)
-    if args.json:
-        sys.stdout.write(json.dumps(result) + "\n")
-        return cycle_exit_code(result)
->>>>>>> origin/feat/25-feature-add-structured-cycle-status-and
     for a in result["actions"]:
         log.info("cycle: %s", a)
     if not result["actions"]:
         log.info("cycle: nothing to do (no eligible issues, no PR feedback)")
-<<<<<<< HEAD
     refresh_tui_snapshot(settings)
-    return 2 if result["exhausted"] else 0
-=======
     return cycle_exit_code(result)
->>>>>>> origin/feat/25-feature-add-structured-cycle-status-and
 
 
 if __name__ == "__main__":
