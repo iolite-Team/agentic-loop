@@ -326,7 +326,7 @@ Default chain (`LOOP_PROVIDER_ORDER` overrides):
 | `opencode-google` | opencode | `GEMINI_API_KEY` | `gg/gemini-3.5-flash-lite` (custom provider) | ⚠️ free-tier TPM (transient, auto-cools) |
 | `kilo-google` | kilo | `GEMINI_API_KEY` → `GOOGLE_GENERATIVE_AI_API_KEY` | `google/gemini-3.5-flash-lite` (kilo built-in) | ✅ working |
 | `kilo-gateway` | kilo | — (needs `kilo auth login`) | `kilo/~recursive/flint-latest:free` | ✅ working on `:free` only ($0 balance) |
-| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/deepseek-v4.1-flash-free` | ⏳ daily free limit (resets daily) |
+| `opencode-opencode` | opencode | `OPENCODE_API_KEY` | `opencode/muse-ember-1.1-free` | ⏳ daily free limit (resets daily) |
 | `opencode-groq` | opencode | `GROQ_API_KEY` | `gq/gpt-oss-120b` (custom provider) | ⚠️ 8k TPM: text activities only, never coding |
 | `opencode-openrouter` | opencode | `OPENROUTER_API_KEY` | `or/auto` (custom provider) | ❌ key at $0 limit (auto-cools; reactivates on top-up) |
 | `opencode-cerebras` | opencode | `CEREBRAS_API_KEY` | `cerebras/qwen-3-32b` (override via `LOOP_MODEL_CEREBRAS`) | free tier |
