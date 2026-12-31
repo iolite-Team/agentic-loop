@@ -1,6 +1,7 @@
 """Offline tests for safe self-updates / channels (issue #78)."""
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 import sys
@@ -268,6 +269,98 @@ class TestVerificationFailure(unittest.TestCase):
                      observed_digest="sha256:aaaa")
         self.assertEqual((repo / "core.txt").read_text(), "new")
         self.assertTrue((repo / "runtime" / "state.json").exists())
+
+
+class TestDaemonTick(unittest.TestCase):
+    """Issue #85 / #78.3: tick respects interval, defers on active cycle,
+    applies+restarts, reports rollback/errors."""
+
+    def _settings(self, **kw):
+        base = dict(enabled=True, channel="stable",
+                    check_interval_seconds=1800)
+        base.update(kw)
+        return UpdateSettings(**base)
+
+    def test_defers_when_cycle_active(self):
+        from agentic_loop.daemon_tick import run_update_tick
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        state = tmp / "state.json"
+        state.write_text(json.dumps({"loop": {"state": "running",
+                                             "updated_at": time.time()}}))
+        called = {"apply": 0}
+        upd = self._settings()
+
+        def client(repo):
+            return FakeGitHub(release={"tag_name": "v9.9.9"})
+
+        def apply(**kw):
+            called["apply"] += 1
+
+        status = run_update_tick(
+            settings=upd, state_path=state, installed_version="v0.1.0",
+            client=client("org/repo"), repo_slug="org/repo", repo_path=tmp,
+            apply=apply, health=lambda: True, restart=lambda: None)
+        self.assertEqual(status, "deferred")
+        self.assertEqual(called["apply"], 0)
+
+    def test_applies_and_restarts_when_idle(self):
+        from agentic_loop.daemon_tick import run_update_tick
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        state = tmp / "state.json"
+        state.write_text(json.dumps({"loop": {"state": "idle",
+                                             "updated_at": 0}}))
+        calls = {"apply": 0, "restart": 0}
+        upd = self._settings()
+
+        def client(repo):
+            return FakeGitHub(release={"tag_name": "v9.9.9", "digest": "sha256:ok"})
+
+        def apply(**kw):
+            calls["apply"] += 1
+
+        status = run_update_tick(
+            settings=upd, state_path=state, installed_version="v0.1.0",
+            client=client("org/repo"), repo_slug="org/repo", repo_path=tmp,
+            apply=apply, health=lambda: True,
+            restart=lambda: calls.__setitem__("restart", 1))
+        self.assertEqual(status, "updated")
+        self.assertEqual(calls["apply"], 1)
+        self.assertEqual(calls["restart"], 1)
+
+    def test_disabled_returns_disabled(self):
+        from agentic_loop.daemon_tick import run_update_tick
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        state = tmp / "state.json"
+        state.write_text(json.dumps({"loop": {"state": "idle", "updated_at": 0}}))
+        status = run_update_tick(
+            settings=self._settings(enabled=False), state_path=state,
+            installed_version=None, client=lambda r: FakeGitHub(release=None),
+            repo_slug="org/repo", repo_path=tmp,
+            apply=lambda **kw: None, health=lambda: True, restart=lambda: None)
+        self.assertEqual(status, "disabled")
+
+    def test_rolled_back_reported(self):
+        from agentic_loop.daemon_tick import run_update_tick
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        state = tmp / "state.json"
+        state.write_text(json.dumps({"loop": {"state": "idle", "updated_at": 0}}))
+        upd = self._settings()
+
+        def client(repo):
+            return FakeGitHub(release={"tag_name": "v9.9.9"})
+
+        def apply(**kw):
+            raise UpdateError("verification failed: digest mismatch")
+
+        status = run_update_tick(
+            settings=upd, state_path=state, installed_version="v0.1.0",
+            client=client("org/repo"), repo_slug="org/repo", repo_path=tmp,
+            apply=apply, health=lambda: True, restart=lambda: None)
+        self.assertEqual(status, "rolled-back")
 
 
 if __name__ == "__main__":

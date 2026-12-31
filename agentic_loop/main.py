@@ -19,6 +19,42 @@ from .secrets import RedactingLogFilter, secret_env_values
 from .state import State
 from .targeting import TargetError, parse_issue_arg, parse_repo_arg
 from .workflow import Workflow
+from .daemon_tick import run_update_tick
+from .update import load_update_settings
+
+
+def _apply_update_hook(settings, log):
+    """Build the apply callback used by the daemon tick (deployment replaces
+    _default_install/_health_hook/_restart_hook with supervisor integration)."""
+    def _apply(update, repo, backup, health_fn, restart_fn, **kw):
+        from .update import apply_update
+        apply_update(repo=repo, backup=backup, update=update,
+                     install_fn=_default_install(settings, log),
+                     health_fn=health_fn, restart_fn=restart_fn, **kw)
+    return _apply
+
+
+def _default_install(settings, log):
+    def _install(update, staging, observed_digest=None, observed_commit=None):
+        from .update import verify_observed
+        verify_observed(update, observed_digest, observed_commit)
+        staging.mkdir(parents=True, exist_ok=True)
+        # Deployment replaces this with the real artifact/ref install.
+        (staging / ".update-stub").write_text(
+            f"channel={update.channel} source={update.source} "
+            f"version={update.version}\n")
+    return _install
+
+
+def _health_hook(settings, log):
+    """Deployment replaces this with the real supervisor health probe."""
+    return True
+
+
+def _restart_hook(settings, log):
+    """Deployment replaces this with the supervisor restart command."""
+    log("restart hook invoked (deployment supervisor override required)")
+    return None
 from .tui import resolve_pending_target, tui_paths, write_snapshot as write_tui_snapshot
 
 log = logging.getLogger("agentic-loop")
@@ -319,6 +355,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.daemon and not args.dry_run:
         log.info("agentic-loop daemon started (org=%s home=%s providers=%d merge_mode=%s)",
                  settings.org, settings.home, len(providers), settings.merge_mode)
+        # Issue #78.3/#85: periodic safe-point update tick.
+        update_settings = settings.updates
+        update_state_path = settings.update_state_path or (
+            settings.repo_root / "runtime" / "update_state.json")
+        update_enabled = bool(update_settings.enabled)
+        update_interval = int(update_settings.check_interval_seconds)
+        last_update_check = 0.0
         try:
             while True:
                 try:
@@ -330,6 +373,35 @@ def main(argv: list[str] | None = None) -> int:
                     log.exception("cycle crashed — continuing after poll sleep")
                     time.sleep(settings.poll_seconds)
                     continue
+                if update_enabled:
+                    now = time.time()
+                    if now - last_update_check >= update_interval:
+                        last_update_check = now
+                        try:
+                            from .daemon_tick import run_update_tick
+                            from .update import load_update_settings
+                            # Re-read persisted settings so TUI/CLI changes apply.
+                            persisted = load_update_settings(update_state_path)
+                            if persisted is not None:
+                                update_settings = persisted
+                                update_interval = int(
+                                    update_settings.check_interval_seconds)
+                            status = run_update_tick(
+                                settings=update_settings,
+                                state_path=settings.state_path,
+                                installed_version=__version__,
+                                client=gh,
+                                repo_slug=settings.org,
+                                repo_path=settings.repo_root,
+                                apply=_apply_update_hook(settings, log),
+                                health=lambda: _health_hook(settings, log),
+                                restart=lambda: _restart_hook(settings, log),
+                                log=log,
+                            )
+                            if status != "up-to-date":
+                                log.info(f"update tick: {status}")
+                        except Exception:
+                            log.exception("update tick failed")
                 if result["exhausted"]:
                     wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
                     log.warning("all providers exhausted — earliest provider retryable "
