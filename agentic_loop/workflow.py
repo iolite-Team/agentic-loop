@@ -618,6 +618,28 @@ class Workflow:
         pr["draft"] = draft
         return True
 
+    def _automerge_allowed(self, repo: str, issue: dict, pr: dict) -> bool:
+        """True when admin-bypass auto-merge is allowed for this PR.
+
+        Simple safety guard: allow when the issue/PR is explicitly labeled
+        `automerge`, or when the issue is not marked high/critical priority.
+        High/critical issues always require human approval.
+        """
+        def _names(items):
+            out = set()
+            for l in (items or []):
+                if isinstance(l, dict):
+                    out.add(str(l.get("name", "")).lower())
+                else:
+                    out.add(str(l).lower())
+            return out
+        labels = _names(issue.get("labels"))
+        pr_labels = _names(pr.get("labels"))
+        if "automerge" in labels or "automerge" in pr_labels:
+            return True
+        serious = {"priority: high", "priority: critical"}
+        return not (labels & serious)
+
     def _comment_lifecycle_block(self, repo: str, number: int, key: str, stage: str,
                                  error: "Exception | str", *, branch: str | None = None,
                                  pr_number: int | None = None) -> str:
@@ -2306,10 +2328,10 @@ class Workflow:
             self.gh.add_labels(repo, n, [self.s.label_needs_info])
             self.gh.remove_label(repo, n, self.s.label_working)
             return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})", "worked"
-        if self.s.merge_mode == "admin-bypass":
+        if self.s.merge_mode == "admin-bypass" and self._automerge_allowed(repo, issue, pr):
             try:
                 self.gh.merge_pr(repo, pr["number"], cwd=cwd, admin=True)
-                self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr_url}")
+                self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed, non-serious): {pr_url}")
                 self.state.record_issue(key, pr_opened=False, merged_pr=pr["number"],
                                         merge_failed=False, merge_error="")
                 return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)", "worked"
@@ -2324,10 +2346,16 @@ class Workflow:
                     pass
                 return (f"{key}: PR #{pr['number']} open, merge failed — "
                         "actionable comment + state recorded", "worked")
-        # approved mode: a later cycle merges once a reviewer approves
-        self.gh.comment_pr(repo, pr["number"],
-            f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
-            f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
+        # approved mode (or admin-bypass but serious/not labeled): wait for approval
+        if self.s.merge_mode == "admin-bypass":
+            self.gh.comment_pr(repo, pr["number"],
+                f"🤖 Admin-bypass mode is set, but this PR is not marked safe to auto-merge "
+                f"(needs `automerge` label or a non-high/critical issue). "
+                f"@{self.s.org}/maintainers review requested (≥1 approval required).")
+        else:
+            self.gh.comment_pr(repo, pr["number"],
+                f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
+                f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
         return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)", "worked"
 
     def draft_issue(self, rough_text: str, repo_name: str) -> tuple[str, str] | None:
@@ -2550,6 +2578,17 @@ class Workflow:
         key = f"{repo}#{n}"
         tracked = self.state.data.get("prs", {}).get(key, {})
         issue_number = tracked.get("issue_number", pr["number"])
+        issue: dict = {"number": issue_number, "labels": []}
+        try:
+            raw = self.gh._api_json("GET", f"repos/{repo}/issues/{issue_number}")
+            if isinstance(raw, dict):
+                issue = {
+                    "number": raw.get("number", issue_number),
+                    "labels": [l.get("name", "") for l in (raw.get("labels") or []) if isinstance(l, dict)],
+                    "title": raw.get("title", ""),
+                }
+        except Exception:
+            pass
         # Conflicted PRs get their branch updated first (#75): feedback/merge
         # paths assume a mergeable branch.
         detail = self._pr_detail(repo, n, pr)
@@ -2587,10 +2626,11 @@ class Workflow:
         changes_requested = any(s == "CHANGES_REQUESTED" for s in latest_review.values())
         approved = (not changes_requested
                     and any(s == "APPROVED" for s in latest_review.values()))
-        # Solo mode: no approval needed — merge any non-draft PR of ours once
-        # its tests are green (the ruleset admin bypass covers the gate).
+        # Admin-bypass mode: merge non-draft PRs of ours once tests are green,
+        # but only for "not serious" work (automerge label or non-high/critical).
         bypass_merge = (self.s.merge_mode == "admin-bypass"
-                        and not pr.get("draft") and pr["author"] == me)
+                        and not pr.get("draft") and pr["author"] == me
+                        and self._automerge_allowed(repo, issue, pr))
         if dry:
             if feedback:
                 return f"[dry-run] {key}: would address {len(feedback)} new feedback item(s)"
