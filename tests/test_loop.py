@@ -3398,6 +3398,7 @@ class TestSecretRedaction(unittest.TestCase):
             kinds = [f.kind for f in wf._path_secret_findings(repo, ["gone.pem"])]
             self.assertEqual(kinds, ["key-file"])
 
+
 class TestAllowIssueSkip(unittest.TestCase):
     """Default (LOOP_ALLOW_ISSUE_SKIP=false) never skips bookkeeping reasons."""
 

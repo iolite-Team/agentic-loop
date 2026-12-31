@@ -644,6 +644,23 @@ Commands:
 Missing, stale, or unreadable status is reported explicitly; the CLI
 never writes state.
 
+## Terminal UI (agentic-loop-tui)
+
+The loop exposes a redacted, machine-readable TUI contract in
+`runtime/tui_status.json` and `runtime/tui_control.json`
+(`python3 loop.py --tui-snapshot` writes them; they are refreshed after
+every cycle). The standalone TUI lives in its own repository
+(`iolite-Team/agentic-loop-tui`, content kept in `tui/` here for
+review). It reads those files, never imports loop code, and can edit
+only validated control values: work mode (`auto` | `targeted`), the
+repo/issue target (checked against the org repo list), the goal and
+work specification (size-bounded, secret-free). Invalid edits are
+rejected and never written. Status includes cycle mode/start/end,
+org/repo/issue context, selected provider plus provider health and
+cooldowns, test result, mutation state, exhausted/blocked/idle
+state, and redacted recent actions. See `tui/README.md` for the
+startup command, keyboard controls, and file contract.
+
 ## Agent registry (`agents.ini`)
 
 `agents.ini` is the canonical registry of which agent handles each
@@ -681,9 +698,11 @@ agentic_loop/
   cli.py                 aloop CLI entry (info/version)
   registry.py            agents.ini registry loading + validation
   main.py                --doctor/--once/--daemon/--dry-run
-install.sh               one-script deploy (deps, clone, env, schedule, doctor, aloop)
+  tui.py                 redacted TUI status/control contract (issue #38)
+install.sh               one-script deploy (deps, clone, env, schedule, doctor, aloop, TUI repo)
 deploy/                  systemd + cron templates
 tests/test_loop.py       offline tests (fakes + temp git repos, no keys spent)
+tui/                     standalone TUI project (agentic-loop-tui content)
 .env.example             provider keys + every LOOP_* setting
 activities.ini           per-activity provider routing (fallback order)
 agents.ini               canonical agent responsibility/action/permission registry
