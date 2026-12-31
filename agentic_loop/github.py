@@ -312,6 +312,23 @@ class GitHub:
             args.append("--admin")
         _run(args, cwd=cwd)
 
+    def set_user_status(self, status: str, message: str | None = None,
+                        expiration: int | None = None) -> None:
+        """Set the authenticated user's GitHub profile status.
+
+        Uses the authenticated `gh` session (existing least-privilege auth);
+        no new credential is requested. Raises GhError if the account cannot
+        set statuses (e.g. missing permission / API unsupported) so callers
+        can report the limitation and leave status unchanged.
+        """
+        payload: dict = {"status": status}
+        if message is not None:
+            payload["message"] = message[:100]
+        if expiration is not None:
+            payload["expiration"] = expiration
+        # GitHub user statuses endpoint (GraphQL-ish REST via gh api).
+        self._api_json("POST", "user/status", payload)
+
     def clone_repo(self, name: str, dest: Path) -> None:
         _run(["gh", "repo", "clone", f"{self.org}/{name}", str(dest)],
              cwd=dest.parent)

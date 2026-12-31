@@ -265,6 +265,8 @@ class Settings:
     # Issue #78: safe self-update settings.
     updates: "UpdateSettings" = field(default_factory=UpdateSettings)
     update_state_path: Path | None = None
+    # Issue #71: publish the bot's GitHub profile status from loop state.
+    publish_github_status: bool = True
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))

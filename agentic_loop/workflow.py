@@ -448,6 +448,7 @@ class Workflow:
         # Issue #68: per-agent worktree allocation registry.
         self._alloc_registry = AllocationRegistry()
         self._alloc_path: Path | None = getattr(self.s, "worktree_allocations", None)
+        self._status_publisher_fn = self._status_publisher()
         self._worktree_enabled = bool(getattr(self.s, "worktree_allocation", True))
         if self._worktree_enabled and self._alloc_path is not None:
             try:
@@ -780,6 +781,46 @@ class Workflow:
         except Exception as e:
             self.log(f"status recording failed (continuing): {e}")
 
+    # -- GitHub profile status publishing (issue #71) ---------------------------
+    def _status_publisher(self):
+        """Return a callable that publishes the bot profile status from
+        authoritative state, or None when disabled/unavailable.
+
+        Reuses the existing gh auth (no new tokens). Failures never raise;
+        they are logged and reported without claiming success.
+        """
+        if not getattr(self.s, "publish_github_status", True):
+            return None
+        gh = self.gh
+
+        def _publish(data: dict | None = None) -> None:
+            try:
+                from .status_publish import (StatusInput, publish_status,
+                                            status_from_state)
+                src = data if data is not None else self.state.data
+                inp = status_from_state(src)
+                result = publish_status(
+                    inp=inp,
+                    set_status=lambda status, message, expiration: gh.set_user_status(
+                        status, message, expiration),
+                    secrets=secret_env_values(self.s.env),
+                    log=lambda *a: self.log(*a),
+                )
+                if not result.ok:
+                    self.log(f"profile status not updated: {result.error}")
+            except Exception as e:  # never interrupt work for status
+                self.log(f"profile status publish error (continuing): {e}")
+
+        return _publish
+
+    def _publish_status(self) -> None:
+        pub = getattr(self, "_status_publisher_fn", None)
+        if pub is not None:
+            try:
+                pub()
+            except Exception:
+                pass
+
     # -- agent execution -----------------------------------------------------------
     def _run_agent(self, prompt: str, cwd: Path, activity: str = "coding"):
         if self.agent_runner is not None:
@@ -992,6 +1033,7 @@ class Workflow:
         if manual_target:
             actions.append(f"target: {selection.describe()}")
         self._status_cycle_started(dry_run)
+        self._publish_status()
         pr_actioned = False
         repository = None
         try:
@@ -1190,6 +1232,7 @@ class Workflow:
         elapsed = time.perf_counter() - start
         self._cycle_info = None
         self._status_cycle_finished(actions, dry_run, exhausted=info["exhausted"])
+        self._publish_status()
         if info["error"]:
             status = "error"
         elif info["exhausted"]:
@@ -2070,6 +2113,7 @@ class Workflow:
                     f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}",
                     "skipped")
         self._status_update(current_work=key)
+        self._publish_status()
         # FIRST THING: assign ourselves, then immediately post the static
         # on-it comment from messages.ini (default "On it!") — before
         # milestone, labels, or any model call, so the author sees the
@@ -2621,6 +2665,7 @@ class Workflow:
                 return f"[dry-run] {key}: admin-bypass — would re-run tests and merge (no approval)"
             return None
         self._status_update(current_work=key)
+        self._publish_status()
         if feedback:
             has_changes = any(r["state"] == "CHANGES_REQUESTED" for r in reviews)
             kind = classify_feedback(feedback, has_changes)
