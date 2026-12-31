@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import ACTIVITY_NAMES, Settings
 from .github import GitHub
+from .platform import current_platform, is_windows, scheduler_tools
 from .providers import _SPECS, build_providers, providers_for_activity
 from .state import State
 from .workflow import Workflow
@@ -34,6 +35,7 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
         checks.append((name, bool(ok), detail, critical))
 
     check("python >= 3.9", sys.version_info >= (3, 9), f"{sys.version_info.major}.{sys.version_info.minor}")
+    check("platform", True, f"{current_platform()} ({sys.platform})")
     check("git", shutil.which("git"), shutil.which("git") or "missing")
     user = ""
     try:
@@ -60,14 +62,18 @@ def doctor(settings: Settings, env: dict, gh: GitHub, providers) -> int:
           f"present: {', '.join(present) or 'none'}" + (f" | missing: {', '.join(missing)}" if missing else ""))
     env_path = settings.repo_root / ".env"
     if env_path.exists():
-        mode = env_path.stat().st_mode & 0o777
-        check(".env permissions", mode == 0o600, f"{oct(mode)} (want 0o600)", critical=False)
+        if is_windows():
+            check(".env exists", True, "Windows ACLs protect .env (no 0o600 equivalent)", critical=False)
+        else:
+            mode = env_path.stat().st_mode & 0o777
+            check(".env permissions", mode == 0o600, f"{oct(mode)} (want 0o600)", critical=False)
     else:
         check(".env exists", False, "cp .env.example .env and fill values")
     check("LOOP_HOME", settings.home.exists(), str(settings.home)
           + (f" ({len([p for p in settings.home.iterdir() if p.is_dir()])} repo dirs)" if settings.home.exists() else " — install.sh clones repos here"))
-    tools = [t for t in ("flock", "crontab", "systemctl") if shutil.which(t)]
-    check("scheduler tools", len(tools) > 0, ", ".join(tools) or "none of flock/crontab/systemctl found", critical=False)
+    tools = [t for t in scheduler_tools() if shutil.which(t)]
+    check("scheduler tools", len(tools) > 0,
+          ", ".join(tools) or f"none of {', '.join(scheduler_tools())} found", critical=False)
     # Per-activity routing (activities.ini / LOOP_ACTIVITY_* overrides)
     for act in ACTIVITY_NAMES:
         routed = providers_for_activity(act, providers, settings.activity_routes)

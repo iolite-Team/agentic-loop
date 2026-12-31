@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>team.iolite.agentic-loop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>__REPO_DIR__/loop.py</string>
+        <string>--once</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__REPO_DIR__</string>
+    <!-- Run one cycle every __INTERVAL_SECONDS__ seconds (launchd uses seconds). -->
+    <key>StartInterval</key>
+    <integer>__INTERVAL_SECONDS__</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__REPO_DIR__/runtime/logs/launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__REPO_DIR__/runtime/logs/launchd.log</string>
+</dict>
+</plist>
