@@ -315,8 +315,21 @@ def collect_status(settings, cycle_mode: str | None = None) -> dict:
         if "test_command" in last_cycle:
             test["command"] = last_cycle["test_command"]
 
+    agents = None
+    alloc_path = getattr(settings, "worktree_allocations", None) or (
+        Path(settings.repo_root) / "runtime" / "worktree_allocations.json")
+    if getattr(settings, "worktree_allocation", True) and alloc_path.exists():
+        try:
+            from .worktree_alloc import AllocationRegistry
+            agents = [a.to_dict() for a in
+                      AllocationRegistry.load(alloc_path).allocations.values()
+                      if a.state == "active"]
+        except Exception:
+            agents = None
+
     return {
         "version": __version__,
+        "agents": agents,
         "loop": {
             "state": loop_state,
             "phase": loop["phase"],

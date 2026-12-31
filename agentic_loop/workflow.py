@@ -40,6 +40,9 @@ from .secrets import (
 )
 from .state import State
 from .targeting import Selection, TargetError, build_selection
+from .worktree_alloc import (
+    AllocationRegistry, WorktreeAllocError,
+)
 
 BRANCH_TYPES = ("feat", "fix", "docs", "chore", "agent", "refactor")
 # Queued next-work items are retried until they produce output (a PR),
@@ -442,6 +445,62 @@ class Workflow:
         self.test_runner = test_runner    # callable(cmd, cwd) -> (ok, output)
         self.log = log
         self._cycle_info: dict | None = None
+        # Issue #68: per-agent worktree allocation registry.
+        self._alloc_registry = AllocationRegistry()
+        self._alloc_path: Path | None = getattr(self.s, "worktree_allocations", None)
+        self._worktree_enabled = bool(getattr(self.s, "worktree_allocation", True))
+        if self._worktree_enabled and self._alloc_path is not None:
+            try:
+                self._alloc_registry = AllocationRegistry.load(self._alloc_path)
+            except OSError:
+                self._alloc_registry = AllocationRegistry()
+
+    # --- per-agent worktree allocation (issue #68) ---------------------------
+    def _allocate_worktree(self, repo_name: str, agent_id: str, task_key: str,
+                           base_ref: str) -> Path | None:
+        """Create an isolated worktree for this agent/task.
+
+        Returns the worktree path, or None when allocation is disabled or no
+        registry path is configured (the loop then uses the shared checkout).
+        Raises WorkflowError on a real collision (duplicate active task).
+        """
+        if not self._worktree_enabled or self._alloc_path is None:
+            return None
+        repo_path = Path(self.s.home) / repo_name
+        if not repo_path.is_dir():
+            return None
+        try:
+            alloc = self._alloc_registry.allocate(
+                repo_path, agent_id, task_key, base_ref=base_ref)
+        except WorktreeAllocError as e:
+            raise WorkflowError(str(e)) from e
+        path = Path(alloc.worktree_path)
+        try:
+            self._alloc_registry.save(self._alloc_path)
+        except OSError:
+            pass
+        self.log(f"allocated worktree {path} on branch {alloc.branch} "
+                 f"for agent {agent_id!r} task {task_key!r}")
+        self._last_alloc = alloc
+        return path
+
+    def _release_worktree(self, alloc) -> None:
+        """Release a worktree allocation; never another agent's workspace."""
+        if not hasattr(alloc, "repo"):
+            alloc = getattr(self, "_last_alloc", None)
+        if alloc is None:
+            return
+        try:
+            released = self._alloc_registry.release(alloc, force=False)
+        except WorktreeAllocError as e:
+            self.log(f"worktree release refused: {e}")
+            return
+        try:
+            self._alloc_registry.save(self._alloc_path)
+        except OSError:
+            pass
+        self.log(f"released worktree {released.worktree_path} "
+                 f"(branch {released.branch})")
 
     # -- git helpers -----------------------------------------------------------
     def _git(self, cwd: Path, *args: str, check: bool = True) -> str:
@@ -2070,11 +2129,23 @@ class Workflow:
         except Exception:
             pass
         # (on-it comment was already posted right after assignment above)
-        self._checkout_branch(cwd, branch, base)
-        test_cmd = discover_test_command(cwd)
+        # Issue #68: run in an isolated worktree when an allocation registry
+        # is configured; otherwise reuse the shared checkout.
+        worktree = None
+        agent_cwd = cwd
+        if self._worktree_enabled and self._alloc_path is not None:
+            agent_id = getattr(self, "_current_agent_id", None) or me
+            task_key = f"{repo}#{n}"
+            try:
+                worktree = self._allocate_worktree(repo_name, agent_id, task_key, base)
+            except WorkflowError as e:
+                return f"{key}: {e}", "failed"
+            agent_cwd = worktree if worktree is not None else cwd
+        self._checkout_branch(agent_cwd, branch, base)
+        test_cmd = discover_test_command(agent_cwd)
         prompt = prompts.build_coding_prompt(repo, issue, branch, base,
                                              test_command_str(test_cmd), picked["title"])
-        outcome = self._agent_and_test(cwd, prompt,
+        outcome = self._agent_and_test(agent_cwd, prompt,
                                        {"repo": repo, "issue": issue, "branch": branch},
                                        activity="coding")
         if self._cycle_info is not None:
@@ -2108,7 +2179,7 @@ class Workflow:
                 "your final summary. Write code first, run the tests, "
                 "iterate until green.")
             outcome = self._agent_and_test(
-                cwd, force_prompt,
+                agent_cwd, force_prompt,
                 {"repo": repo, "issue": issue, "branch": branch},
                 activity="coding")
             if not outcome["agent_ok"]:
