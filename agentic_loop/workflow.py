@@ -499,7 +499,8 @@ class Workflow:
             except Exception:
                 me = "loop-bot"
         names = [only_repo] if only_repo else self.gh.org_repos()
-        actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)
+        actions += sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log,
+                              only_repo=only_repo)
         pr_actioned = False
         try:
             for name in names:

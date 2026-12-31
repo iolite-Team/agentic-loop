@@ -236,10 +236,17 @@ class GitHub:
              cwd=dest.parent)
 
 
-def sync_repos(home: Path, org: str, client: GitHub, dry_run: bool, log) -> list[str]:
-    """Clone missing org repos into home; fast-forward pull clean ones."""
+def sync_repos(home: Path, org: str, client: GitHub, dry_run: bool, log,
+               only_repo: str | None = None) -> list[str]:
+    """Clone missing org repos into home; fast-forward pull clean ones.
+
+    When ``only_repo`` is set (``--repo``), sync just that repository so a
+    single-repo manual run never fetches or pulls unrelated org checkouts.
+    Without it, every org repo is synced as before.
+    """
     actions: list[str] = []
-    for name in client.org_repos():
+    names = [only_repo] if only_repo else client.org_repos()
+    for name in names:
         path = home / name
         label = f"{org}/{name}"
         if dry_run:

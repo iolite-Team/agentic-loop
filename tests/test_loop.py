@@ -1339,5 +1339,51 @@ class TestSmartCooldowns(unittest.TestCase):
         self.assertEqual(earliest_provider_wake(Empty(), 900), 900)
 
 
+class TestRepoScopedSync(unittest.TestCase):
+    """--repo must scope sync (and every cycle mutation) to one repository."""
+
+    def _setup(self, create_checkout=True):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = Path(tmp) / "org"
+        home.mkdir(parents=True)
+        repo_path = None
+        if create_checkout:
+            repo_path = make_temp_repo(home)  # home/testrepo, no origin remote
+        gh = FakeGitHub()
+        gh.repos = ["testrepo", "other-repo"]
+        settings = Settings(repo_root=Path(tmp), env={}, home=home,
+                            operator="loop-bot", housekeeping=False, backlog=False)
+        state = State(Path(tmp) / "state.json")
+        wf = Workflow(settings, gh, [], state, log=lambda *a: None)
+        return wf, gh, repo_path, home
+
+    def test_dry_run_syncs_only_named_repo(self):
+        wf, gh, _repo_path, _home = self._setup()
+        result = wf.run_cycle(only_repo="testrepo", dry_run=True)
+        syncs = [a for a in result["actions"] if a.startswith("sync ")]
+        self.assertEqual(syncs, ["sync iolite-Team/testrepo (pull) [dry-run]"])
+        self.assertFalse(any("other-repo" in a for a in result["actions"]),
+                         f"unrelated repo must not be synced: {result['actions']}")
+
+    def test_dry_run_without_repo_syncs_every_org_repo(self):
+        wf, gh, _repo_path, _home = self._setup()
+        result = wf.run_cycle(dry_run=True)
+        syncs = [a for a in result["actions"] if a.startswith("sync ")]
+        self.assertEqual(
+            syncs,
+            ["sync iolite-Team/testrepo (pull) [dry-run]",
+             "sync iolite-Team/other-repo (clone) [dry-run]"],
+            f"org-wide sync must be unchanged without --repo: {result['actions']}")
+
+    def test_real_run_clones_only_named_repo(self):
+        wf, gh, _repo_path, home = self._setup(create_checkout=False)
+        wf.run_cycle(only_repo="testrepo", dry_run=False)
+        self.assertTrue((home / "testrepo").exists(),
+                        "named repo should be cloned")
+        self.assertFalse((home / "other-repo").exists(),
+                         "unrelated org repo must not be cloned or updated")
+
+
 if __name__ == "__main__":
     unittest.main()
