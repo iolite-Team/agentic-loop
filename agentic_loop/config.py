@@ -251,12 +251,18 @@ class Settings:
 
     @classmethod
     def from_env(cls, repo_root: Path, env: dict[str, str] | None = None) -> "Settings":
-        env = dict(env if env is not None else load_env(repo_root / ".env"))
-        # Process environment wins over file values for the same key.
-        merged = dict(env)
-        for k, v in os.environ.items():
-            if k.startswith(("LOOP_",)) or k in env:
-                merged[k] = v
+        if env is None:
+            # Production path: values come from the repo's .env file, and the
+            # real process environment wins over file values for the same key.
+            merged = load_env(repo_root / ".env")
+            for k, v in os.environ.items():
+                if k.startswith(("LOOP_",)) or k in merged:
+                    merged[k] = v
+        else:
+            # An explicit mapping is the complete environment (unit tests and
+            # embedded callers); ambient LOOP_* variables must not leak in and
+            # override the injected values, keeping callers hermetic.
+            merged = dict(env)
         home_raw = merged.get("LOOP_HOME", "").strip()
         home = Path(home_raw).expanduser() if home_raw else repo_root.resolve().parent
         order_raw = merged.get("LOOP_PROVIDER_ORDER", "").strip()
