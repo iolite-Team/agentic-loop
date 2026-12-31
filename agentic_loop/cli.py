@@ -140,10 +140,18 @@ def main(argv: list[str] | None = None, repo_root=None, env=None) -> int:
                 return 0
             # Apply (only when invoked explicitly as `update`).
             backup = state_path.parent / "update_backup"
-            def _install(u, staging):
-                # Stub: real deployment replaces this with the artifact/ref
-                # install for the channel; identity is verified by the
-                # caller (release digest / commit SHA).
+            observed_digest = None
+            observed_commit = None
+            if info.channel == "stable":
+                # The client that produced the release also carries its
+                # digest; surface it here for verification.
+                observed_digest = getattr(gh, "_last_release_digest", None)
+            else:
+                observed_commit = info.commit
+            def _install(u, staging, observed_digest=None, observed_commit=None):
+                from .update import verify_observed
+                verify_observed(u, observed_digest, observed_commit)
+                # Real deployment installs the verified artifact/ref here.
                 staging.mkdir(parents=True, exist_ok=True)
                 (staging / ".update-stub").write_text(
                     f"channel={u.channel} source={u.source} version={u.version}\n")
@@ -154,7 +162,9 @@ def main(argv: list[str] | None = None, repo_root=None, env=None) -> int:
             try:
                 apply_update(repo=settings.repo_root, backup=backup,
                              update=info, install_fn=_install,
-                             health_fn=_health, restart_fn=_restart)
+                             health_fn=_health, restart_fn=_restart,
+                             observed_digest=observed_digest,
+                             observed_commit=observed_commit)
             except UpdateError as e:
                 print(f"update failed (rolled back): {e}", file=sys.stderr)
                 return 1
