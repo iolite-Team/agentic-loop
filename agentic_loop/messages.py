@@ -13,6 +13,7 @@ from pathlib import Path
 DEFAULT_MESSAGES_TEXT = """\
 ; Static comment templates for the agentic loop (not model-generated).
 ; Placeholders: {issue} {title} {branch} {milestone} {author} {repo}
+; Handoff placeholders: {id} {target} {what} {source} {requester} {reply} {timeout}
 [kickoff]
 on_it = On it!
 
@@ -26,6 +27,13 @@ deferred = ⏸ Deferred until {until} (requested by {author}). I'll pick this up
 undefer = ▶ Undeferred by {author} — this issue is eligible again.
 auto_deferred = ⏸ Auto-deferred after {attempts} failed attempts until {until} — I'll retry then. Free-tier rate limits are the usual culprit.
 agent_deferred = ⏸ Deferred by the agent until {until}: {reason}
+
+[handoff]
+queued = 🤖 Handoff queued: asked {target} — {what} (from {source}) — status: queued, awaiting response.
+delivered = 🤖 Handoff {id}: {requester} asks {target} — {what}. Status: delivered on {target}; awaiting your reply. Reply with `/handoff-reply {id} <text>`.
+done = 🤖 Handoff {id} is done — reply from {target}: {reply}
+cancelled = 🤖 Handoff {id} cancelled: {reason}
+timed_out = 🤖 Handoff {id} to {target} on {source} timed out after {timeout}s with no response — still tracked, not lost. Reply with `/handoff-reply {id} <text>` or cancel with `/handoff-cancel {id}`.
 """
 
 
