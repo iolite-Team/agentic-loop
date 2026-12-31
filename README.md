@@ -137,6 +137,11 @@ Logs/state live in `runtime/` (gitignored): `runtime/logs/agentic-loop.log`,
    then oldest. Skips `agent:needs-info`, other people's in-progress
    (`agent:working`) or human-assigned issues — **unless untouched for
    `LOOP_STALE_ASSIGNEE_DAYS` (default 7)**, then the loop may take over.
+   The ranking can be tuned without touching the base safety rules via
+   `LOOP_LABEL_PREFERRED` (ordered labels whose issues sort ahead) and
+   `LOOP_LABEL_LEAST_PREFERRED` (labels that make an issue ineligible); the
+   critical/high/medium/low priority order is preserved unless a preferred
+   label overrides it.
    **If the picked issue can't be done right now** (agent failure, no
    changes, deferred), the loop records why and **moves on to the next
    issue in the same cycle** — up to `LOOP_MAX_ATTEMPTS_PER_CYCLE` (5)
@@ -344,6 +349,8 @@ Loop: `LOOP_MAX_ISSUES_PER_CYCLE=1`, `LOOP_MAX_REPAIR_ATTEMPTS=2`,
 `LOOP_PROVIDER_COOLDOWN_SECONDS=3600`, `LOOP_REQUIRE_TESTS=true`,
 `LOOP_MIN_ISSUE_SCORE=4`, `LOOP_PROVIDER_ORDER=…`,
 `LOOP_MERGE_MODE=approved`, `LOOP_CRON_INTERVAL_MINUTES=15`.
+Issue routing: `LOOP_LABEL_PREFERRED` and `LOOP_LABEL_LEAST_PREFERRED`
+(comma-separated labels; see `.env.example`).
 Full annotated list: [`.env.example`](.env.example).
 
 ## Scheduling & running persistently
