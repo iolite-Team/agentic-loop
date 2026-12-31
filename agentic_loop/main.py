@@ -225,6 +225,12 @@ def main(argv: list[str] | None = None) -> int:
                     # Fixed CLI target is invalid/out-of-org; sleeping won't fix it.
                     log.error("invalid target — exiting: %s", e)
                     return 2
+                except Exception:
+                    # A crashed cycle must never kill the daemon: log, wait
+                    # one poll interval, and keep cycling.
+                    log.exception("cycle crashed — continuing after poll sleep")
+                    time.sleep(settings.poll_seconds)
+                    continue
                 for a in result["actions"]:
                     log.info("cycle: %s", a)
                 if result["exhausted"]:

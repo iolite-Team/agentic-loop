@@ -670,7 +670,14 @@ class Workflow:
                         continue
                     if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
                         continue
-                    act = self._handle_pr(full, name, pr, me, dry_run)
+                    try:
+                        act = self._handle_pr(full, name, pr, me, dry_run)
+                    except AllProvidersExhausted:
+                        raise
+                    except Exception as e:
+                        # One bad PR (e.g. merge conflict) must never kill
+                        # the cycle — issues still need picking/working.
+                        act = f"{full}#{pr['number']}: PR handling failed: {e}"
                     if act:
                         actions.append(act)
                         pr_actioned = True
@@ -717,7 +724,12 @@ class Workflow:
                 key = f"{full}#{issue['number']}"
                 attempted.add(key)
                 attempts += 1
-                act, kind = self._process_issue(full, name, issue, me, dry_run)
+                try:
+                    act, kind = self._process_issue(full, name, issue, me, dry_run)
+                except AllProvidersExhausted:
+                    raise
+                except Exception as e:
+                    act, kind = f"{key}: processing failed: {e}", "failed"
                 if act:
                     actions.append(act)
                 if kind == "failed" and not dry_run:
@@ -1050,7 +1062,8 @@ class Workflow:
             labels = {str(l).lower() for l in issue.get("labels", [])}
             # Excluded ("least-preferred") labels make the issue ineligible for
             # normal selection — it is never forced just because it ranks high.
-            if labels & excluded:
+            # Skippable only when LOOP_ALLOW_ISSUE_SKIP is true.
+            if labels & excluded and self.s.allow_issue_skip:
                 continue
             if self.s.label_needs_info in labels:
                 # Unblock when the author answered our detail request.
@@ -1074,9 +1087,10 @@ class Workflow:
             if assignees and not mine and not stale:
                 continue  # assigned to a human/other (not stale)
             rec = self.state.data.get("issues", {}).get(f"{repo}#{issue['number']}", {})
-            if skip_keys and f"{repo}#{issue['number']}" in skip_keys:
+            if (skip_keys and f"{repo}#{issue['number']}" in skip_keys
+                    and self.s.allow_issue_skip):
                 continue  # already attempted this cycle — don't retry it now
-            if rec.get("pr_opened"):
+            if rec.get("pr_opened") and self.s.allow_issue_skip:
                 continue  # handled by PR-feedback path
             failed_until = rec.get("failed_until", "")
             if failed_until:
@@ -1084,7 +1098,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: failed recently, "
                                  f"retry after {failed_until}")
                         continue
@@ -1095,7 +1109,7 @@ class Workflow:
                 if dt is not None:
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > now:
+                    if dt > now and self.s.allow_issue_skip:
                         self.log(f"skip {repo}#{issue['number']}: deferred until {deferred}")
                         continue
                     # Deferral expired — resume automatically.
@@ -1830,7 +1844,13 @@ class Workflow:
                 self.gh.comment_pr(repo, n,
                     f"🤖 {why.capitalize()}, but pre-merge test gate failed (`{test_command_str(cmd)}`):\n```\n{out[-1000:]}\n```\nNot merging.")
                 return f"{key}: {why} but tests failing — not merging"
-            self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
+            try:
+                self.gh.merge_pr(repo, n, cwd=cwd, admin=self.s.merge_mode == "admin-bypass")
+            except Exception as e:
+                # Conflicts / failing checks / branch protection: report and
+                # move on. Never let one unmergeable PR kill the cycle
+                # (this crash-looped the daemon on a conflicting PR).
+                return f"{key}: merge failed ({e}) — needs maintainer action"
             self.gh.comment_issue(repo, issue_number,
                                   f"🤖 PR #{n} {why} + tests passed — merged (squash).")
             self.state.record_issue(f"{repo}#{issue_number}", pr_opened=False, merged_pr=n)
