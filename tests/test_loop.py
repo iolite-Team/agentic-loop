@@ -304,7 +304,47 @@ class TestConfigAndProviders(unittest.TestCase):
             settings, env,
             which=lambda c: "/fake/opencode" if c == "opencode" else None,
             prober=lambda cli, path: "")
-        self.assertEqual([p.name for p in providers], ["opencode-groq"])
+        names = [p.name for p in providers]
+        self.assertIn("opencode-groq", names)
+        # Ollama needs no key, so it's built whenever opencode is installed.
+        self.assertIn("opencode-ollama", names)
+
+    def test_build_providers_ollama_no_key_needed(self):
+        # Ollama needs no API key: built whenever opencode is installed.
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        providers = build_providers(
+            settings, {},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertIn("opencode-ollama", by_name)
+        self.assertEqual(by_name["opencode-ollama"].model, "ollama/llama3.2")
+        self.assertEqual(by_name["opencode-ollama"].inject_values, {})
+        self.assertIsNone(by_name["opencode-ollama"].custom)
+
+    def test_build_providers_ollama_injects_ollama_host(self):
+        # OLLAMA_BASE_URL is injected as OLLAMA_HOST for the agent run.
+        settings = Settings(repo_root=Path("/tmp"), env={"OLLAMA_BASE_URL": "http://ollama.local:11434"})
+        providers = build_providers(
+            settings, {"OLLAMA_BASE_URL": "http://ollama.local:11434"},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertIn("opencode-ollama", by_name)
+        self.assertEqual(
+            by_name["opencode-ollama"].inject_values,
+            {"OLLAMA_HOST": "http://ollama.local:11434"})
+
+    def test_build_providers_ollama_model_override(self):
+        # LOOP_MODEL_OLLAMA overrides the default model.
+        settings = Settings.from_env(
+            Path("/tmp"), env={"LOOP_MODEL_OLLAMA": "ollama/qwen2.5:7b"})
+        providers = build_providers(
+            settings, {"LOOP_MODEL_OLLAMA": "ollama/qwen2.5:7b"},
+            which=lambda c: "/fake/opencode" if c == "opencode" else None,
+            prober=lambda cli, path: "")
+        by_name = {p.name: p for p in providers}
+        self.assertEqual(by_name["opencode-ollama"].model, "ollama/qwen2.5:7b")
 
     def test_classify_and_scrub(self):
         self.assertEqual(classify_failure("Error 429: rate limit exceeded"), "exhausted")
@@ -698,6 +738,19 @@ class TestActivityRouting(unittest.TestCase):
             s = Settings.from_env(root, env={"LOOP_ACTIVITY_CODING": "opencode-groq"})
             self.assertEqual(s.activity_routes["coding"], [("opencode-groq", "")])
             self.assertEqual(s.activity_routes["comment_reply"], [("opencode-groq", "")])
+
+    def test_default_routes_include_ollama_in_text_activities(self):
+        settings = Settings(repo_root=Path("/tmp"), env={})
+        self.assertEqual(
+            settings.activity_routes["comment_reply"][2][0], "opencode-ollama")
+        self.assertEqual(
+            settings.activity_routes["issue_triage"][2][0], "opencode-ollama")
+        self.assertEqual(
+            settings.activity_routes["issue_creation"][3][0], "opencode-ollama")
+        # Ollama is not in strong-model (coding/repair/pr_feedback) routes.
+        for act in ("coding", "repair", "pr_feedback"):
+            toks = [t for t, _m in settings.activity_routes[act]]
+            self.assertFalse(any("ollama" in t for t in toks), f"{act} must not include ollama: {toks}")
 
     def test_providers_for_activity_alias_and_model_override(self):
         def prov(name, model="m/default"):
