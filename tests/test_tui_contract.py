@@ -43,7 +43,8 @@ class ControlValidationTests(unittest.TestCase):
     def test_default_control(self):
         c = tui_mod.default_control()
         self.assertEqual(c["work_mode"], "auto")
-        self.assertEqual(sorted(c), ["goal", "issue", "read_only", "repo", "work_mode", "work_spec"])
+        self.assertEqual(sorted(c),
+                         ["goal", "issue", "read_only", "repo", "update", "work_mode", "work_spec"])
 
     def test_parse_control_valid(self):
         c = tui_mod.parse_control(payload_full(work_mode="targeted", repo="iolite", issue=38),
@@ -104,6 +105,52 @@ class ControlValidationTests(unittest.TestCase):
         bad2["read_only"] = {"edit_goal": "yes", "edit_work_spec": True, "change_target": True}
         with self.assertRaises(tui_mod.TuiControlError):
             tui_mod.parse_control(bad2, org_repos=["iolite"])
+
+
+class UpdateControlTests(unittest.TestCase):
+    """Issue #88 / #78.6: TUI can change channel/interval and persist them."""
+
+    def _base(self, **over):
+        from test_tui_contract import payload_full  # noqa: F401  (same module)
+        return payload_full(**over)
+
+    def test_parse_update_channel_interval(self):
+        c = tui_mod.parse_control(
+            self._base(update={"channel": "nightly", "interval": "6h"}))
+        self.assertEqual(c["update"]["channel"], "nightly")
+        self.assertEqual(c["update"]["check_interval_seconds"], 21600)
+
+    def test_parse_update_enabled_pin(self):
+        c = tui_mod.parse_control(
+            self._base(update={"enabled": False, "pin": "v1.2.3"}))
+        self.assertEqual(c["update"]["enabled"], False)
+        self.assertEqual(c["update"]["pinned_version"], "v1.2.3")
+
+    def test_parse_update_rejects_bad_channel(self):
+        with self.assertRaises(tui_mod.TuiControlError):
+            tui_mod.parse_control(self._base(update={"channel": "bogus"}))
+
+    def test_parse_update_rejects_too_frequent(self):
+        with self.assertRaises(tui_mod.TuiControlError):
+            tui_mod.parse_control(self._base(update={"interval": "10s"}))
+
+    def test_parse_update_rejects_unknown_key(self):
+        with self.assertRaises(tui_mod.TuiControlError):
+            tui_mod.parse_control(self._base(update={"bogus": 1}))
+
+    def test_save_control_roundtrips_update(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        c = tui_mod.parse_control(
+            self._base(update={"channel": "dev", "interval": "30m"}))
+        path = tmp / "control.json"
+        tui_mod.save_control(path, c)
+        loaded = tui_mod.load_control(path)
+        self.assertEqual(loaded["update"]["channel"], "dev")
+        self.assertEqual(loaded["update"]["interval"], "30m")
 
 
 class ControlFileTests(unittest.TestCase):
