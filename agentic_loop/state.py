@@ -53,6 +53,36 @@ class State:
         seen[key] = sorted(current)[-200:]  # keep state file bounded
         self.save()
 
+    # --- operator next-work queue -------------------------------------------
+    # Ordered "owner/repo#N" refs the operator asked the loop to work on
+    # before normal priority picking (loop.py --next-work). Consumed first
+    # by run_cycle; an item leaves the queue once processed (worked,
+    # failed, blocked, ineligible, or no longer open) — but stays queued
+    # when providers are exhausted so it is retried next cycle.
+    def next_work(self) -> list[str]:
+        q = self.data.get("next_work", [])
+        return [str(x) for x in q] if isinstance(q, list) else []
+
+    def set_next_work(self, refs: list[str]) -> list[str]:
+        self.data["next_work"] = list(dict.fromkeys(refs))
+        self.save()
+        return self.next_work()
+
+    def add_next_work(self, refs: list[str]) -> list[str]:
+        return self.set_next_work(self.next_work() + list(refs))
+
+    def pop_next_work(self) -> str | None:
+        q = self.next_work()
+        if not q:
+            return None
+        self.data["next_work"] = q[1:]
+        self.save()
+        return q[0]
+
+    def clear_next_work(self) -> None:
+        self.data["next_work"] = []
+        self.save()
+
     # --- generic per-issue records ---------------------------------------------
     def issue_record(self, key: str) -> dict:
         return self.data.setdefault("issues", {}).setdefault(key, {})

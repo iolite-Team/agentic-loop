@@ -14,7 +14,7 @@ from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
 from .providers import _SPECS, build_providers, providers_for_activity
 from .state import State
-from .targeting import TargetError, parse_repo_arg
+from .targeting import TargetError, parse_issue_arg, parse_repo_arg
 from .workflow import Workflow
 
 log = logging.getLogger("agentic-loop")
@@ -47,6 +47,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "issue URL (https://github.com/OWNER/REPO/issues/42), or "
                              "OWNER/REPO#42. Safeguards still apply; combine with --dry-run "
                              "to inspect eligibility")
+    parser.add_argument("--next-work", nargs="+", metavar="OWNER/REPO#N",
+                        help="queue issue(s) as the loop's next work, in order "
+                             "(consumed before normal priority picking; refs must "
+                             "name a repo, e.g. iolite-Team/agentic-loop#51)")
+    parser.add_argument("--next-work-list", action="store_true",
+                        help="print the queued next-work refs and exit")
+    parser.add_argument("--next-work-clear", action="store_true",
+                        help="clear the next-work queue and exit")
     parser.add_argument("--draft-issue", metavar="TEXT",
                         help="draft a structured issue from a rough note via the issue_creation route (prints only unless --post)")
     parser.add_argument("--post", action="store_true",
@@ -183,6 +191,49 @@ def main(argv: list[str] | None = None) -> int:
     providers = build_providers(settings, env)
     gh = GitHub(settings.org)
     wf = Workflow(settings, gh, providers, State(settings.state_path), log=log.info)
+
+    if args.next_work_clear or args.next_work_list or args.next_work:
+        if args.next_work_clear:
+            wf.state.clear_next_work()
+            log.info("next-work queue cleared")
+            return 0
+        if args.next_work_list:
+            queue = wf.state.next_work()
+            if queue:
+                for ref in queue:
+                    log.info("next-work: %s", ref)
+            else:
+                log.info("next-work queue is empty")
+            return 0
+        refs: list[str] = []
+        org_repos = [r.lower() for r in gh.org_repos()]
+        for raw in args.next_work:
+            try:
+                ref = parse_issue_arg(raw)
+            except TargetError as e:
+                log.error("invalid --next-work ref %r: %s", raw, e)
+                return 2
+            if ref.repo is None:
+                log.error("invalid --next-work ref %r: must name a repo "
+                          "(OWNER/REPO#N or REPO#N)", raw)
+                return 2
+            owner = ref.owner or settings.org
+            if owner.lower() != settings.org.lower():
+                log.error("invalid --next-work ref %r: owner %r is outside "
+                          "LOOP_ORG=%r", raw, owner, settings.org)
+                return 2
+            canonical = next((r for r in org_repos if r == ref.repo.lower()), None)
+            if canonical is None:
+                log.error("invalid --next-work ref %r: repo %r not in "
+                          "organization %s (%s)", raw, ref.repo, settings.org,
+                          ", ".join(sorted(org_repos)))
+                return 2
+            refs.append(f"{settings.org}/{canonical}#{ref.number}")
+        queue = wf.state.add_next_work(refs)
+        for ref in refs:
+            log.info("next-work queued: %s", ref)
+        log.info("next-work queue: %s", ", ".join(queue) or "(empty)")
+        return 0
 
     if args.doctor:
         return doctor(settings, env, gh, providers)

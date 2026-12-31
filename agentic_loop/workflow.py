@@ -708,6 +708,58 @@ class Workflow:
             worked = 0
             attempts = 0
             attempted: set[str] = set()
+            # Operator next-work queue (--next-work) takes precedence over
+            # priority picking. Each queued issue is safety-checked with
+            # the same gates as a forced target, processed at most once,
+            # then dequeued. Provider exhaustion propagates before the
+            # dequeue, so the item stays queued for the next cycle.
+            if dry_run and self.state.next_work():
+                actions.append(f"[dry-run] next-work queue: "
+                               f"{', '.join(self.state.next_work())} (would be worked first)")
+            while (not dry_run and self.state.next_work()
+                   and attempts < self.s.max_attempts_per_cycle
+                   and worked < self.s.max_issues_per_cycle):
+                ref = self.state.next_work()[0]
+                repo_full, _sep, num = ref.rpartition("#")
+                try:
+                    number = int(num)
+                except ValueError:
+                    self.state.pop_next_work()
+                    actions.append(f"next-work {ref}: malformed ref — dropped from queue")
+                    continue
+                qname = repo_full.split("/", 1)[-1] if "/" in repo_full else repo_full
+                qname = next((n for n in names if n.lower() == qname.lower()), None)
+                if qname is None:
+                    break  # outside this cycle's scope; queue waits
+                located = self._find_open_issue([qname], number)
+                if located is None:
+                    self.state.pop_next_work()
+                    actions.append(f"next-work {ref}: no longer open — dropped from queue")
+                    continue
+                full, name, issue = located
+                elig = self._evaluate_target(full, issue, me, now)
+                if elig.blockers:
+                    self.state.pop_next_work()
+                    actions.append(f"next-work {ref}: NOT eligible "
+                                   f"({'; '.join(elig.blockers)}) — dropped from queue")
+                    continue
+                key = f"{full}#{issue['number']}"
+                attempted.add(key)
+                attempts += 1
+                try:
+                    act, kind = self._process_issue(full, name, issue, me, dry_run)
+                except AllProvidersExhausted:
+                    raise  # stays queued; retried when providers recover
+                except Exception as e:
+                    act, kind = f"{key}: processing failed: {e}", "failed"
+                self.state.pop_next_work()
+                if act:
+                    actions.append(f"next-work {ref}: {act}")
+                if kind == "failed":
+                    retry_at = now + timedelta(seconds=self.s.failed_retry_seconds)
+                    self.state.record_issue(key, failed_until=retry_at.isoformat())
+                elif kind == "worked":
+                    worked += 1
             while attempts < self.s.max_attempts_per_cycle:
                 picked = None
                 for name in names:
