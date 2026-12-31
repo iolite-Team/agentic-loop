@@ -178,6 +178,10 @@ DEFAULT_PROVIDER_ORDER = [
     "opencode-deepseek",
     "opencode-fireworks",
     "opencode-githubmodels",
+    "opencode-siliconflow",
+    "opencode-novita",
+    "opencode-chutes",
+    "opencode-hyperbolic",
 ]
 
 
@@ -263,7 +267,8 @@ class Settings:
         models = {}
         for name in ("OPENROUTER", "GROQ", "GOOGLE", "OPENCODE", "NVIDIA", "CROWLLM", "OLLAMA",
                      "CEREBRAS", "SAMBANOVA", "TOGETHER", "HUGGINGFACE", "MISTRAL",
-                     "DEEPSEEK", "FIREWORKS", "GITHUB_MODELS", "KILO_GATEWAY"):
+                     "DEEPSEEK", "FIREWORKS", "GITHUB_MODELS", "KILO_GATEWAY",
+                     "SILICONFLOW", "NOVITA", "CHUTES", "HYPERBOLIC"):
             v = merged.get(f"LOOP_MODEL_{name}", "").strip()
             if v:
                 models[name] = v

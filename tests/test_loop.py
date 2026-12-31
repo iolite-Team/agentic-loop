@@ -355,7 +355,9 @@ class TestConfigAndProviders(unittest.TestCase):
         env = {"CEREBRAS_API_KEY": "csk-x", "SAMBANOVA_API_KEY": "sn-x",
                "TOGETHER_API_KEY": "tg-x", "HF_TOKEN": "hf-x",
                "MISTRAL_API_KEY": "ms-x", "DEEPSEEK_API_KEY": "ds-x",
-               "FIREWORKS_API_KEY": "fw-x", "GITHUB_MODELS_TOKEN": "gh-x"}
+               "FIREWORKS_API_KEY": "fw-x", "GITHUB_MODELS_TOKEN": "gh-x",
+               "SILICONFLOW_API_KEY": "sf-x", "NOVITA_API_KEY": "nv-x",
+               "CHUTES_API_KEY": "ch-x", "HYPERBOLIC_API_KEY": "hy-x"}
         settings = Settings(repo_root=Path("/tmp"), env=env)
         providers = build_providers(
             settings, env,
@@ -369,9 +371,15 @@ class TestConfigAndProviders(unittest.TestCase):
         self.assertEqual(by_name["opencode-huggingface"].model,
                          "hf/Qwen2.5-Coder-32B-Instruct")
         self.assertEqual(by_name["opencode-mistral"].model, "mistral/codestral-latest")
-        self.assertEqual(by_name["opencode-deepseek"].model, "deepseek/deepseek-chat")
+        self.assertEqual(by_name["opencode-deepseek"].model, "deepseek/deepseek-flash")
         self.assertEqual(by_name["opencode-fireworks"].model, "fireworks/deepseek-v3p1")
         self.assertEqual(by_name["opencode-githubmodels"].model, "ghmodels/gpt-4o-mini")
+        self.assertEqual(by_name["opencode-siliconflow"].model,
+                         "siliconflow/Qwen3-Coder-30B-A3B-Instruct")
+        self.assertEqual(by_name["opencode-novita"].model, "novita/deepseek-v4.1-flash")
+        self.assertEqual(by_name["opencode-chutes"].model, "chutes/Kimi-K2.7-Code")
+        self.assertEqual(by_name["opencode-hyperbolic"].model,
+                         "hyperbolic/deepseek-v4.1-flash")
         together = by_name["opencode-together"]
         self.assertEqual(together.custom["base_url"], "https://api.together.xyz/v1")
         self.assertEqual(together.custom["api_key_env"], "TOGETHER_API_KEY")
@@ -388,7 +396,9 @@ class TestConfigAndProviders(unittest.TestCase):
         names = {p.name for p in providers}
         for name in ("opencode-cerebras", "opencode-sambanova", "opencode-together",
                      "opencode-huggingface", "opencode-mistral", "opencode-deepseek",
-                     "opencode-fireworks", "opencode-githubmodels"):
+                     "opencode-fireworks", "opencode-githubmodels",
+                     "opencode-siliconflow", "opencode-novita", "opencode-chutes",
+                     "opencode-hyperbolic"):
             self.assertNotIn(name, names)
 
     def test_free_coding_model_overrides_parse_from_env(self):
