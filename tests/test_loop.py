@@ -1348,6 +1348,24 @@ class TestActivityRouting(unittest.TestCase):
             self.assertEqual(s.activity_routes["coding"], [("opencode-groq", "")])
             self.assertEqual(s.activity_routes["comment_reply"], [("opencode-groq", "")])
 
+    def test_explicit_env_mapping_is_hermetic_against_process_environment(self):
+        # The loop daemon exports LOOP_ACTIVITY_* into the test process. An
+        # explicitly injected env mapping must stay authoritative so tests do
+        # not depend on ambient variables (regression for from_env overlay).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "activities.ini").write_text(
+                "[coding]\nopencode-openrouter\n[comment_reply]\nopencode-groq\n")
+            polluted = {
+                "LOOP_ACTIVITY_CODING": "opencode-opencode",
+                "LOOP_ACTIVITY_COMMENT_REPLY": "opencode-opencode",
+            }
+            with mock.patch.dict(os.environ, polluted, clear=False):
+                s = Settings.from_env(root, env={"LOOP_ACTIVITY_CODING": "opencode-groq"})
+            self.assertEqual(s.activity_routes["coding"], [("opencode-groq", "")])
+            # Keys absent from the injected mapping still come from the ini.
+            self.assertEqual(s.activity_routes["comment_reply"], [("opencode-groq", "")])
+
     def test_default_routes_include_ollama_in_text_activities(self):
         settings = Settings(repo_root=Path("/tmp"), env={})
         self.assertEqual(
