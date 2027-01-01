@@ -135,10 +135,22 @@ def run_multi_agent(settings: Settings, gh: GitHub, providers: list[Provider],
     if settings.agent_settings is None:
         raise RuntimeError("no agent settings loaded")
     lock = threading.Lock()
+    # The review/PR-feedback agent must not be starved by long coding agents:
+    # give it its own lock so PRs still get reviewed/merged while agents work.
+    # It operates on PR branches (worktrees/shared checkout), and conflicts with
+    # a coding agent in the same main checkout are retried on the next cycle.
+    review_lock = threading.Lock()
+
+    def _is_review_agent(agent: "Agent") -> bool:
+        return agent.name == "review" or any(
+            t in ("pr_feedback", "pr_checker", "work_checker") for t in agent.tasks)
 
     def work_fn(agent: Agent) -> int:
         # Serialize cycles so shared provider cooldowns/state stay consistent.
-        with lock:
+        # The review agent uses its own lock so PR handling is never blocked
+        # behind a long coding run (fixes PRs sitting unmerged/BLOCKED).
+        lock_for = review_lock if _is_review_agent(agent) else lock
+        with lock_for:
             wf = build_agent_workflow(settings, gh, providers, state, agent, log)
             result = wf.run_cycle()
         actions = result.get("actions", [])
