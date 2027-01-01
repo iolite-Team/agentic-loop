@@ -847,3 +847,5 @@ CONTRIBUTING.md          rules for humans and agents (same on every org repo)
 
 MIT — see [LICENSE](LICENSE). Env values are secrets and are never part
 of the repository.
+
+<!-- scratch merge test: loop should review and merge via admin bypass -->
