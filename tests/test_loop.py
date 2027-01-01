@@ -1771,6 +1771,49 @@ class TestHousekeeping(unittest.TestCase):
             [{"author": "bob", "created_at": "2026-01-05T00:00:00Z"}], "alice",
             "2026-01-01T00:00:00Z"))
 
+    def test_item_covered_duplicates_and_rephrasing(self):
+        dup = "Benchmark counter, todo, and form programs with token counts"
+        self.assertTrue(item_covered(dup, [dup]))                       # exact
+        self.assertTrue(item_covered(dup, [dup.replace(",", " ")]))      # punctuation-only diff
+        self.assertTrue(item_covered(dup, ["benchmark counter todo and form programs with token counts here"]))  # reworded tail
+        self.assertFalse(item_covered("Add retry logic to client", ["Add caching layer to server"]))
+
+    def test_seed_backlog_no_duplicate_when_exists(self):
+        wf, gh, repo_path, _s = self._setup()
+        repo = f"{wf.s.org}/{wf.s.backlog_repo}"
+        roadmap = wf.s.home / wf.s.backlog_repo / "docs" / "ROADMAP.md"
+        roadmap.parent.mkdir(parents=True, exist_ok=True)
+        roadmap.write_text("- [ ] Benchmark counter, todo, and form programs with token counts\n")
+        gh.issues.setdefault(repo, []).append(
+            make_issue(number=169, title="Benchmark counter, todo, and form programs with token counts"))
+        wf.draft_issue = lambda prompt, repo_name: (
+            "Benchmark counter, todo, and form programs with token counts", "body")
+        wf._seed_backlog(dry=False)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+
+    def test_seed_backlog_self_heal_closes_new_duplicate(self):
+        wf, gh, repo_path, _s = self._setup()
+        repo = f"{wf.s.org}/{wf.s.backlog_repo}"
+        roadmap = wf.s.home / wf.s.backlog_repo / "docs" / "ROADMAP.md"
+        roadmap.parent.mkdir(parents=True, exist_ok=True)
+        roadmap.write_text("- [ ] Benchmark counter, todo, and form programs with token counts\n")
+        gh.next_issue = 169  # the created seed will be #170
+        dup_title = "Benchmark counter, todo, and form programs with token counts"
+        created = {"v": False}
+        orig_create = gh.create_issue
+        def create_and_flag(*a, **k):
+            created["v"] = True
+            return orig_create(*a, **k)
+        gh.create_issue = create_and_flag
+        def listing(r):
+            # pre-create: no duplicate visible; post-create: a concurrent lower-numbered #169 exists
+            return [make_issue(number=169, title=dup_title)] if created["v"] else []
+        gh.list_open_issues = listing
+        wf.draft_issue = lambda prompt, repo_name: (dup_title, "body")
+        wf._seed_backlog(dry=False)
+        closes = [c for c in gh.calls if c[0] == "close_issue"]
+        self.assertIn((repo, 170), closes, f"expected #170 closed as duplicate, got {closes}")
+
     def test_ensure_label_tolerates_already_exists(self):
         g = GitHub("org")
         ok = SimpleNamespace(returncode=1,

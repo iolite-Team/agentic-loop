@@ -390,17 +390,32 @@ def parse_roadmap_items(text: str) -> list[str]:
     return items
 
 
-def item_covered(item: str, open_titles: list[str]) -> bool:
-    """True if an open issue title already covers this backlog item."""
-    key = re.sub(r"[^a-z0-9 ]", "", item.lower())
-    key = re.sub(r"\s+", " ", key).strip()
-    probe = key[:48]
-    for title in open_titles:
-        t = re.sub(r"[^a-z0-9 ]", "", title.lower())
-        t = re.sub(r"\s+", " ", t).strip()
-        if probe and (probe in t or t[:48] in key):
+def _norm_title(title: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", (title or "").lower())).strip()
+
+
+def _title_covered(a: str, b: str) -> bool:
+    """True if two issue titles refer to the same item (exact, prefix, or heavy token overlap)."""
+    na, nb = _norm_title(a), _norm_title(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    pa, pb = na[:48], nb[:48]
+    if pa and (pa in nb or pb in na):
+        return True
+    ta = {w for w in na.split() if len(w) > 3}
+    tb = {w for w in nb.split() if len(w) > 3}
+    if len(ta) >= 3 and len(tb) >= 3:
+        overlap = len(ta & tb) / min(len(ta), len(tb))
+        if overlap >= 0.75:
             return True
     return False
+
+
+def item_covered(item: str, open_titles: list[str]) -> bool:
+    """True if an open issue title already covers this backlog item."""
+    return any(_title_covered(item, t) for t in open_titles)
 
 
 def author_replied_since(issue_comments: list[dict], author: str, since_iso: str) -> bool:
@@ -1595,14 +1610,39 @@ class Workflow:
         if not parsed:
             return None  # issue_creation providers unavailable/unparsable; retry next cycle
         title, body = parsed
-        if item_covered(title, titles):
+        # Re-fetch right before creating: the original `titles` can be stale when
+        # parallel/rapid agents have created issues since we started, which is how
+        # duplicates (#169/#170/#171) slipped through.
+        fresh = self.gh.list_open_issues(repo)
+        if item_covered(title, [i.get("title", "") for i in fresh]):
+            return None
+        made = getattr(self, "_backlog_created_titles", None)
+        if made is None:
+            made = self._backlog_created_titles = set()
+        if _norm_title(title) in made:
             return None
         body += "\n\n_Backlog seed from `docs/ROADMAP.md` — drafted by the agentic loop._"
         created = self.gh.create_issue(repo, title, body)
         if created.get("number"):
+            num = created["number"]
+            # Self-heal: if a same-title issue already exists (lower number),
+            # close the one we just created so duplicates do not accumulate even
+            # under a cross-process race.
+            fresh2 = self.gh.list_open_issues(repo)
+            dup = next((i for i in fresh2
+                        if i["number"] != num
+                        and _title_covered(title, i.get("title", ""))
+                        and i["number"] < num), None)
+            if dup:
+                try:
+                    self.gh.close_issue(repo, num)
+                except Exception:
+                    pass
+                return f"backlog: closed duplicate #{num} (same title as #{dup['number']})"
+            made.add(_norm_title(title))
             self.gh.ensure_label(repo, "agent:backlog", "c5def5", "Seeded from roadmap backlog")
-            self.gh.add_labels(repo, created["number"], ["agent:backlog"])
-            return f"backlog: created {repo}#{created['number']}: {title[:60]}"
+            self.gh.add_labels(repo, num, ["agent:backlog"])
+            return f"backlog: created {repo}#{num}: {title[:60]}"
         return None
 
     def _pick_issue(self, repo: str, me: str,
