@@ -1373,6 +1373,7 @@ class Workflow:
             if dry_run and self.state.next_work():
                 actions.append(f"[dry-run] next-work queue: "
                                f"{', '.join(self.state.next_work())} (would be worked first)")
+            self.state.reload_next_work()  # pick up externally-queued (--next-work) items
             while (not dry_run and self.state.next_work()
                    and attempts < self.s.max_attempts_per_cycle
                    and worked < self.s.max_issues_per_cycle):

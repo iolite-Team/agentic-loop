@@ -400,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
     providers = build_providers(settings, env)
     gh = GitHub(settings.org)
     wf = Workflow(settings, gh, providers, State(settings.state_path), log=log.info)
+    # Keep the in-memory next-work queue synced to disk so operator --next-work
+    # queueing isn't invisible to the daemon or clobbered by its saves.
+    wf.state._sync_nw_on_save = True
 
     if args.tui_snapshot:
         try:
@@ -533,6 +536,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while True:
                 try:
+                    # Resync the in-memory next-work queue from disk each cycle so
+                    # externally-queued items (--next-work) are picked up, and
+                    # clear the drained set before this cycle's pops.
+                    wf.state._nw_drained.clear()
+                    wf.state.reload_next_work()
                     if settings.multi_agent and settings.agent_settings is not None:
                         result = run_multi_agent(settings, gh, providers, wf.state,
                                                 log.info, stop_event=None)

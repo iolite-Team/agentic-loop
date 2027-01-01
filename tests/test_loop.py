@@ -3803,3 +3803,28 @@ def _replace_settings(settings, **fields):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_next_work_sync_preserves_external_queue(tmp_path):
+    # The daemon holds next_work in memory and otherwise never re-reads the file;
+    # saves must not clobber externally-queued items nor resurrect drained ones.
+    from agentic_loop.state import State
+    p = tmp_path / "state.json"
+    p.write_text(json.dumps({"next_work": ["o/r#1", "o/r#2"]}))
+    st = State(p)
+    st._sync_nw_on_save = True
+    # stale in-memory ([]), save must NOT clobber the disk queue
+    st.data["next_work"] = []
+    st.save()
+    assert State(p).next_work() == ["o/r#1", "o/r#2"]
+    # external addition preserved on save
+    p.write_text(json.dumps({"next_work": ["o/r#1", "o/r#2", "o/r#3"]}))
+    st.data["next_work"] = []
+    st.save()
+    assert State(p).next_work() == ["o/r#1", "o/r#2", "o/r#3"]
+    # draining one removes it but keeps the rest (incl external)
+    assert st.pop_next_work() == "o/r#1"
+    assert State(p).next_work() == ["o/r#2", "o/r#3"]
+    # reload picks up disk
+    st.data["next_work"] = []
+    assert st.reload_next_work() == ["o/r#2", "o/r#3"]

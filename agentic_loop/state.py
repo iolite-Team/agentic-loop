@@ -11,6 +11,12 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         self.data: dict = {}
+        # next-work queue sync: the daemon holds this in memory and otherwise
+        # never re-reads the file, so operator queueing (--next-work) would be
+        # invisible and its periodic saves could clobber it. When enabled, saves
+        # re-read the queue from disk and drop only refs drained this cycle.
+        self._nw_drained: set = set()
+        self._sync_nw_on_save: bool = False
         if path.exists():
             try:
                 self.data = json.loads(path.read_text(encoding="utf-8"))
@@ -18,6 +24,17 @@ class State:
                 self.data = {}
 
     def save(self) -> None:
+        if self._sync_nw_on_save:
+            # Never write a stale in-memory next-work queue over externally
+            # queued items: re-read from disk and drop only this cycle's drains.
+            try:
+                disk_nw = json.loads(self.path.read_text(encoding="utf-8")).get(
+                    "next_work", [])
+                self.data["next_work"] = [str(x) for x in disk_nw
+                                         if str(x) not in self._nw_drained] \
+                    if isinstance(disk_nw, list) else []
+            except (OSError, ValueError):  # noqa: BLE001
+                pass
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
@@ -146,6 +163,25 @@ class State:
         q = self.data.get("next_work", [])
         return [str(x) for x in q] if isinstance(q, list) else []
 
+    def reload_next_work(self) -> list[str]:
+        """Re-read the next-work queue from disk into memory.
+
+        The daemon keeps State in memory and otherwise never re-reads the file,
+        so queueing via --next-work would otherwise be invisible and could be
+        clobbered by the next save. Refresh the queue from disk each cycle.
+        """
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            q = data.get("next_work", [])
+            self.data["next_work"] = [str(x) for x in q] if isinstance(q, list) else []
+        except (OSError, ValueError):  # noqa: BLE001
+            pass
+        return self.next_work()
+
+    def note_nw_drained(self, ref: str) -> None:
+        """Track a ref popped from the queue this cycle (so saves don't resurrect it)."""
+        self._nw_drained.add(str(ref))
+
     def set_next_work(self, refs: list[str]) -> list[str]:
         self.data["next_work"] = list(dict.fromkeys(refs))
         self.save()
@@ -158,6 +194,8 @@ class State:
         q = self.next_work()
         if not q:
             return None
+        if self._sync_nw_on_save:
+            self._nw_drained.add(q[0])
         self.data["next_work"] = q[1:]
         self.save()
         return q[0]
