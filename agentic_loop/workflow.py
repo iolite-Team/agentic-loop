@@ -902,8 +902,8 @@ class Workflow:
         tried: list[str] = []
         last = None
         for p in chain:
-            if not self.state.provider_available(p.name):
-                self.log(f"provider {p.name}: in cooldown, skipping")
+            if not self.state.provider_available(p.name, p.model):
+                self.log(f"provider {p.name} ({p.model}): in cooldown, skipping")
                 continue
             if self._cycle_info is not None:
                 self._cycle_info.setdefault("provider_attempts", []).append(p.name)
@@ -923,8 +923,8 @@ class Workflow:
                     else self.s.provider_cooldown_seconds)
                 self.state.mark_provider_exhausted(
                     p.name, cooldown,
-                    f"{res.classification}: {res.output_tail[-160:]}")
-                self.log(f"provider {p.name} {res.classification} for {cooldown}s — rotating to next")
+                    f"{res.classification}: {res.output_tail[-160:]}", model=p.model)
+                self.log(f"provider {p.name} ({p.model}) {res.classification} for {cooldown}s — rotating to next")
             else:
                 self.log(f"provider {p.name} failed ({res.classification}), trying next")
         raise AllProvidersExhausted(tried or [p.name for p in chain])
