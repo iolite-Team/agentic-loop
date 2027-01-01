@@ -10,9 +10,12 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+import json
+
 from .update import (
     UpdateError, UpdateSettings, apply_update, fetch_update_info,
-    load_update_settings, save_update_settings,
+    load_update_settings, save_update_settings, resolve_update_target,
+    updater_selfcheck, create_nightly_release,
 )
 
 
@@ -32,6 +35,24 @@ def is_cycle_active(state_path: Path) -> bool:
         return (time.time() - float(updated)) < 120
     except (TypeError, ValueError):
         return False
+
+
+def _maybe_nightly(settings, repo: str, state_path: Path, log) -> None:
+    """Optionally cut an automated nightly prerelease from development (configurable)."""
+    marker = state_path.parent / "update_last_nightly.json"
+    now = time.time()
+    try:
+        last = float(json.loads(marker.read_text()).get("last_nightly", 0))
+    except Exception:
+        last = 0.0
+    if now - last < settings.nightly_interval_seconds:
+        return
+    try:
+        tag = create_nightly_release(repo)
+        marker.write_text(json.dumps({"last_nightly": now, "tag": tag}))
+        log(f"created nightly release {tag} for {repo}")
+    except Exception as e:  # noqa: BLE001
+        log(f"nightly release failed: {e}")
 
 
 def run_update_tick(
@@ -68,8 +89,20 @@ def run_update_tick(
         if outcome in ("recovered", "restore-failed"):
             return outcome
 
-    info = fetch_update_info(client, settings, repo_slug, installed_version)
+    ok, detail = updater_selfcheck(client, settings, repo_slug, installed_version,
+                                  fix_commit=settings.fix_commit, repo_path=repo_path)
+    log(f"update selfcheck: {'ok' if ok else 'FAIL'} — {detail}")
+    if not ok:
+        return "error"
+    try:
+        info = resolve_update_target(client, settings, repo_slug, installed_version,
+                                    fix_commit=settings.fix_commit, repo_path=repo_path)
+    except Exception as e:  # noqa: BLE001
+        log(f"resolve_update_target failed ({e}); falling back to single-channel fetch")
+        info = fetch_update_info(client, settings, repo_slug, installed_version)
     if info is None:
+        if settings.nightly_release_enabled:
+            _maybe_nightly(settings, repo_slug, state_path, log)
         return "up-to-date"
 
     backup = state_path.parent / "update_backup"

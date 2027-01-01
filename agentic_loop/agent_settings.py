@@ -33,7 +33,7 @@ from pathlib import Path
 # Mirrors config.WORK_TYPE_NAMES (defined here to avoid a circular import:
 # config imports this module).
 WORK_TYPE_NAMES = ("conversation", "work", "work_checker",
-                   "pr_checker", "triage", "worker")
+                   "pr_checker", "triage", "worker", "logfix")
 
 DEFAULT_AGENT_SETTINGS_PATH = "agent_settings.ini"
 

@@ -3478,7 +3478,10 @@ class TestAgentSettingsWiring(unittest.TestCase):
         self.assertTrue(s.multi_agent)
         fleet = build_agents(s)
         self.assertEqual(sorted(a.name for a in fleet),
-                         ["future-1", "future-2", "issues", "review", "testing"])
+                         ["future-1", "future-2", "issues", "logfix", "review", "testing"])
+        logfix = [a for a in fleet if a.name == "logfix"][0]
+        self.assertEqual(logfix.work_types, ("logfix",))
+        self.assertEqual(logfix.interval_seconds, 1800)  # periodic log scan
         testing = [a for a in fleet if a.name == "testing"][0]
         self.assertEqual(testing.interval_seconds, 14400)  # every 4h
         issues = [a for a in fleet if a.name == "issues"][0]

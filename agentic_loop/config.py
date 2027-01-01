@@ -69,7 +69,7 @@ ACTIVITY_NAMES = ("coding", "repair", "pr_feedback", "comment_reply",
 # Per-agent work types. Each runs independently; only "worker" activity
 # shows up in the shared activity feed.
 WORK_TYPE_NAMES = ("conversation", "work", "work_checker",
-                   "pr_checker", "triage", "worker")
+                   "pr_checker", "triage", "worker", "logfix")
 
 DEFAULT_ACTIVITIES_TEXT = """\
 ; Agentic loop — per-activity provider routing.
@@ -194,6 +194,7 @@ DEFAULT_PROVIDER_ORDER = [
 
 
 def _update_settings_from_env(env: dict) -> UpdateSettings:
+    from .update import normalize_interval
     enabled = _bool(env, "LOOP_AUTO_UPDATE", True)
     channel = env.get("LOOP_UPDATE_CHANNEL", "stable").strip().lower()
     if channel not in ("stable", "nightly", "dev"):
@@ -204,11 +205,28 @@ def _update_settings_from_env(env: dict) -> UpdateSettings:
     except ValueError:
         interval = 30 * 60
     pinned = env.get("LOOP_UPDATE_PIN_VERSION", "").strip() or None
+    priority_raw = env.get("LOOP_UPDATE_CHANNEL_PRIORITY", "").strip()
+    channel_priority = tuple(p.strip() for p in priority_raw.replace(",", " ").split() if p.strip()) or None
+    repos_raw = env.get("LOOP_UPDATE_REPOS_TO_UPDATE", "").strip()
+    repos_to_update = tuple(r for r in repos_raw.replace(",", " ").split() if r) or ()
+    fix_commit = env.get("LOOP_UPDATE_FIX_COMMIT", "").strip() or None
+    nightly_branch = env.get("LOOP_UPDATE_NIGHTLY_BRANCH", "nightly").strip() or "nightly"
+    nightly_enabled = _bool(env, "LOOP_UPDATE_NIGHTLY_RELEASE", False)
+    try:
+        nightly_interval = normalize_interval(env.get("LOOP_UPDATE_NIGHTLY_INTERVAL", "24h"))
+    except ValueError:
+        nightly_interval = 24 * 3600
     return UpdateSettings(
         enabled=enabled,
         channel=channel,
         check_interval_seconds=interval,
         pinned_version=pinned,
+        channel_priority=channel_priority or ("stable", "nightly", "dev"),
+        nightly_branch=nightly_branch,
+        repos_to_update=repos_to_update,
+        fix_commit=fix_commit,
+        nightly_release_enabled=nightly_enabled,
+        nightly_interval_seconds=nightly_interval,
     )
 
 

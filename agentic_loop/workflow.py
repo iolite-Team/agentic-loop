@@ -448,6 +448,27 @@ def classify_feedback(feedback: list[str], has_changes_requested: bool) -> str:
 # Workflow
 # --------------------------------------------------------------------------
 
+# Log-fixing agent constants (module level; used by Workflow methods below).
+_LOG_ERROR_RE = re.compile(
+    r"\b(Traceback \(most recent call last\)|\b(?:ERROR|Error|ERRORS?)\b[:\s]|\b"
+    r"Exception\b|\bpanic\b|\bfatal\b|\bSegmentation fault\b|\bFAILED\b|"
+    r"\bassert(?:ion)?\b[^\n]*\bfail|\bout of memory\b|\bkilled\b)", re.I)
+_LOG_NOISE_RE = re.compile(
+    r"skip .*failed recently|retry after|stashed dirty worktree|worktree dirty,?"
+    r"|recovered .*stashed|auto-deferred|deferred after|no changes|"
+    r"nothing to commit|Already up\.to\.date", re.I)
+_LOG_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_LOG_NOISE_CHARS_RE = re.compile(r"\b[0-9a-f]{7,}\b|\b\d+\b|/[\w./-]+\.(?:log|py|rs|ts|js|pyi|json|toml|yaml|yml|cfg|ini)\b")
+
+
+def _log_signature(line: str) -> str:
+    """Stable fingerprint of a log line (strip timestamps/numbers/paths/hex)."""
+    s = _LOG_TIMESTAMP_RE.sub("<ts>", line)
+    s = _LOG_NOISE_CHARS_RE.sub("<x>", s)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s[:160]
+
+
 class Workflow:
     def __init__(self, settings: Settings, gh: GitHub, providers: list[Provider],
                  state: State, agent_runner=None, test_runner=None, log=print):
@@ -1082,6 +1103,155 @@ class Workflow:
         return matches[0] if matches else None
 
     # -- main cycle ------------------------------------------------------------------
+    # Log-fixing agent (work_type "logfix"): read the loop logs, dedupe errors
+    # into issues (creating one when missing), and self-fix the newest new issue
+    # through the same gated work path (worktree -> agent -> tests -> commit ->
+    # push -> PR). Repo errors become deduped issues for the work agents.
+    def _scan_log_errors(self, paths) -> list[dict]:
+        counts: dict[str, dict] = {}
+        for p in paths:
+            try:
+                text = Path(p).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            # Only recent lines, so we don't re-file issues for ancient,
+            # already-fixed errors in long-lived logs.
+            lines = text.splitlines()[-int(getattr(self.s, "logfix_scan_lines", 2000) or 2000):]
+            repo = self._repo_for_log(str(p))
+            for line in lines:
+                if not _LOG_ERROR_RE.search(line):
+                    continue
+                if _LOG_NOISE_RE.search(line):
+                    continue
+                sig = _log_signature(line)
+                entry = counts.setdefault(sig, {"signature": sig, "repo": repo,
+                                               "count": 0, "excerpt": line.strip()[:400],
+                                               "first_seen": None})
+                entry["count"] += 1
+                if entry["first_seen"] is None:
+                    m = _LOG_TIMESTAMP_RE.search(line)
+                    entry["first_seen"] = m.group(0) if m else time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        out = sorted(counts.values(), key=lambda e: (-e["count"], e["signature"]))
+        return out
+
+    def _repo_for_log(self, path: str) -> str:
+        try:
+            names = self.gh.org_repos()
+        except Exception:  # noqa: BLE001
+            names = []
+        for n in names:
+            if n and n.lower() in path.lower():
+                return f"{self.s.org}/{n}"
+        return f"{self.s.org}/agentic-loop"
+
+    def _issue_has_pr_or_branch(self, repo_full: str, number: int) -> bool:
+        needle = str(number)
+        try:
+            for pr in self.gh.list_open_prs(repo_full):
+                blob = " ".join(str(pr.get(k) or "") for k in ("headRefName", "title", "body"))
+                if needle in blob or f"#{needle}" in blob:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            r = subprocess.run(["gh", "api", f"repos/{repo_full}/branches",
+                                "--per_page", "100"], capture_output=True, text=True)
+            if r.returncode == 0:
+                for b in json.loads(r.stdout or "[]"):
+                    if needle in (b or {}).get("name", ""):
+                        return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _ensure_log_issue(self, repo_full: str, err: dict, me: str,
+                          dry_run: bool) -> tuple[dict | None, bool]:
+        sig = err["signature"]
+        store = self.state.data.setdefault("log_errors", {})
+        known = store.get(sig)
+        if known and known.get("number"):
+            try:
+                r = subprocess.run(["gh", "issue", "view", str(known["number"]),
+                                    "--repo", repo_full, "--json", "state"],
+                                   capture_output=True, text=True)
+                state = json.loads(r.stdout).get("state") if r.returncode == 0 else None
+            except Exception:  # noqa: BLE001
+                state = None
+            if state in (None, "OPEN"):
+                known["count"] = int(known.get("count", 0)) + 1
+                known["last_seen"] = err["first_seen"]
+                self.state.save()
+                return None, False
+        try:
+            fresh = self.gh.list_open_issues(repo_full)
+        except Exception:  # noqa: BLE001
+            fresh = []
+        title = f"log: {err['signature'][:80]}"
+        if item_covered(title, [i.get("title", "") for i in fresh]):
+            store[sig] = {"repo": repo_full, "number": None, "count": err["count"],
+                          "first_seen": err["first_seen"], "last_seen": err["first_seen"],
+                          "title": title}
+            self.state.save()
+            return None, False
+        if dry_run:
+            return None, False
+        body = (
+            f"Auto-detected in logs ({repo_full}).\n\n"
+            f"- signature: `{err['signature']}`\n"
+            f"- occurrences: {err['count']}\n"
+            f"- first seen: {err['first_seen']}\n"
+            f"- excerpt:\n  ```\n  {err['excerpt']}\n  ```\n\n"
+            f"Triage/fix: reproduce, patch on a branch, run tests, open a PR. "
+            f"Logfix self-fixes the newest new issue via the gated work path.\n"
+        )
+        try:
+            issue = self.gh.create_issue(repo_full, title, body)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"logfix: create_issue failed for {repo_full}: {e}")
+            return None, False
+        number = issue.get("number") if isinstance(issue, dict) else None
+        store[sig] = {"repo": repo_full, "number": number, "count": err["count"],
+                      "first_seen": err["first_seen"], "last_seen": err["first_seen"],
+                      "title": title}
+        self.state.save()
+        return issue, True
+
+    def _run_logfix_cycle(self, dry_run: bool) -> dict:
+        actions: list[str] = []
+        me = self.s.operator or "loop-bot"
+        try:
+            try:
+                sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)
+            except Exception as e:  # noqa: BLE001
+                actions.append(f"logfix: sync skipped: {e}")
+            log_dir = Path(self.s.repo_root) / "runtime" / "logs"
+            paths = sorted(log_dir.glob("*.log")) if log_dir.is_dir() else []
+            errors = self._scan_log_errors(paths)
+            cap = int(getattr(self.s, "logfix_max_new_issues", 5) or 5)
+            new = []
+            for err in errors[:cap * 3]:
+                issue, created = self._ensure_log_issue(err["repo"], err, me, dry_run)
+                if created and issue is not None:
+                    new.append((err["repo"], issue))
+                    actions.append(f"logfix: created {err['repo']}#{issue.get('number')} "
+                                   f"({err['count']}x) — {err['signature'][:60]}")
+                if len(new) >= cap:
+                    break
+            if new and not dry_run:
+                repo_full, issue = new[-1]
+                number = issue.get("number") if isinstance(issue, dict) else None
+                if number and not self._issue_has_pr_or_branch(repo_full, number):
+                    try:
+                        act, kind = self._process_issue(
+                            repo_full, repo_full.split("/")[-1], issue, me, dry_run)
+                        actions.append(f"logfix: self-fixed {repo_full}#{number} ({kind}): {act}")
+                    except Exception as e:  # noqa: BLE001
+                        actions.append(f"logfix: self-fix {repo_full}#{number} failed: {e}")
+        except Exception as e:  # noqa: BLE001
+            actions.append(f"logfix cycle error: {type(e).__name__}: {e}")
+        return {"actions": actions, "exhausted": False, "me": me}
+
     def run_cycle(self, only_repo: str | None = None,
                   only_issue: "str | int | None" = None,
                   dry_run: bool = False) -> dict:
@@ -1092,6 +1262,8 @@ class Workflow:
                 me = self.gh.current_user()
             except Exception:
                 me = "loop-bot"
+        if getattr(self.s, "agent_work_type", None) == "logfix":
+            return self._run_logfix_cycle(dry_run)
         mode = "dry-run" if dry_run else "cycle"
         info: dict = {
             "issues": [], "prs": [],

@@ -113,6 +113,49 @@ class GitHub:
         return _decode_pages(out)
 
     # -- issues ---------------------------------------------------------------------
+    def _ref_sha(self, repo: str, ref: str) -> str | None:
+        """Resolve a branch/tag ref to a commit SHA (dereferences annotated tags)."""
+        for endpoint in (f"repos/{repo}/git/ref/heads/{ref}",
+                         f"repos/{repo}/git/ref/tags/{ref}"):
+            r = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+            if r.returncode == 0:
+                try:
+                    obj = json.loads(r.stdout).get("object", {})
+                    sha = obj.get("sha")
+                    if obj.get("type") == "tag" and sha:
+                        d = subprocess.run(["gh", "api", f"repos/{repo}/git/tags/{sha}"],
+                                           capture_output=True, text=True)
+                        if d.returncode == 0:
+                            sha = json.loads(d.stdout).get("sha", sha)
+                    return sha
+                except (ValueError, AttributeError):
+                    continue
+        return None
+
+    def branch_commit(self, repo: str, ref: str) -> str | None:
+        """Commit SHA a branch/ref currently points to (for update resolution)."""
+        return self._ref_sha(repo, ref)
+
+    def latest_release(self, repo: str) -> dict | None:
+        """Newest non-draft/non-prerelease release as an update-friendly dict."""
+        r = subprocess.run(["gh", "api", f"repos/{repo}/releases/latest"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return None
+        try:
+            d = json.loads(r.stdout or "{}")
+        except ValueError:
+            return None
+        tag = d.get("tag_name") or d.get("tagName")
+        if not tag:
+            return None
+        target = d.get("target_commitish") or d.get("targetCommitish") or ""
+        if target and not (len(target) == 40 and all(c in "0123456789abcdef" for c in target)):
+            target = self._ref_sha(repo, target) or target
+        return {"tag_name": tag, "target_commitish": target,
+                "prerelease": bool(d.get("prerelease")), "draft": bool(d.get("draft")),
+                "digest": d.get("digest")}
+
     def list_open_issues(self, repo: str) -> list[dict]:
         # Use `gh issue list` rather than the REST /issues endpoint: the REST
         # endpoint can return an empty list in some environments while

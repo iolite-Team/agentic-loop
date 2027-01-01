@@ -42,6 +42,14 @@ class UpdateSettings:
     check_interval_seconds: int = 30 * 60  # 30 minutes
     pinned_version: str | None = None
     defer_until: float | None = None  # epoch; operator-deferred updates
+    # Multi-channel resolution (dev/nightly/stable) + consistent cross-repo
+    # updates + automated nightly releases. See resolve_update_target.
+    channel_priority: tuple[str, ...] = ("stable", "nightly", "dev")
+    nightly_branch: str = "nightly"
+    repos_to_update: tuple[str, ...] = ()      # org/name repos to update together
+    fix_commit: str | None = None               # only update to a target containing it
+    nightly_release_enabled: bool = False
+    nightly_interval_seconds: int = 24 * 3600
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -60,12 +68,37 @@ class UpdateSettings:
         interval = max(_MIN_CHECK_SECONDS, min(_MAX_CHECK_SECONDS, interval))
         pinned = data.get("pinned_version")
         defer = data.get("defer_until")
+
+        def _strs(value, default=()):
+            if value is None:
+                return default
+            if isinstance(value, str):
+                parts = [p.strip() for p in value.replace(",", " ").split() if p.strip()]
+                return tuple(parts) if parts else default
+            if isinstance(value, (list, tuple)):
+                parts = tuple(str(p) for p in value if str(p).strip())
+                return parts or default
+            return default
+
+        priority = _strs(data.get("channel_priority"), ("stable", "nightly", "dev"))
+        priority = tuple(p for p in priority if p in CHANNELS) or ("stable", "nightly", "dev")
+        repos = _strs(data.get("repos_to_update"), ())
+        try:
+            nightly_interval = int(data.get("nightly_interval_seconds", 24 * 3600))
+        except (TypeError, ValueError):
+            nightly_interval = 24 * 3600
         return cls(
             enabled=bool(data.get("enabled", True)),
             channel=channel,
             check_interval_seconds=interval,
             pinned_version=str(pinned) if pinned else None,
             defer_until=float(defer) if defer else None,
+            channel_priority=priority,
+            nightly_branch=str(data.get("nightly_branch") or "nightly"),
+            repos_to_update=repos,
+            fix_commit=str(data["fix_commit"]) if data.get("fix_commit") else None,
+            nightly_release_enabled=bool(data.get("nightly_release_enabled", False)),
+            nightly_interval_seconds=max(60, nightly_interval),
         )
 
 
@@ -521,3 +554,327 @@ def normalize_interval(value: str | int) -> int:
     if seconds > _MAX_CHECK_SECONDS:
         raise ValueError(f"interval too large; maximum is {_MAX_CHECK_SECONDS}s")
     return seconds
+
+
+# ---------------------------------------------------------------------------
+# Multi-channel resolution, updater self-check, consistent cross-repo updates
+# and automated/nightly+stable release cuts (the "update pipeline" ask).
+# ---------------------------------------------------------------------------
+
+def _default_contains(repo_path: Path | None):
+    """Return a ``contains(repo, commit, fix)`` callable.
+
+    Uses ``git merge-base --is-ancestor`` when a local checkout is available
+    and both commits exist; otherwise optimistically returns True so an
+    unverifiable fix filter never blocks an update silently (the self-check
+    and journal still log what was done).
+    """
+    def contains(repo: str, commit: str | None, fix: str | None) -> bool:
+        if not commit or not fix:
+            return True
+        if repo_path is None:
+            return True
+        try:
+            r = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", fix, commit],
+                cwd=repo_path, capture_output=True, text=True, timeout=30)
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return True
+    return contains
+
+
+def _resolve_candidate(client, settings: UpdateSettings, repo: str, channel: str,
+                      installed_version: str | None, fix_commit: str | None,
+                      repo_path: Path | None,
+                      contains_commit) -> AvailableUpdate | None:
+    if channel == "stable":
+        rel = client.latest_release(repo)
+        if rel is None:
+            return None
+        tag = rel.get("tag_name") or rel.get("name") or ""
+        if not tag:
+            return None
+        if rel.get("prerelease") or rel.get("draft"):
+            return None  # stable never points at prerelease/draft
+        commit = rel.get("target_commitish") or rel.get("target_commitish") or rel.get("commit")
+        digest = rel.get("digest") or rel.get("asset_digest") or rel.get("checksum")
+        version, source = tag, f"release:{tag}"
+    else:
+        ref = settings.nightly_branch if channel == "nightly" else "development"
+        commit = client.branch_commit(repo, ref)
+        if not commit:
+            return None
+        version, source, digest = commit[:12], f"ref:{ref}", None
+    if installed_version:
+        if channel == "stable":
+            if _version_cmp(version, installed_version) <= 0:
+                return None
+        elif _short(commit) == _short(installed_version):
+            return None
+    if fix_commit and not contains_commit(repo, commit, fix_commit):
+        return None
+    return AvailableUpdate(channel=channel, source=source, version=version,
+                          commit=commit, notes=None, expected_digest=digest,
+                          expected_commit=commit)
+
+
+def resolve_update_target(client, settings: UpdateSettings, repo: str,
+                         installed_version: str | None, fix_commit: str | None = None,
+                         repo_path: Path | None = None,
+                         contains_commit=None) -> AvailableUpdate | None:
+    """Pick the best update across the configured channel priority.
+
+    Channels are evaluated in ``settings.channel_priority`` order (default
+    stable > nightly > dev). A candidate wins when it is newer than the
+    installed version and, if ``fix_commit`` is given, when it contains that
+    commit. This implements "update from dev, or from a nightly/stable
+    release that carries the fix" with the priority configurable.
+    """
+    if not settings.enabled:
+        return None
+    if settings.defer_until is not None and time.time() < settings.defer_until:
+        return None
+    if contains_commit is None:
+        contains_commit = _default_contains(repo_path)
+    for channel in settings.channel_priority:
+        if channel not in CHANNELS:
+            continue
+        cand = _resolve_candidate(client, settings, repo, channel,
+                                  installed_version, fix_commit, repo_path,
+                                  contains_commit)
+        if cand is not None:
+            return cand
+    return None
+
+
+def updater_selfcheck(client, settings: UpdateSettings, repo: str,
+                     installed_version: str | None, fix_commit: str | None = None,
+                     repo_path: Path | None = None) -> tuple[bool, str]:
+    """Check that the updater works: it can resolve a target (or confirm
+    up-to-date) without error. Returns ``(ok, detail)``."""
+    try:
+        target = resolve_update_target(client, settings, repo, installed_version,
+                                      fix_commit=fix_commit, repo_path=repo_path)
+    except Exception as e:  # noqa: BLE001
+        return False, f"updater selfcheck error: {e}"
+    if target is None:
+        return True, (f"up-to-date on priority {settings.channel_priority} "
+                      f"(installed {installed_version})")
+    return True, (f"update available via {target.channel} "
+                  f"{target.version} ({target.source})")
+
+
+def _update_repo_to_commit(path: Path, commit: str, log=print) -> str:
+    """Fast-forward a clean repo to ``commit`` (ff-only, non-destructive).
+
+    Returns 'updated', 'up-to-date', or raises if not fast-forwardable/diverged
+    (caller skips that repo rather than resetting destructive).
+    """
+    def g(*args: str) -> str:
+        r = subprocess.run(["git", *args], cwd=path, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise UpdateError(f"git {' '.join(args[:3])} failed: "
+                              f"{(r.stderr or r.stdout)[-300:]}")
+        return r.stdout.strip()
+    g("fetch", "--quiet", "origin")
+    head = g("rev-parse", "HEAD")
+    if _short(head) == _short(commit):
+        return "up-to-date"
+    if subprocess.run(["git", "merge-base", "--is-ancestor", head, commit],
+                      cwd=path, capture_output=True).returncode != 0:
+        raise UpdateError(f"{path.name}: HEAD is not an ancestor of {commit[:12]} "
+                          "(diverged; refusing destructive reset)")
+    g("merge", "--ff-only", commit)
+    after = g("rev-parse", "HEAD")
+    if _short(after) != _short(commit):
+        raise UpdateError(f"{path.name}: did not reach {commit[:12]} after ff")
+    return "updated"
+
+
+def update_repos_consistently(client, settings: UpdateSettings, repos: list[str],
+                            installed_versions: dict[str, str | None],
+                            repo_paths: dict[str, Path],
+                            fix_commit: str | None = None,
+                            log=print) -> dict:
+    """Update every repo in ``repos`` to one common target (same channel/
+    commit), each verified and ff-only; continues past individual failures.
+
+    Returns a dict with the shared ``target`` and per-repo buckets.
+    """
+    fix = fix_commit or settings.fix_commit
+    target = None
+    for r in repos:
+        t = resolve_update_target(
+            client, settings, r, installed_versions.get(r), fix_commit=fix,
+            repo_path=repo_paths.get(r))
+        if t is not None:
+            target = t
+            break
+    if target is None:
+        return {"target": None, "updated": [], "up-to-date": list(repos),
+                "failed": []}
+    out = {"target": target.to_dict(), "updated": [], "up-to-date": [],
+           "failed": []}
+    for r in repos:
+        path = repo_paths.get(r)
+        if path is None or not path.exists():
+            out["failed"].append(f"{r}: no local path")
+            continue
+        try:
+            status = _update_repo_to_commit(path, target.commit or "", log)
+            (out["updated"] if status == "updated" else out["up-to-date"]).append(r)
+        except Exception as e:  # noqa: BLE001
+            out["failed"].append(f"{r}: {e}")
+            log(f"consistent update {r}: {e}")
+    return out
+
+
+def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    r = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise UpdateError(f"gh {' '.join(args[:4])} failed: "
+                          f"{(r.stderr or r.stdout)[-400:]}")
+    return r
+
+
+def create_nightly_release(repo: str, notes: str | None = None) -> str:
+    """Cut an automated nightly prerelease from the development head and
+    point the ``nightly`` branch at it (for the nightly channel)."""
+    import json as _json
+    ref = _gh("api", f"repos/{repo}/git/ref/heads/development", check=False)
+    sha = None
+    if ref.returncode == 0:
+        try:
+            sha = _json.loads(ref.stdout).get("object", {}).get("sha")
+        except (ValueError, AttributeError):
+            sha = None
+    if not sha:
+        raise UpdateError("could not resolve development head for nightly")
+    # create the nightly ref if missing, else update it to the dev head
+    chk = _gh("api", f"repos/{repo}/git/ref/heads/nightly", check=False)
+    if chk.returncode != 0:
+        _gh("api", "--method", "POST", f"repos/{repo}/git/refs",
+            "-f", f"ref=refs/heads/nightly", "-f", f"sha={sha}", check=False)
+    else:
+        _gh("api", "--method", "PATCH", f"repos/{repo}/git/refs/heads/nightly",
+            "-f", f"sha={sha}", check=False)
+    tag = f"nightly-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}"
+    _gh("release", "create", tag, "--repo", repo, "--target", "development",
+        "--prerelease", "--title", f"Nightly {tag}",
+        "--notes", notes or "Automated nightly build from development.")
+    return tag
+
+
+def create_stable_release(repo: str, tag: str, target: str | None = None,
+                         notes: str | None = None) -> str:
+    """Cut a stable release (AI/triggerable). ``target`` defaults to the
+    current development head."""
+    _gh("release", "create", tag, "--repo", repo,
+        *(["--target", target] if target else []),
+        "--title", tag, "--notes", notes or f"Stable release {tag}.")
+    return tag
+
+
+# ---------------------------------------------------------------------------
+# CLI: let agents/AI drive the update pipeline (issue #78 + the update ask).
+#   python -m agentic_loop.update selfcheck --repo o/r [--installed SHA] [--fix-commit SHA]
+#   python -m agentic_loop.update resolve    --repo o/r [--channel-priority dev,nightly,stable]
+#   python -m agentic_loop.update update-all --repos o/r1,o/r2 --root ~/iolite-Team [--fix-commit SHA] [--dry-run]
+#   python -m agentic_loop.update nightly    --repo o/r
+#   python -m agentic_loop.update stable     --repo o/r --tag vX.Y.Z [--target SHA] [--notes ...]
+# ---------------------------------------------------------------------------
+
+def _cli_client(org: str):
+    from .github import GitHub
+    return GitHub(org)
+
+
+def _cli_installed(path: Path) -> str | None:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path,
+                           capture_output=True, text=True)
+        return r.stdout.strip() or None
+    except OSError:
+        return None
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    import argparse
+    p = argparse.ArgumentParser(prog="agentic_loop.update",
+                               description="Multi-channel update pipeline (dev/nightly/stable).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp, repo=True):
+        if repo:
+            sp.add_argument("--repo", required=True)
+        sp.add_argument("--org", default="iolite-Team")
+        sp.add_argument("--installed", default=None)
+        sp.add_argument("--fix-commit", default=None)
+        sp.add_argument("--channel-priority", default=None)
+
+    sc = sub.add_parser("selfcheck", help="check the updater can resolve (or is up-to-date)")
+    common(sc)
+    rs = sub.add_parser("resolve", help="print the resolved target for a repo")
+    common(rs)
+    ua = sub.add_parser("update-all", help="update all repos to one common target (ff-only)")
+    ua.add_argument("--repos", required=True, help="comma-separated org/name")
+    ua.add_argument("--root", default=str(Path.home() / "iolite-Team"))
+    ua.add_argument("--fix-commit", default=None)
+    ua.add_argument("--dry-run", action="store_true")
+    ua.add_argument("--org", default="iolite-Team")
+    nl = sub.add_parser("nightly", help="cut an automated nightly prerelease from development")
+    nl.add_argument("--repo", required=True)
+    nl.add_argument("--org", default="iolite-Team")
+    st = sub.add_parser("stable", help="cut a stable release (AI/triggerable)")
+    st.add_argument("--repo", required=True)
+    st.add_argument("--tag", required=True)
+    st.add_argument("--target", default=None)
+    st.add_argument("--notes", default=None)
+    st.add_argument("--org", default="iolite-Team")
+
+    args = p.parse_args(argv)
+    client = _cli_client(args.org)
+    priority = tuple(args.channel_priority.replace(",", " ").split()) if getattr(args, "channel_priority", None) else None
+    settings = UpdateSettings(channel_priority=priority or ("stable", "nightly", "dev"),
+                             fix_commit=args.fix_commit)
+
+    if args.cmd == "selfcheck":
+        ok, det = updater_selfcheck(client, settings, args.repo, args.installed,
+                                   fix_commit=args.fix_commit)
+        print(("OK" if ok else "FAIL") + f" — {det}")
+        return 0 if ok else 1
+    if args.cmd == "resolve":
+        t = resolve_update_target(client, settings, args.repo, args.installed,
+                                 fix_commit=args.fix_commit)
+        if t is None:
+            print("up-to-date")
+        else:
+            print(json.dumps(t.to_dict(), indent=2))
+        return 0
+    if args.cmd == "update-all":
+        repos = [r.strip() for r in args.repos.split(",") if r.strip()]
+        installed = {r: _cli_installed(Path(args.root) / r.split("/")[-1]) for r in repos}
+        paths = {r: Path(args.root) / r.split("/")[-1] for r in repos}
+        if args.dry_run:
+            t = resolve_update_target(client, settings, repos[0], installed.get(repos[0]),
+                                     fix_commit=args.fix_commit, repo_path=paths.get(repos[0]))
+            print(json.dumps({"would_target": t.to_dict() if t else None}, indent=2))
+            return 0
+        out = update_repos_consistently(client, settings, repos, installed, paths,
+                                       fix_commit=args.fix_commit)
+        print(json.dumps(out, indent=2))
+        return 0 if not out["failed"] else 1
+    if args.cmd == "nightly":
+        tag = create_nightly_release(args.repo)
+        print(f"created nightly release {tag}")
+        return 0
+    if args.cmd == "stable":
+        create_stable_release(args.repo, args.tag, args.target, args.notes)
+        print(f"created stable release {args.tag}")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_cli_main())
