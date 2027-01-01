@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from .config import ACTIVITY_NAMES, Settings
+from .multi_agent import run_multi_agent, run_multi_agent_once
 from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
 from .registry import load_registry_checked
@@ -516,7 +517,19 @@ def main(argv: list[str] | None = None) -> int:
         try:
             while True:
                 try:
-                    result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue)
+                    if settings.multi_agent and settings.agent_settings is not None:
+                        result = run_multi_agent(settings, gh, providers, wf.state,
+                                                log.info, stop_event=None)
+                        for name, r in result.runs.items():
+                            if r.errors:
+                                log.warning("agent %s: %d error(s): %s",
+                                            name, len(r.errors), r.errors[-1])
+                        exhausted = any(not r.ok for r in result.runs.values())
+                    else:
+                        result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue)
+                        exhausted = result["exhausted"]
+                        for a in result.get("actions", []):
+                            log.info("cycle: %s", a)
                 except TargetError as e:
                     log.error("invalid target — exiting: %s", e)
                     return 2
@@ -559,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
                                 log.info(f"update tick: {status}")
                         except Exception:
                             log.exception("update tick failed")
-                if result["exhausted"]:
+                if exhausted:
                     wake = earliest_provider_wake(wf.state, settings.retry_after_seconds)
                     log.warning("all providers exhausted — earliest provider retryable "
                                 "in %ss; sleeping %ss (cooldowns kept)", wake, wake)
@@ -571,6 +584,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
+        if settings.multi_agent and settings.agent_settings is not None:
+            result = run_multi_agent_once(settings, gh, providers, wf.state, log.info)
+            for name, r in result.runs.items():
+                status = "ok" if r.ok else "errors"
+                log.info("agent %s: %d run(s), %s", name, r.runs, status)
+            return 0
         result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue,
                               dry_run=args.dry_run)
     except TargetError as e:

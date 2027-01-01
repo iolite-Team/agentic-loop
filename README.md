@@ -701,6 +701,46 @@ cooldowns, test result, mutation state, exhausted/blocked/idle
 state, and redacted recent actions. See `tui/README.md` for the
 startup command, keyboard controls, and file contract.
 
+## Per-agent settings (`agent_settings.ini`)
+
+To run **multiple agents** with per-agent settings, keep an optional
+`agent_settings.ini` (INI, same style as `activities.ini`/`agents.ini`).
+Each section under `[agents]` is one agent:
+
+```ini
+[agents]
+[coder]
+work_type = work                    ; conversation|work|work_checker|
+                                   ; pr_checker|worker (or a comma list)
+models = work=opencode,kilo         ; optional per-work-type provider chain
+                                   ; override (empty = activities.ini routes)
+timeout_seconds = 1800              ; time per answer/action
+max_runs = 5                        ; runs before the agent ends its work
+                                   ; (0 = keep running until stopped)
+interval_seconds = 0                ; delay between runs
+enabled = true
+concurrency = 1                     ; parallel slots for this agent
+[pr-reviewer]
+work_type = pr_checker
+models = pr_checker=kilo,groq
+timeout_seconds = 900
+max_runs = 10
+interval_seconds = 30
+```
+
+Run the agents with `LOOP_MULTI_AGENT=1` (or point at another file with
+`LOOP_AGENT_SETTINGS_FILE=/path/to.ini`). With multi-agent mode the daemon
+runs every enabled agent concurrently; each agent uses its own work type,
+provider/model chain, per-answer timeout and run limit, and ends its work
+after `max_runs` runs (then the daemon re-runs them on the next tick). Cycles
+share the loop's provider cooldowns/state and are serialized with a lock
+(true per-agent parallelism with isolated worktrees is tracked in #100).
+
+Unknown work types, bad integers/booleans, or a missing `[agents]` section
+are reported via `Settings.agent_settings_error`; the loop then falls back to
+the classic single cycle instead of crashing. See `test_loop.py`
+(`TestAgentSettings`, `TestAgentRunner`, `TestAgentWorkflowWiring`).
+
 ## Agent registry (`agents.ini`)
 
 `agents.ini` is the canonical registry of which agent handles each
@@ -737,6 +777,9 @@ agentic_loop/
   status.py              `aloop info`: status collection + rendering
   cli.py                 aloop CLI entry (info/version)
   registry.py            agents.ini registry loading + validation
+  agent_settings.py      agent_settings.ini parsing/validation/defaults
+  agent_runner.py        concurrent per-agent scheduler
+  multi_agent.py         wires agent_settings.ini into the daemon/--once
   main.py                --doctor/--once/--daemon/--dry-run
   tui.py                 redacted TUI status/control contract (issue #38)
 install.sh               one-script deploy (deps, clone, env, schedule, doctor, aloop, TUI repo)
@@ -746,6 +789,8 @@ tui/                     standalone TUI project (agentic-loop-tui content)
 .env.example             provider keys + every LOOP_* setting
 activities.ini           per-activity provider routing (fallback order)
 agents.ini               canonical agent responsibility/action/permission registry
+agent_settings.ini       optional per-agent runtime settings (work type, models,
+                        timeout, run limit; see "Per-agent settings")
 messages.ini             static comment templates (kickoff "On it!")
 .env                     real keys — gitignored, local only
 runtime/                 state + logs — gitignored
