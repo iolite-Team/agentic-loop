@@ -2864,20 +2864,44 @@ class TestGitHubPagination(unittest.TestCase):
             items = g._api_list("repos/org/repo/issues?state=open&per_page=100")
         self.assertEqual(items, [{"number": 9}])
 
-    def test_list_open_issues_consumes_all_pages_and_sorts(self):
-        # Page 1 has the newer issue, page 2 the older one: created_at sort
-        # must still hold across the page boundary.
+    def _gh_issue(self, number, created_at, title="t", labels=None, assignees=None,
+                  author="alice", milestone=None):
+        return {
+            "number": number, "title": title, "body": "",
+            "labels": [{"name": l} for l in (labels or [])],
+            "assignees": [{"login": a} for a in (assignees or [])],
+            "createdAt": created_at, "updatedAt": created_at,
+            "url": f"https://example.com/{number}",
+            "author": {"login": author},
+            "milestone": {"title": milestone} if milestone else None,
+        }
+
+    def test_list_open_issues_uses_gh_issue_list_maps_and_sorts(self):
+        # Regression: list_open_issues must use the reliable `gh issue list`
+        # (the REST /issues endpoint can return an empty list and stall the
+        # fleet). Feeds the gh issue list --json shape, maps to the loop shape,
+        # sorts by created_at, and defensively drops any PR entry.
         g = gh_mod.GitHub("org")
-        p1 = [self._issue(10, "2026-01-02T00:00:00Z")]
-        p2 = [self._issue(11, "2026-01-01T00:00:00Z")]
-        with self._fake_run(json.dumps(p1) + json.dumps(p2)) as (_p, calls):
+        raw = [
+            self._gh_issue(10, "2026-01-02T00:00:00Z", title="newer",
+                           labels=["agent:working"], assignees=["bob"]),
+            self._gh_issue(11, "2026-01-01T00:00:00Z", title="older",
+                           author="carol", milestone="v1"),
+            dict(self._gh_issue(12, "2026-01-03T00:00:00Z"), pull_request={}),
+        ]
+        with self._fake_run(json.dumps(raw)) as (_p, calls):
             issues = g.list_open_issues("org/repo")
         self.assertEqual([it["number"] for it in issues], [11, 10])
-        self.assertIn("--paginate", calls[0])
-        # pull_request entries are filtered out
-        p1_pr = [dict(self._issue(12, "2026-01-05T00:00:00Z"), pull_request={})]
-        with self._fake_run(json.dumps(p1_pr)):
-            self.assertEqual(g.list_open_issues("org/repo"), [])
+        self.assertEqual(issues[0]["author"], "carol")
+        self.assertEqual(issues[0]["labels"], [])
+        self.assertEqual(issues[0]["assignees"], [])
+        self.assertEqual(issues[0]["milestone"], "v1")
+        self.assertEqual(issues[0]["html_url"], "https://example.com/11")
+        self.assertEqual(issues[1]["labels"], ["agent:working"])
+        self.assertEqual(issues[1]["assignees"], ["bob"])
+        joined = " ".join(" ".join(c) for c in calls)
+        self.assertIn("issue", " ".join(calls[0]))
+        self.assertNotIn("repos/org/repo/issues?state=open", joined)
 
     def test_list_open_milestones_multi_page(self):
         g = gh_mod.GitHub("org")

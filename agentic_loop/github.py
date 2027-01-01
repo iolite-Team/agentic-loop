@@ -114,21 +114,34 @@ class GitHub:
 
     # -- issues ---------------------------------------------------------------------
     def list_open_issues(self, repo: str) -> list[dict]:
-        items = self._api_list(f"repos/{repo}/issues?state=open&per_page=100")
+        # Use `gh issue list` rather than the REST /issues endpoint: the REST
+        # endpoint can return an empty list in some environments while
+        # `gh issue list` reliably returns every open issue. This feeds issue
+        # picking, backlog dedup and housekeeping, so a silent empty result
+        # would stall the whole fleet.
+        out = _run(["gh", "issue", "list", "--repo", repo, "--state", "open",
+                    "--limit", "1000",
+                    "--json",
+                    "number,title,body,labels,assignees,createdAt,updatedAt,url,milestone,author"])
+        try:
+            raw = json.loads(out) if out.strip() else []
+        except json.JSONDecodeError:
+            return []
         issues = []
-        for it in items:
-            if "pull_request" in it:
+        for it in raw:
+            if "pull_request" in it:  # defensive; gh issue list excludes PRs
                 continue
             issues.append({
                 "number": it["number"], "title": it.get("title", ""),
                 "body": it.get("body") or "",
-                "author": (it.get("user") or {}).get("login", ""),
+                "author": (it.get("author") or {}).get("login", ""),
                 "labels": [l.get("name", "") for l in it.get("labels", [])],
                 "assignees": [a.get("login", "") for a in it.get("assignees", [])],
-                "milestone": (it.get("milestone") or {}).get("title"),
-                "created_at": it.get("created_at", ""),
-                "updated_at": it.get("updated_at", ""),
-                "html_url": it.get("html_url", ""),
+                "milestone": ((it.get("milestone") or {}).get("title")
+                              if it.get("milestone") else None),
+                "created_at": it.get("createdAt", ""),
+                "updated_at": it.get("updatedAt", ""),
+                "html_url": it.get("url", ""),
             })
         return sorted(issues, key=lambda i: i["created_at"])
 
