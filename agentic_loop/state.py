@@ -127,23 +127,30 @@ class State:
 
     def provider_cooldown_until(self, name: str, model: str | None = None) -> float:
         providers = self.data.get("providers", {})
-        # model-specific key first; fall back to legacy provider-wide key
+        legacy = float(providers.get(name, {}).get("exhausted_until", 0))
         if model:
             key = self._provider_key(name, model)
-            if key in providers:
-                return float(providers[key].get("exhausted_until", 0))
-        return float(providers.get(name, {}).get("exhausted_until", 0))
+            # Honour both the model-specific and legacy provider-wide entries
+            # so old state.json data cannot be bypassed by a newer model key.
+            specific = (float(providers[key].get("exhausted_until", 0))
+                        if key in providers else 0.0)
+            return max(legacy, specific)
+        return legacy
 
     def provider_available(self, name: str, model: str | None = None, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         providers = self.data.get("providers", {})
         if model:
             return self.provider_cooldown_until(name, model) <= now
+        # A legacy provider-wide entry blocks every model on the provider.
+        legacy = float(providers.get(name, {}).get("exhausted_until", 0))
+        if legacy > now:
+            return False
         # No model specified: provider is available iff at least one of its
-        # model entries (or the legacy provider-wide entry) is not cooled.
+        # per-model entries is not cooled (an unlisted model is unknown here).
         untils = [float(v.get("exhausted_until", 0))
                   for k, v in providers.items()
-                  if k == name or k.startswith(f"{name}::")]
+                  if k.startswith(f"{name}::")]
         if not untils:
             return True
         return any(u <= now for u in untils)

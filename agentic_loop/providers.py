@@ -24,10 +24,20 @@ from .secrets import redact_text, scrub_known
 scrub = scrub_known
 
 EXHAUSTION_RE = re.compile(
-    r"rate.?limit|too many requests|\b429\b|quota|insufficient (credit|balance|funds|tokens?)|"
-    r"exceeded your current quota|billing|payment required|\b402\b|free (usage )?limit|"
+    r"rate.?limit|too many requests|"
+    r"(?:\b(?:http|status|error|code|response)\b[^\n]{0,20}\b429\b|"
+    r"\b429\b[^\n]{0,20}\b(?:too many|rate.?limit|error|status)\b)|"
+    r"(?:exceeded|over|out of|no|reached)\s+(?:your\s+|the\s+|current\s+)?quota|"
+    r"quota\s+(?:exceeded|limit|reached|error|exhausted)|"
+    r"insufficient (credit|balance|funds|tokens?|quota)|"
+    r"exceeded your current quota|"
+    r"billing[^\n]{0,30}(?:limit|reached|exhausted|error|required)|"
+    r"(?:error|failed)[^\n]{0,30}billing|payment required|"
+    r"(?:\b(?:http|status|error|code|response)\b[^\n]{0,20}\b402\b|"
+    r"\b402\b[^\n]{0,20}\b(?:payment|required|error)\b)|"
+    r"free (usage )?limit|"
     r"usage limit|limit exceeded|tokens? exhausted|no credits?|out of (credits|tokens|quota)|"
-    r"tokens per minute|\btpm\b|usage_limit|payment required|credits required|add credits",
+    r"tokens per minute|\btpm\b|usage_limit|credits required|add credits",
     re.IGNORECASE,
 )
 DEAD_RE = re.compile(
@@ -39,11 +49,47 @@ DEAD_RE = re.compile(
 )
 
 
+# Normal test-run output can mention words like "quota"/"billing"/"rate limit"
+# or a test count such as "Ran 429 tests in ..." without any provider failure.
+# Ignore these harness summary/result lines before looking for provider errors.
+_TEST_OUTPUT_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"Ran \d+ tests? in [\d.]+s"
+    r"|OK(?:\s*\([^)]*\))?"
+    r"|FAILED\s*\([^)]*\)"
+    r"|test result: (?:ok|FAILED)\b.*"
+    r"|Tests run:\s*\d+.*"
+    r"|(?:Tests|Test Suites):\s+.*"
+    r"|\d+ (?:tests?|examples?|specs?|passing|failing|passed|failed|skipped)\b.*"
+    r"|(?:all\s+)?(?:tests?|checks?)\s+(?:passed|succeeded|ok)\b.*"
+    r"|.*\b(?:tests?|checks?|suites?)\s+(?:passed|succeeded|ok)\b.*"
+    r"|(?:test\S*|\S+ \([\w.]+\))\s+\.\.\.\s+"
+    r"(?:ok|FAIL|ERROR|skipped(?:\s.*)?|expected failure|unexpected success)"
+    r"|\S.*\s+\.\.\.\s+"
+    r"(?:ok|FAIL|ERROR|skipped(?:\s.*)?|expected failure|unexpected success)"
+    r"|[^\s]+::[^\s]+\s+(?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b.*"
+    r"|(?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+[^\s]+::.*"
+    r"|test\S*\s+(?:passed|ok|failed)\b.*"
+    r"|(?:✓|✔|✗|×)\s+.*"
+    r"|--- (?:PASS|FAIL|SKIP):.*"
+    r"|ok\s+\d+\s+-\s+.*"
+    r"|ok\s+\S+\s+[\d.]+s\b.*"
+    r"|PASS"
+    r"|FAIL"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
 def classify_failure(text: str) -> str | None:
     """Return 'exhausted', 'dead', or None for agent output text."""
-    if EXHAUSTION_RE.search(text):
+    text = text or ""
+    lines = [line for line in text.splitlines()
+             if not _TEST_OUTPUT_LINE_RE.match(line)]
+    meaningful = "\n".join(lines)
+    if EXHAUSTION_RE.search(meaningful):
         return "exhausted"
-    if DEAD_RE.search(text):
+    if DEAD_RE.search(meaningful):
         return "dead"
     return None
 
@@ -423,9 +469,11 @@ _PROVIDER_ALIASES = {
 
 def _expand_token(token: str, providers: list[Provider]) -> list[Provider]:
     """Resolve an activities.ini token to built providers, in chain order."""
-    by_name = {p.name: p for p in providers}
+    by_name: dict[str, list[Provider]] = {}
+    for p in providers:
+        by_name.setdefault(p.name, []).append(p)
     if token in by_name:
-        return [by_name[token]]
+        return list(by_name[token])
     key = _PROVIDER_ALIASES.get(token.lower(), token.lower())
     return [p for p in providers if p.name.split("-", 1)[-1] == key]
 
@@ -435,8 +483,8 @@ def providers_for_activity(activity: str, providers: list[Provider],
     """Ordered providers for one activity, with per-activity model overrides.
 
     Unknown/absent activity routes fall back to the full provider chain.
-    Cooldown state is keyed by base provider name, so exhaustion is
-    shared across activities.
+    Cooldown state is keyed by (provider, model), so one exhausted model
+    does not block other models on the same provider.
     """
     entries = (routes or {}).get(activity)
     if not entries:
@@ -515,10 +563,16 @@ def run_provider(provider: Provider, prompt: str, cwd: Path, base_env: dict,
     finally:
         cleanup()
     combined = (out or "") + "\n" + (err or "")
-    classification = classify_failure(combined)
-    ok = (rc == 0 and classification is None)
-    if not ok and classification is None:
-        classification = "error"
+    # A zero exit code is a successful run. Agent stdout may include the
+    # project's own test output (e.g. "Ran 429 tests ... OK" or test names
+    # mentioning quota/rate limits), which must not cool down the provider.
+    if rc == 0:
+        ok, classification = True, None
+    else:
+        classification = classify_failure(combined)
+        ok = False
+        if classification is None:
+            classification = "error"
     secrets = list(provider.inject_values.values())
     # Pattern redaction catches token formats the injected env does not know
     # about (e.g. a gh token printed by a CLI); known-value scrubbing catches
