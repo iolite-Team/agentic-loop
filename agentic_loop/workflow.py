@@ -456,7 +456,9 @@ _LOG_ERROR_RE = re.compile(
 _LOG_NOISE_RE = re.compile(
     r"skip .*failed recently|retry after|stashed dirty worktree|worktree dirty,?"
     r"|recovered .*stashed|auto-deferred|deferred after|no changes|"
-    r"nothing to commit|Already up\.to\.date", re.I)
+    r"nothing to commit|Already up\.to\.date|"
+    r"profile status (?:publish failed|not updated)|leaving status unchanged|"
+    r"gh api --method post", re.I)
 _LOG_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 _LOG_NOISE_CHARS_RE = re.compile(r"\b[0-9a-f]{7,}\b|\b\d+\b|/[\w./-]+\.(?:log|py|rs|ts|js|pyi|json|toml|yaml|yml|cfg|ini)\b")
 

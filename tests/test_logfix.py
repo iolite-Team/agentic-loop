@@ -170,3 +170,20 @@ def test_run_logfix_cycle_dry_run_no_selffix(monkeypatch):
         assert res["exhausted"] is False
         assert fake.gh._n == 0  # dry run creates nothing
         assert not any("self-fixed" in a for a in res["actions"])
+
+def test_scan_log_errors_excludes_profile_status_noise(monkeypatch):
+    import agentic_loop.workflow as wf
+    monkeypatch.setattr(wf, "sync_repos", lambda *a, **k: [])
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        log = tmp / "agentic-loop.log"
+        log.write_text(
+            "2027-01-01 12:00:00 INFO profile status publish failed (leaving status unchanged): command failed (1): gh api --method POST\n"
+            "2027-01-01 12:00:01 INFO profile status not updated: command failed (1): gh api --method POST\n"
+            "2027-01-01 12:00:02 ERROR real boom failed 1 /a/b.py\n",
+        )
+        fake = FakeSelf()
+        errs = fake._scan_log_errors([str(log)])
+        sigs = [e["signature"] for e in errs]
+        assert not any("profile status" in s for s in sigs)
+        assert any("real boom" in s for s in sigs)
