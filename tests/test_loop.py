@@ -1681,6 +1681,64 @@ class TestIssuePreferencePolicy(unittest.TestCase):
         self.assertIn("preferred: bug", text)
         self.assertIn("priority=low", text)
 
+    def test_issue_linked_by_open_pr_body_is_skipped(self):
+        # An issue already referenced by an open PR ("Closes #N" in the PR
+        # body, from any loop instance) is not re-picked when the
+        # issue-skip policy is on — the PR-feedback path owns it instead.
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True)
+        linked = self._issue(1, ["priority: critical"], "2026-01-01T00:00:00Z")
+        free = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [linked, free]
+        gh.prs[repo] = [{"number": 90, "body": "Closes #1", "head_ref": "fix/90-other"}]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_issue_linked_by_open_pr_branch_is_skipped(self):
+        # A <type>/<N>-... head branch links the same issue even when the
+        # PR body carries no Closes ref.
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True)
+        linked = self._issue(1, ["priority: critical"], "2026-01-01T00:00:00Z")
+        free = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [linked, free]
+        gh.prs[repo] = [{"number": 91, "body": "", "head_ref": "feat/1-counter-ui"}]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 2)
+
+    def test_pr_linked_issue_not_skipped_when_skip_policy_off(self):
+        # Default behaviour is unchanged: with LOOP_ALLOW_ISSUE_SKIP off,
+        # a PR-linked issue remains pickable on its normal ranking.
+        wf, gh, repo, _logs = self._setup()
+        linked = self._issue(1, ["priority: critical"], "2026-01-01T00:00:00Z")
+        free = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [linked, free]
+        gh.prs[repo] = [{"number": 90, "body": "Closes #1", "head_ref": "fix/1-x"}]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 1)
+
+    def test_all_pr_linked_issues_returns_none(self):
+        wf, gh, repo, _logs = self._setup(allow_issue_skip=True)
+        gh.issues[repo] = [self._issue(1, ["priority: critical"], "2026-01-01T00:00:00Z")]
+        gh.prs[repo] = [{"number": 90, "body": "fixes #1", "head_ref": "fix/90-other"}]
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertIsNone(wf._pick_issue(repo, "loop-bot", now=now))
+
+    def test_pr_enrichment_failure_fails_open(self):
+        # PR enrichment must never break picking: if listing open PRs
+        # fails, the issue is still picked (and the failure is logged).
+        wf, gh, repo, logs = self._setup(allow_issue_skip=True)
+        linked = self._issue(1, ["priority: critical"], "2026-01-01T00:00:00Z")
+        free = self._issue(2, ["priority: low"], "2026-01-10T00:00:00Z")
+        gh.issues[repo] = [linked, free]
+
+        def boom(_repo):
+            raise RuntimeError("boom")
+
+        gh.list_open_prs = boom
+        now = datetime(2026, 1, 20, tzinfo=timezone.utc)
+        self.assertEqual(wf._pick_issue(repo, "loop-bot", now=now)["number"], 1)
+        self.assertIn("PR-link enrichment failed", "\n".join(logs))
+
+
 class TestHousekeeping(unittest.TestCase):
     def _setup(self, **overrides):
         tmp = tempfile.mkdtemp()
