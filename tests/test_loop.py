@@ -477,6 +477,17 @@ class TestConfigAndProviders(unittest.TestCase):
         self.assertEqual(classify_failure("Model unavailable: openrouter/auto"), "dead")
         self.assertEqual(classify_failure("You need to sign in to use this model"), "dead")
         self.assertIsNone(classify_failure("all tests passed"))
+        # Normal test-run output is not a provider quota/rate-limit signal,
+        # even when a test count or test name happens to contain a keyword.
+        self.assertIsNone(classify_failure(
+            "test_rate_limit (tests.test_loop.T.test_rate_limit) ... ok\n"
+            "Ran 429 tests in 0.429s\n\nOK"))
+        self.assertIsNone(classify_failure(
+            "Tests: 429 passed, 429 total\nTest Suites: 1 passed, 1 total"))
+        self.assertIsNone(classify_failure(
+            "tests/test_quota.py::test_rate_limit PASSED\n"
+            "test rate limit handling ... ok\n"
+            "billing tests passed"))
         self.assertEqual(scrub("key is sekret123 ok", ["sekret123"]), "key is *** ok")
 
     def test_write_custom_provider_config(self):
@@ -518,6 +529,17 @@ class TestConfigAndProviders(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.classification, "exhausted")
         self.assertNotIn("sekret123", res.output_tail)
+
+    def test_run_provider_success_not_misclassified_from_test_output(self):
+        p = Provider(name="opencode-x", cli="opencode", cli_path="/fake/opencode",
+                     model="m/x")
+        res = run_provider(
+            p, "hi", Path("/tmp"), {}, 60,
+            runner=lambda cmd, cwd, env, t: (
+                0, "Ran 429 tests in 1.2s\nOK\n"
+                   "test_rate_limit_quota ... ok\nbilling check passed", ""))
+        self.assertTrue(res.ok)
+        self.assertIsNone(res.classification)
 
 
 class TestPureHelpers(unittest.TestCase):
@@ -706,6 +728,115 @@ class TestProviderRotation(unittest.TestCase):
             with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
                 with self.assertRaises(workflow_mod.AllProvidersExhausted):
                     wf._run_agent("prompt", home)
+
+    def test_cooldowns_are_isolated_per_model_and_legacy_keys_still_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = State(Path(td) / "state.json")
+            now = time.time()
+            state.mark_provider_exhausted("p1", 3600, "quota", model="m1")
+            self.assertFalse(state.provider_available("p1", "m1"))
+            self.assertTrue(state.provider_available("p1", "m2"))
+            self.assertEqual(state.provider_cooldown_until("p1", "m2"), 0)
+
+            # Legacy state.json provider-wide keys remain honoured, even when
+            # a newer model-specific entry also exists.
+            legacy = State(Path(td) / "legacy.json")
+            legacy.data = {"providers": {
+                "p1": {"exhausted_until": now + 600, "last_reason": "quota"}}}
+            self.assertFalse(legacy.provider_available("p1"))
+            self.assertFalse(legacy.provider_available("p1", "m1"))
+            legacy.data["providers"]["p1::m1"] = {
+                "exhausted_until": now - 10, "last_reason": "old"}
+            self.assertFalse(legacy.provider_available("p1", "m1"))
+            legacy.data["providers"]["p1"]["exhausted_until"] = now - 10
+            self.assertTrue(legacy.provider_available("p1", "m1"))
+
+    def test_rotation_between_models_on_same_provider(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "org"
+            home.mkdir()
+            settings = Settings(
+                repo_root=Path(td), env={}, home=home, operator="loop-bot",
+                activity_routes={"coding": [("p1", "m1"), ("p1", "m2")]})
+            state = State(Path(td) / "state.json")
+            p1a = Provider(name="p1", cli="opencode", cli_path="/fake/opencode",
+                           model="m1")
+            p1b = Provider(name="p1", cli="opencode", cli_path="/fake/opencode",
+                           model="m2")
+            wf = Workflow(settings, FakeGitHub(), [p1a, p1b], state,
+                          log=lambda *a: None)
+            called = []
+
+            def fake_run(provider, prompt, cwd, env, timeout):
+                called.append(provider.model)
+                if provider.model == "m1":
+                    return AgentResult(False, "p1", 1, "exhausted", "429 rate limit")
+                return AgentResult(True, "p1", 0, None, "done")
+
+            with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
+                res = wf._run_agent("prompt", home)
+            self.assertTrue(res.ok)
+            self.assertEqual(called, ["m1", "m2"])
+            self.assertFalse(state.provider_available("p1", "m1"))
+            self.assertTrue(state.provider_available("p1", "m2"))
+
+    def test_cooling_model_is_skipped_for_other_model_on_same_provider(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "org"
+            home.mkdir()
+            settings = Settings(
+                repo_root=Path(td), env={}, home=home, operator="loop-bot",
+                activity_routes={"coding": [("p1", "m1"), ("p1", "m2")]})
+            state = State(Path(td) / "state.json")
+            state.mark_provider_exhausted("p1", 3600, "quota", model="m1")
+            p1a = Provider(name="p1", cli="opencode", cli_path="/fake/opencode",
+                           model="m1")
+            p1b = Provider(name="p1", cli="opencode", cli_path="/fake/opencode",
+                           model="m2")
+            wf = Workflow(settings, FakeGitHub(), [p1a, p1b], state,
+                          log=lambda *a: None)
+            called = []
+
+            def fake_run(provider, prompt, cwd, env, timeout):
+                called.append(provider.model)
+                return AgentResult(True, "p1", 0, None, "done")
+
+            with mock.patch.object(workflow_mod, "run_provider", side_effect=fake_run):
+                res = wf._run_agent("prompt", home)
+            self.assertTrue(res.ok)
+            self.assertEqual(called, ["m2"])
+
+    def test_all_configured_models_cooling_raises_without_running(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "org"
+            home.mkdir()
+            settings = Settings(
+                repo_root=Path(td), env={}, home=home, operator="loop-bot",
+                activity_routes={"coding": [("p1", "m1"), ("p1", "m2")]})
+            state = State(Path(td) / "state.json")
+            state.mark_provider_exhausted("p1", 3600, "quota", model="m1")
+            state.mark_provider_exhausted("p1", 3600, "quota", model="m2")
+            p1a = Provider(name="p1", cli="opencode", cli_path="/fake/opencode",
+                           model="m1")
+            p1b = Provider(name="p1", cli="opencode", cli_path="/fake/opencode",
+                           model="m2")
+            wf = Workflow(settings, FakeGitHub(), [p1a, p1b], state,
+                          log=lambda *a: None)
+            with mock.patch.object(workflow_mod, "run_provider") as run:
+                with self.assertRaises(workflow_mod.AllProvidersExhausted):
+                    wf._run_agent("prompt", home)
+            run.assert_not_called()
+
+    def test_duplicate_provider_names_expand_all_configured_models(self):
+        def prov(name, model):
+            return Provider(name=name, cli="opencode", cli_path="/fake/x", model=model)
+        providers = [prov("opencode-google", "gg/m1"),
+                     prov("opencode-google", "gg/m2")]
+        chain = providers_for_activity("coding", providers,
+                                       {"coding": [("opencode-google", "")]})
+        self.assertEqual([(p.name, p.model) for p in chain],
+                         [("opencode-google", "gg/m1"),
+                          ("opencode-google", "gg/m2")])
 
 
 # ---------------------------------------------------------------------------
@@ -3092,6 +3223,16 @@ class TestSmartCooldowns(unittest.TestCase):
         class Empty:
             data = {}
         self.assertEqual(earliest_provider_wake(Empty(), 900), 900)
+
+        class PerModel:
+            data = {"providers": {
+                "p::m1": {"exhausted_until": now + 120},
+                "p::m2": {"exhausted_until": now + 3600},
+                "q::m1": {"exhausted_until": now - 5},
+            }}
+        wake = earliest_provider_wake(PerModel(), 3600)
+        self.assertLessEqual(wake, 180)
+        self.assertGreaterEqual(wake, 60)
 
 
 class TestRepoScopedSync(unittest.TestCase):
