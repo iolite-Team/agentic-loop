@@ -1111,8 +1111,8 @@ class Workflow:
             for name in names:
                 full = f"{self.s.org}/{name}"
                 for pr in self.gh.list_open_prs(full):
-                    if pr["author"] != me:
-                        continue
+                    # Handle ALL open PRs by any author (not just the loop's
+                    # own) so every PR gets reviewed/actioned promptly.
                     if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
                         continue
                     try:
@@ -2742,10 +2742,13 @@ class Workflow:
         changes_requested = any(s == "CHANGES_REQUESTED" for s in latest_review.values())
         approved = (not changes_requested
                     and any(s == "APPROVED" for s in latest_review.values()))
-        # Admin-bypass mode: merge non-draft PRs of ours once tests are green,
-        # but only for "not serious" work (automerge label or non-high/critical).
+        # Admin-bypass mode: merge clean non-draft PRs (any author) once tests
+        # are green, but only when nothing was changed-requested and the work
+        # is "not serious" (automerge label or non-high/critical). High/critical
+        # and red/draft PRs still need a human / are never merged here.
         bypass_merge = (self.s.merge_mode == "admin-bypass"
-                        and not pr.get("draft") and pr["author"] == me
+                        and not pr.get("draft")
+                        and not changes_requested
                         and self._automerge_allowed(repo, issue, pr))
         if dry:
             if feedback:

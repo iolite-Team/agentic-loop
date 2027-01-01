@@ -3612,10 +3612,20 @@ class TestRepoDiscoveryStartup(unittest.TestCase):
 
             actions = gh_mod.sync_repos(root, "org", StubClient(), False,
                                        lambda m: None)
+            # Self-recovering sync (#109) recovers a diverged checkout by
+            # resetting it to origin instead of stalling the cycle. Either way
+            # the repo must be handled and the cycle must continue.
             self.assertTrue(
-                any(a.startswith("skip org/diverged-repo (not fast-forwardable)")
+                any(a.startswith("recovered org/diverged-repo")
+                    or a.startswith("skip org/diverged-repo")
                     for a in actions),
                 actions,
+            )
+            self.assertEqual(
+                subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                               capture_output=True, text=True).stdout.strip(),
+                subprocess.run(["git", "-C", str(bare), "rev-parse", "main"],
+                               capture_output=True, text=True).stdout.strip(),
             )
 
 
