@@ -782,12 +782,39 @@ class Workflow:
     # -- machine-readable status for `aloop info` (best-effort, never fatal) -----
     def _status_update(self, **fields) -> None:
         try:
-            self.state.record_status(**fields)
+            self.state.record_status(**self._feed_fields(fields))
         except Exception as e:  # status telemetry must never break a cycle
             self.log(f"status recording failed (continuing): {e}")
 
+    def _feed_fields(self, fields: dict) -> dict:
+        """Issue #101: non-feed work types don't publish the live activity feed.
+
+        Agents whose work type isn't in ``settings.feed_work_types`` still run
+        and log, but must not overwrite the shared activity/provider/
+        current-work feed (reserved for worker-type agents).
+        """
+        work_type = getattr(self.s, "agent_work_type", None)
+        if work_type is None:
+            return fields
+        if work_type in getattr(self.s, "feed_work_types", ("worker",)):
+            return fields
+        filtered = dict(fields)
+        for key in ("activity", "provider", "current_work"):
+            filtered.pop(key, None)
+        return filtered
+
+    def _feed_allowed(self) -> bool:
+        """Issue #101: whether this agent may publish the shared activity feed."""
+        work_type = getattr(self.s, "agent_work_type", None)
+        if work_type is None:
+            return True
+        return work_type in getattr(self.s, "feed_work_types", ("worker",))
+
     def _status_cycle_started(self, dry_run: bool) -> None:
         if dry_run:
+            return
+        if not self._feed_allowed():
+            # Non-feed agent: don't clear the worker's live feed.
             return
         try:
             self.state.cycle_started(__version__)

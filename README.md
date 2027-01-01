@@ -730,16 +730,40 @@ interval_seconds = 30
 
 Run the agents with `LOOP_MULTI_AGENT=1` (or point at another file with
 `LOOP_AGENT_SETTINGS_FILE=/path/to.ini`). With multi-agent mode the daemon
-runs every enabled agent concurrently; each agent uses its own work type,
+runs every configured agent concurrently; each agent uses its own work type,
 provider/model chain, per-answer timeout and run limit, and ends its work
 after `max_runs` runs (then the daemon re-runs them on the next tick). Cycles
 share the loop's provider cooldowns/state and are serialized with a lock
 (true per-agent parallelism with isolated worktrees is tracked in #100).
 
-Unknown work types, bad integers/booleans, or a missing `[agents]` section
-are reported via `Settings.agent_settings_error`; the loop then falls back to
-the classic single cycle instead of crashing. See `test_loop.py`
-(`TestAgentSettings`, `TestAgentRunner`, `TestAgentWorkflowWiring`).
+**Fleet counts (issue #100).** An optional `[work_types]` section sets how
+many agents of each work type to run; types not listed fall back to 1
+(`worker` defaults to 3). Explicit `[agents.*]` entries always run too, and
+name collisions with a generated `<work_type>-<n>` are skipped:
+
+```ini
+[work_types]
+worker = 3
+work = 1
+```
+
+**Worker-only activity feed (issue #101).** Only `worker`-type agents publish
+the shared activity/status feed (`activity`/`provider`/`current_work`);
+`conversation`, `work_checker` and `pr_checker` agents still run and log but
+don't overwrite the feed. Change the set with the
+`LOOP_FEED_WORK_TYPES` env var (comma-separated work types, default
+`worker`).
+
+**Repo discovery (issue #102).** Before the first cycle the loop runs
+`repo_discovery_script` (default `scripts/discover_repos.py`, or the built-in
+`sync_repos`) to clone any missing org repos, so agents always see the full
+org checkout.
+
+Unknown work types, bad integers/booleans, or a missing `[agents]`/`[work_types]`
+section are reported via `Settings.agent_settings_error`; the loop then falls
+back to the classic single cycle instead of crashing. See `test_loop.py`
+(`TestAgentSettings`, `TestAgentRunner`, `TestAgentWorkflowWiring`,
+`TestWorkTypeCounts`, `TestWorkerOnlyFeed`, `TestRepoDiscoveryStartup`).
 
 ## Agent registry (`agents.ini`)
 

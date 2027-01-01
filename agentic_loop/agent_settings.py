@@ -63,6 +63,10 @@ class Agent:
 class AgentSettingsFile:
     path: Path
     agents: list[Agent]
+    # Optional per-work-type fleet counts (issue #100): default 1 each,
+    # workers default to 3. When present these expand into concrete agents
+    # (via build_fleet) in addition to any explicit [agents.*] entries.
+    work_type_counts: dict[str, int] = field(default_factory=dict)
 
     def get(self, name: str) -> Agent | None:
         for agent in self.agents:
@@ -127,14 +131,16 @@ def parse_agent_settings_text(text: str, path: Path | None = None) -> AgentSetti
     except configparser.Error as exc:
         raise AgentSettingsError(f"could not parse agent settings: {exc}") from exc
 
-    if not cp.has_section("agents"):
-        raise AgentSettingsError("agent settings file has no [agents] section")
+    if not cp.has_section("agents") and not cp.has_section("work_types"):
+        raise AgentSettingsError(
+            "agent settings file needs an [agents] or [work_types] section")
 
     agents: list[Agent] = []
     for section in cp.sections():
         # Support both the grouped form [agents.<name>] and a flat
-        # [<name>] under the optional [agents] header.
-        if section == "agents":
+        # [<name>] under the optional [agents] header. The [work_types]
+        # section holds fleet counts, not an agent.
+        if section in ("agents", "work_types"):
             continue
         name = section[len("agents."):] if section.startswith("agents.") else section
         name = name.strip()
@@ -188,9 +194,34 @@ def parse_agent_settings_text(text: str, path: Path | None = None) -> AgentSetti
             concurrency=concurrency,
         ))
 
-    if not agents:
+    if not agents and not cp.has_section("work_types"):
         raise AgentSettingsError("agent settings file has no agents under [agents]")
-    return AgentSettingsFile(path=path or Path(DEFAULT_AGENT_SETTINGS_PATH), agents=agents)
+
+    # Optional per-work-type fleet counts (issue #100). Keys are work types,
+    # values are how many agents of that type to run. Defaults are applied
+    # by build_fleet when a work type is absent.
+    work_type_counts: dict[str, int] = {}
+    if cp.has_section("work_types"):
+        for work_type, raw in cp.items("work_types"):
+            work_type = work_type.strip()
+            if not work_type:
+                raise AgentSettingsError("work_types section has an empty work type")
+            if work_type not in WORK_TYPE_NAMES:
+                raise AgentSettingsError(
+                    f"work_types: unknown work type {work_type!r} "
+                    f"(expected one of: {', '.join(WORK_TYPE_NAMES)})")
+            try:
+                count = int(str(raw).strip())
+            except (TypeError, ValueError):
+                raise AgentSettingsError(
+                    f"work_types: {work_type} count must be an integer, got {raw!r}")
+            if count < 0:
+                raise AgentSettingsError(
+                    f"work_types: {work_type} count must be >= 0")
+            work_type_counts[work_type] = count
+
+    return AgentSettingsFile(path=path or Path(DEFAULT_AGENT_SETTINGS_PATH),
+                             agents=agents, work_type_counts=work_type_counts)
 
 
 def load_agent_settings(path: Path) -> AgentSettingsFile:
@@ -201,3 +232,39 @@ def load_agent_settings(path: Path) -> AgentSettingsFile:
     except OSError as exc:
         raise AgentSettingsError(f"could not read {path}: {exc}") from exc
     return parse_agent_settings_text(text, path=path)
+
+
+# Default fleet counts when a work type is not otherwise specified
+# (issue #99: one of each, workers get three).
+DEFAULT_WORK_TYPE_COUNTS: dict[str, int] = {
+    "conversation": 1, "work": 1, "work_checker": 1,
+    "pr_checker": 1, "worker": 3,
+}
+
+
+def build_fleet(settings_file: AgentSettingsFile,
+                default_counts: dict[str, int] | None = None) -> list[Agent]:
+    """Expand a settings file into concrete agents.
+
+    Explicit ``[agents.*]`` entries are kept as-is. If the file defines
+    ``[work_types]`` counts (or ``default_counts`` is given), additional
+    agents are generated per work type, named ``<work_type>-<index>``,
+    using the defaults (no model overrides, loop timeout, unlimited runs).
+    This implements issue #100's "configurable counts (default 1 each
+    except workers)" while still allowing fully-custom named agents.
+    """
+    fleet = list(settings_file.agents)
+    if not settings_file.work_type_counts:
+        # No counts defined: run exactly the explicit agents (if any).
+        return fleet
+    counts = dict(settings_file.work_type_counts)
+    for work_type, count in (default_counts or DEFAULT_WORK_TYPE_COUNTS).items():
+        counts.setdefault(work_type, count)
+    for work_type in sorted(counts):
+        count = counts[work_type]
+        for i in range(1, count + 1):
+            name = f"{work_type}-{i}"
+            if any(a.name == name for a in fleet):
+                continue  # explicit agent already owns this name
+            fleet.append(Agent(name=name, work_types=(work_type,)))
+    return fleet

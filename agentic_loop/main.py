@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from .config import ACTIVITY_NAMES, Settings
-from .multi_agent import run_multi_agent, run_multi_agent_once
+from .multi_agent import ensure_repos_discovered, run_multi_agent, run_multi_agent_once
 from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
 from .registry import load_registry_checked
@@ -514,6 +514,9 @@ def main(argv: list[str] | None = None) -> int:
                 log.info(f"startup: pending update {pending.get('version')} verified healthy")
         except Exception:
             log.exception("startup update health check failed")
+        if settings.multi_agent and settings.agent_settings is not None:
+            # Issue #102: clone missing org repos before agents start.
+            ensure_repos_discovered(settings, gh, log.info)
         try:
             while True:
                 try:
@@ -585,6 +588,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if settings.multi_agent and settings.agent_settings is not None:
+            # Issue #102: discover/clone missing org repos before agents run.
+            ensure_repos_discovered(settings, gh, log.info)
             result = run_multi_agent_once(settings, gh, providers, wf.state, log.info)
             for name, r in result.runs.items():
                 status = "ok" if r.ok else "errors"

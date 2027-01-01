@@ -12,7 +12,9 @@ import tempfile
 import threading
 import time
 import unittest
+import contextlib
 from contextlib import contextmanager
+import dataclasses
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,10 +24,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentic_loop.config import Settings, parse_activities_text, parse_env_text
 from agentic_loop.agent_settings import (
-    Agent, AgentSettingsError, load_agent_settings, parse_agent_settings_text,
+    Agent, AgentSettingsError, build_fleet, load_agent_settings,
+    parse_agent_settings_text,
 )
 from agentic_loop.agent_runner import AgentRunner, run_agents
 from agentic_loop.multi_agent import (WORK_TYPE_ACTIVITIES, build_agent_workflow,
+                                     build_agents, ensure_repos_discovered,
                                      run_multi_agent, run_multi_agent_once)
 from agentic_loop.prompts import (
     build_issue_cleanup_prompt,
@@ -3219,6 +3223,31 @@ class TestAgentSettingsWiring(unittest.TestCase):
             self.assertFalse(s.multi_agent)
             self.assertIsNone(s.agent_settings)
 
+    def test_feed_work_types_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "agent_settings.ini").write_text(
+                "[work_types]\nworker = 2\n", encoding="utf-8")
+            s = Settings.from_env(Path(td), env={
+                "LOOP_MULTI_AGENT": "1", "LOOP_FEED_WORK_TYPES": "worker,work"})
+            self.assertEqual(s.feed_work_types, ("worker", "work"))
+            # an unknown work type in the override is ignored (falls back)
+            s2 = Settings.from_env(Path(td), env={
+                "LOOP_MULTI_AGENT": "1", "LOOP_FEED_WORK_TYPES": "bogus"})
+            self.assertEqual(s2.feed_work_types, ("worker",))
+
+    def test_build_agents_expands_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Settings.from_env(Path(td), env={"LOOP_MULTI_AGENT": "1"})
+            s.agent_settings = parse_agent_settings_text(
+                "[work_types]\nworker = 2\n")
+            fleet = build_agents(s)
+            names = sorted(a.name for a in fleet)
+            self.assertIn("worker-1", names)
+            self.assertIn("worker-2", names)
+            # defaults filled for the other work types
+            self.assertIn("work-1", names)
+            self.assertEqual(len([a for a in fleet if a.work_types == ("worker",)]), 2)
+
 
 class TestAgentWorkflowWiring(unittest.TestCase):
     def _settings(self, tmp):
@@ -3311,6 +3340,120 @@ class TestAgentWorkflowWiring(unittest.TestCase):
             self.assertEqual(sorted(cycles), ["a", "b"])
             self.assertEqual(result.runs["a"].runs, 1)
             self.assertEqual(result.runs["b"].runs, 1)
+
+
+class TestWorkTypeCounts(unittest.TestCase):
+    def test_fleet_expands_counts(self):
+        sf = parse_agent_settings_text(
+            "[agents]\n[x]\nwork_type = work\n"
+            "[work_types]\nconversation = 2\nworker = 3\n")
+        fleet = build_fleet(sf)
+        names = sorted(a.name for a in fleet)
+        # explicit x plus conversation=2, worker=3, and defaults for the
+        # remaining work types (1 each, worker already overridden to 3)
+        self.assertEqual(names, ["conversation-1", "conversation-2",
+                                "pr_checker-1", "work-1", "work_checker-1",
+                                "worker-1", "worker-2", "worker-3", "x"])
+        workers = [a for a in fleet if a.work_types == ("worker",)]
+        self.assertEqual(len(workers), 3)
+
+    def test_fleet_default_counts_when_missing(self):
+        sf = parse_agent_settings_text("[work_types]\nwork = 2\n")
+        fleet = build_fleet(sf)
+        # work=2 plus defaults filled for the other work types
+        self.assertEqual(sorted(a.name for a in fleet),
+                         ["conversation-1", "pr_checker-1", "work-1", "work-2",
+                          "work_checker-1", "worker-1", "worker-2", "worker-3"])
+
+    def test_fleet_no_counts_returns_explicit_only(self):
+        sf = parse_agent_settings_text("[agents]\n[a]\nwork_type = work\n")
+        self.assertEqual([a.name for a in build_fleet(sf)], ["a"])
+
+    def test_fleet_skips_name_collisions(self):
+        sf = parse_agent_settings_text(
+            "[agents]\n[agents.work-1]\nwork_type = work\n"
+            "[work_types]\nwork = 3\n")
+        fleet = build_fleet(sf)
+        self.assertEqual([a.name for a in fleet if a.work_types == ("work",)],
+                         ["work-1", "work-2", "work-3"])
+
+
+class TestWorkerOnlyFeed(unittest.TestCase):
+    def _wf(self, tmp, work_type, feed=("worker",)):
+        s = Settings.from_env(Path(tmp), env={"LOOP_MULTI_AGENT": "1"})
+        s = dataclasses.replace(s, agent_work_type=work_type,
+                               feed_work_types=feed)
+        from agentic_loop.workflow import Workflow
+        return Workflow(s, FakeGitHub(), [], State(Path(tmp) / "state.json"),
+                       log=lambda *a: None)
+
+    def test_non_worker_does_not_publish_feed(self):
+        with tempfile.TemporaryDirectory() as td:
+            wf = self._wf(td, "conversation")
+            self.assertFalse(wf._feed_allowed())
+            wf._status_update(activity="comment_reply", provider="opencode-x",
+                              current_work="o/r#1")
+            st = wf.state.data.get("status", {})
+            self.assertNotIn("activity", st)
+            self.assertNotIn("provider", st)
+            self.assertNotIn("current_work", st)
+
+    def test_worker_publishes_feed(self):
+        with tempfile.TemporaryDirectory() as td:
+            wf = self._wf(td, "worker")
+            self.assertTrue(wf._feed_allowed())
+            wf._status_update(activity="coding", provider="opencode-x",
+                              current_work="o/r#1")
+            st = wf.state.data.get("status", {})
+            self.assertEqual(st.get("activity"), "coding")
+            self.assertEqual(st.get("provider"), "opencode-x")
+            self.assertEqual(st.get("current_work"), "o/r#1")
+
+    def test_cycle_started_not_clear_for_non_worker(self):
+        with tempfile.TemporaryDirectory() as td:
+            wf = self._wf(td, "work_checker")
+            # seed a feed entry
+            wf.state.set_current(work="o/r#1", activity="coding",
+                                provider="opencode-x")
+            wf._status_cycle_started(dry_run=False)
+            st = wf.state.data.get("status", {})
+            # feed preserved (not cleared by the non-worker agent)
+            self.assertEqual(st.get("activity"), "coding")
+            self.assertEqual(st.get("current_work"), "o/r#1")
+
+
+class TestRepoDiscoveryStartup(unittest.TestCase):
+    def test_ensure_repos_discovered_runs_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "discover.py"
+            script.write_text(
+                "import sys, os\nos.makedirs(sys.argv[2], exist_ok=True)\n"
+                "open(sys.argv[2] + '/called.txt', 'w').write('x')\n"
+                "print('discovered')\n",
+                encoding="utf-8")
+            s = Settings.from_env(root, env={"LOOP_MULTI_AGENT": "1"})
+            s = _replace_settings(s, repo_root=root,
+                                 repo_discovery_script="discover.py",
+                                 home=root / "home")
+            actions = ensure_repos_discovered(s, None, lambda m: None)
+            self.assertTrue((root / "home" / "called.txt").exists())
+            self.assertTrue(actions)
+
+    def test_ensure_repos_discovered_falls_back_to_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s = Settings.from_env(root, env={"LOOP_MULTI_AGENT": "1"})
+            s = _replace_settings(s, repo_root=root,
+                                 repo_discovery_script="missing.sh",
+                                 home=root / "home")
+            # no gh client -> sync_repos would fail; ensure it doesn't raise
+            actions = ensure_repos_discovered(s, None, lambda m: None)
+            self.assertIsInstance(actions, list)
+
+
+def _replace_settings(settings, **fields):
+    return dataclasses.replace(settings, **fields)
 
 
 if __name__ == "__main__":

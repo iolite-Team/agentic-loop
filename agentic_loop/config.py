@@ -268,6 +268,13 @@ class Settings:
     multi_agent: bool = False
     agent_settings: AgentSettingsFile | None = None
     agent_settings_error: str | None = None
+    # Issue #101: work types allowed to publish the shared activity feed.
+    # Non-worker agents still run but don't overwrite the feed with their
+    # activity/provider. Defaults to ("worker",).
+    feed_work_types: tuple[str, ...] = ("worker",)
+    # Set per-agent by multi_agent.build_agent_workflow; when set, the
+    # workflow only publishes the shared feed for feed work types.
+    agent_work_type: str | None = None
     max_agent_failures: int = 3  # failures before auto-defer kicks in
     # If the picked issue can't be done right now (agent failure, no changes),
     # move on to the next issue instead of ending the cycle; retry the failed
@@ -368,6 +375,13 @@ class Settings:
         # never auto-enabled so a checked-in example cannot silently
         # change runtime behavior.
         multi_agent = _bool(merged, "LOOP_MULTI_AGENT", bool(explicit))
+        feed_work_types = tuple(
+            t.strip() for t in merged.get("LOOP_FEED_WORK_TYPES", "worker").split(",")
+            if t.strip()) or ("worker",)
+        unknown_feed = [w for w in feed_work_types if w not in WORK_TYPE_NAMES]
+        if unknown_feed:
+            # Bad feed work type: ignore the override and keep the default.
+            feed_work_types = ("worker",)
         agent_settings: AgentSettingsFile | None = None
         agent_settings_error: str | None = None
         if multi_agent:
@@ -421,4 +435,5 @@ class Settings:
             multi_agent=multi_agent,
             agent_settings=agent_settings,
             agent_settings_error=agent_settings_error,
+            feed_work_types=feed_work_types,
         )
