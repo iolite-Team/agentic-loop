@@ -701,6 +701,92 @@ cooldowns, test result, mutation state, exhausted/blocked/idle
 state, and redacted recent actions. See `tui/README.md` for the
 startup command, keyboard controls, and file contract.
 
+## Per-agent settings (`agent_settings.ini`)
+
+To run **multiple agents** with per-agent settings, keep an optional
+`agent_settings.ini` (INI, same style as `activities.ini`/`agents.ini`).
+Each section under `[agents]` is one agent:
+
+```ini
+[agents]
+[coder]
+work_type = work                    ; conversation|work|work_checker|
+                                   ; pr_checker|triage|worker (or a list)
+models = work=opencode,kilo         ; optional per-work-type provider chain
+                                   ; override (empty = activities.ini routes)
+timeout_seconds = 1800              ; time per answer/action
+max_runs = 5                        ; runs before the agent ends its work
+                                   ; (0 = keep running until stopped)
+interval_seconds = 0                ; delay between runs
+enabled = true
+concurrency = 1                     ; parallel slots for this agent
+[pr-reviewer]
+work_type = pr_checker
+models = pr_checker=kilo,groq
+timeout_seconds = 900
+max_runs = 10
+interval_seconds = 30
+```
+
+Run the loop and it reads `agent_settings.ini` and starts every agent in
+it (however many you define — explicit sections and/or `[work_types]`
+counts). Multi-agent is **on by default** when the settings file exists;
+set `LOOP_MULTI_AGENT=0` to force the classic single cycle, or point at a
+different file with `LOOP_AGENT_SETTINGS_FILE=/path/to.ini`. If the file is
+absent or invalid, the loop falls back to the classic single cycle (the
+error is recorded in `Settings.agent_settings_error`). Each agent uses its
+own work type, provider/model chain, per-answer timeout and run limit, and
+ends its work after `max_runs` runs (then the daemon re-runs them on the
+next tick). Cycles share the loop's provider cooldowns/state and are
+serialized with a lock (true per-agent parallelism with isolated worktrees
+is tracked in #100).
+
+**Fleet counts (issue #100).** An optional `[work_types]` section sets how
+many agents of each work type to run; types not listed fall back to 1
+(`worker` defaults to 3). Explicit `[agents.*]` entries always run too, and
+name collisions with a generated `<work_type>-<n>` are skipped:
+
+```ini
+[work_types]
+worker = 3
+work = 1
+```
+
+**Default fleet (`agent_settings.ini`).** The shipped file defines 5 agents:
+`issues` (work type `triage` → `issue_triage`/`issue_creation`, NVIDIA, long
+timeout), `future-1`/`future-2` (work type `work` → coding/repair, commits
+and PRs), `review` (work type `pr_checker` → `pr_feedback`, NVIDIA; it
+reviews but does **not** auto-merge — merges follow the existing automerge
+gates), and `testing` (work type `worker`, i.e. a full cycle incl. tests,
+every 4h via `interval_seconds = 14400`). All use the NVIDIA
+`nemotron-3.5-super` model with a 3600s per-answer timeout. See
+[#106](https://github.com/iolite-Team/agentic-loop/issues/106) (standalone
+issue editor that rewrites bodies/labels) and [#107](https://github.com/iolite-Team/agentic-loop/issues/107)
+(test-only periodic agent) for the standalone behaviors the current cycle-based
+agents approximate; periodic triage/review are tracked in #49/#50.
+
+**Work types.** `conversation`, `work`, `work_checker`, `pr_checker`,
+`triage` (issue_triage + issue_creation), `worker`. Only `worker` publishes
+the shared activity feed by default (see below).
+
+**Worker-only activity feed (issue #101).** Only `worker`-type agents publish
+the shared activity/status feed (`activity`/`provider`/`current_work`);
+`conversation`, `work_checker` and `pr_checker` agents still run and log but
+don't overwrite the feed. Change the set with the
+`LOOP_FEED_WORK_TYPES` env var (comma-separated work types, default
+`worker`).
+
+**Repo discovery (issue #102).** Before the first cycle the loop runs
+`repo_discovery_script` (default `scripts/discover_repos.py`, or the built-in
+`sync_repos`) to clone any missing org repos, so agents always see the full
+org checkout.
+
+Unknown work types, bad integers/booleans, or a missing `[agents]`/`[work_types]`
+section are reported via `Settings.agent_settings_error`; the loop then falls
+back to the classic single cycle instead of crashing. See `test_loop.py`
+(`TestAgentSettings`, `TestAgentRunner`, `TestAgentWorkflowWiring`,
+`TestWorkTypeCounts`, `TestWorkerOnlyFeed`, `TestRepoDiscoveryStartup`).
+
 ## Agent registry (`agents.ini`)
 
 `agents.ini` is the canonical registry of which agent handles each
@@ -737,6 +823,9 @@ agentic_loop/
   status.py              `aloop info`: status collection + rendering
   cli.py                 aloop CLI entry (info/version)
   registry.py            agents.ini registry loading + validation
+  agent_settings.py      agent_settings.ini parsing/validation/defaults
+  agent_runner.py        concurrent per-agent scheduler
+  multi_agent.py         wires agent_settings.ini into the daemon/--once
   main.py                --doctor/--once/--daemon/--dry-run
   tui.py                 redacted TUI status/control contract (issue #38)
 install.sh               one-script deploy (deps, clone, env, schedule, doctor, aloop, TUI repo)
@@ -746,6 +835,8 @@ tui/                     standalone TUI project (agentic-loop-tui content)
 .env.example             provider keys + every LOOP_* setting
 activities.ini           per-activity provider routing (fallback order)
 agents.ini               canonical agent responsibility/action/permission registry
+agent_settings.ini       optional per-agent runtime settings (work type, models,
+                        timeout, run limit; see "Per-agent settings")
 messages.ini             static comment templates (kickoff "On it!")
 .env                     real keys — gitignored, local only
 runtime/                 state + logs — gitignored

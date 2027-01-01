@@ -84,18 +84,40 @@ class State:
             finished_at=now, last_cycle=last)
 
     # --- provider cooldowns -------------------------------------------------
-    def provider_cooldown_until(self, name: str) -> float:
-        return float(self.data.get("providers", {}).get(name, {}).get("exhausted_until", 0))
+    def _provider_key(self, name: str, model: str | None = None) -> str:
+        return f"{name}::{model}" if model else name
 
-    def provider_available(self, name: str, now: float | None = None) -> bool:
-        return self.provider_cooldown_until(name) <= (time.time() if now is None else now)
+    def provider_cooldown_until(self, name: str, model: str | None = None) -> float:
+        providers = self.data.get("providers", {})
+        # model-specific key first; fall back to legacy provider-wide key
+        if model:
+            key = self._provider_key(name, model)
+            if key in providers:
+                return float(providers[key].get("exhausted_until", 0))
+        return float(providers.get(name, {}).get("exhausted_until", 0))
 
-    def mark_provider_exhausted(self, name: str, cooldown_seconds: int, reason: str) -> None:
+    def provider_available(self, name: str, model: str | None = None, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        providers = self.data.get("providers", {})
+        if model:
+            return self.provider_cooldown_until(name, model) <= now
+        # No model specified: provider is available iff at least one of its
+        # model entries (or the legacy provider-wide entry) is not cooled.
+        untils = [float(v.get("exhausted_until", 0))
+                  for k, v in providers.items()
+                  if k == name or k.startswith(f"{name}::")]
+        if not untils:
+            return True
+        return any(u <= now for u in untils)
+
+    def mark_provider_exhausted(self, name: str, cooldown_seconds: int, reason: str, model: str | None = None) -> None:
         providers = self.data.setdefault("providers", {})
-        providers[name] = {
+        key = self._provider_key(name, model)
+        providers[key] = {
             "exhausted_until": time.time() + cooldown_seconds,
             "last_reason": reason[:300],
             "updated_at": time.time(),
+            "model": model or "",
         }
         self.save()
 

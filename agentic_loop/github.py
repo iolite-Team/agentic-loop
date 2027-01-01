@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -312,48 +313,145 @@ class GitHub:
             args.append("--admin")
         _run(args, cwd=cwd)
 
+    def set_user_status(self, status: str, message: str | None = None,
+                        expiration: int | None = None) -> None:
+        """Set the authenticated user's GitHub profile status.
+
+        GitHub exposes profile status only via the GraphQL ``changeUserStatus``
+        mutation (there is no REST endpoint), which requires the ``user``
+        scope on the authenticated token. Uses the existing gh session (no
+        new credentials). Raises GhError on failure so callers can report
+        the limitation and leave status unchanged.
+        """
+        args = ["gh", "api", "graphql",
+                "-f", "query=mutation($emoji: String, $message: String, $expiresAt: DateTime) { changeUserStatus(input: {emoji: $emoji, message: $message, expiresAt: $expiresAt}) { status { emoji message } } }",
+                "-f", f"emoji={status}"]
+        if message is not None:
+            args += ["-f", f"message={message[:100]}"]
+        else:
+            args += ["-f", "message="]
+        if expiration is not None:
+            args += ["-f", "expiresAt=" + datetime.fromtimestamp(
+                expiration, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
+        else:
+            args += ["-F", "expiresAt=null"]
+        try:
+            _run(args)
+        except GhError as e:
+            # Surface the API error body so callers (e.g. status publisher)
+            # can distinguish missing scopes from other failures.
+            detail = getattr(e, "output", "") or str(e)
+            raise GhError(f"{e} :: {detail[:300]}") from e
+        _run(args)
+
     def clone_repo(self, name: str, dest: Path) -> None:
         _run(["gh", "repo", "clone", f"{self.org}/{name}", str(dest)],
              cwd=dest.parent)
+
+
+def _git_ok(args, cwd):
+    try:
+        _git(args, cwd)
+        return True
+    except Exception:
+        return False
 
 
 def sync_repos(home: Path, org: str, client: GitHub, dry_run: bool, log,
                only_repo: str | None = None) -> list[str]:
     """Clone missing org repos into home; fast-forward pull clean ones.
 
+    Self-recovering by design (24/7 unattended): a bad, dirty, diverged,
+    or empty checkout must never stall or crash the cycle.
+
+    - Per-repo failures are logged and skipped; other repos still sync.
+    - Dirty worktrees are stashed (recoverable via ``git stash list``)
+      instead of skipped forever.
+    - Diverged branches (``pull --ff-only`` failure) are reset to
+      ``origin/<default-branch>`` — loop checkouts are disposable; real
+      work lives on pushed branches/PRs.
+    - Empty repositories (no commits yet) are skipped gracefully.
+
     When ``only_repo`` is set (``--repo``), sync just that repository so a
     single-repo manual run never fetches or pulls unrelated org checkouts.
     Without it, every org repo is synced as before.
     """
     actions: list[str] = []
-    names = [only_repo] if only_repo else client.org_repos()
+    if dry_run:
+        try:
+            names = [only_repo] if only_repo else client.org_repos()
+        except Exception:
+            names = [only_repo] if only_repo else []
+        for name in names:
+            path = home / name
+            actions.append(
+                f"sync {org}/{name} ({'clone' if not path.exists() else 'pull'}) [dry-run]")
+        return actions
+    try:
+        names = [only_repo] if only_repo else client.org_repos()
+    except Exception as e:
+        log(f"sync: listing org repos failed ({str(e)[:160]}) — continuing cycle")
+        return actions
     for name in names:
         path = home / name
         label = f"{org}/{name}"
-        if dry_run:
-            actions.append(f"sync {label} ({'clone' if not path.exists() else 'pull'}) [dry-run]")
-            continue
-        if not path.exists():
-            log(f"cloning {label} -> {path}")
-            client.clone_repo(name, path)
-            actions.append(f"cloned {label}")
-            continue
-        # existing checkout: pull only when clean and a remote exists
         try:
-            dirty = _git(["status", "--porcelain"], path).strip()
-            _git(["remote", "get-url", "origin"], path)
-        except GhError:
-            actions.append(f"skip {label} (not a git checkout with origin)")
-            continue
-        if dirty:
-            actions.append(f"skip {label} (dirty worktree)")
-            continue
-        branch = client.repo_default_branch(f"{org}/{name}")
-        _git(["fetch", "origin"], path)
-        try:
-            _git(["checkout", branch], path)
-        except GhError:
-            _git(["checkout", "-b", branch, f"origin/{branch}"], path)
-        _git(["pull", "--ff-only"], path)
-        actions.append(f"updated {label}")
+            if not path.exists():
+                log(f"cloning {label} -> {path}")
+                client.clone_repo(name, path)
+                actions.append(f"cloned {label}")
+                continue
+            actions.append(_sync_one_repo(path, label, client, log))
+        except Exception as e:
+            log(f"sync {label} failed ({str(e)[:200]}) — skipped, continuing")
+            actions.append(f"sync {label} failed — skipped (see log)")
     return actions
+
+
+def _sync_one_repo(path: Path, label: str, client: GitHub, log) -> str:
+    """Sync one existing checkout to origin/<default>. Never raises."""
+    try:
+        _git(["remote", "get-url", "origin"], path)
+    except Exception:
+        return f"skip {label} (not a git checkout with origin)"
+    # Empty repository (cloned before any commit): nothing to sync yet.
+    if not _git_ok(["rev-parse", "--verify", "HEAD"], path):
+        return f"skip {label} (empty repository)"
+    # Dirty tree: stash (recoverable) so the cycle can proceed instead of
+    # skipping this repo forever. Loop runs at cycle start, when no agent
+    # is mid-edit in this checkout.
+    dirty = _git(["status", "--porcelain"], path).strip()
+    if dirty:
+        note = ""
+        if _git_ok(["stash", "push", "-u", "-m", "loop auto-recovery: dirty worktree"], path):
+            note = "stashed dirty worktree (see git stash list); "
+        else:
+            _git_ok(["reset", "--hard"], path)
+            _git_ok(["clean", "-fd"], path)
+            note = "discarded dirty worktree; "
+        return _sync_tail(path, label, client, log, prefix=f"recovered {label}: {note}")
+    return _sync_tail(path, label, client, log, prefix="")
+
+
+def _sync_tail(path: Path, label: str, client: GitHub, log, prefix: str) -> str:
+    org_name = label
+    try:
+        branch = client.repo_default_branch(org_name)
+    except Exception:
+        try:
+            branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], path).strip() or "development"
+        except Exception:
+            branch = "development"
+    _git_ok(["fetch", "origin"], path)
+    checked = _git_ok(["checkout", branch], path) or _git_ok(
+        ["checkout", "-B", branch, f"origin/{branch}"], path)
+    if not checked:
+        return f"{prefix}skip {label} (cannot checkout {branch})"
+    if _git_ok(["pull", "--ff-only"], path):
+        return f"{prefix}updated {label}"
+    # Diverged or otherwise unpullable: disposable loop checkout, reset.
+    log(f"sync {label}: pull --ff-only failed — resetting to origin/{branch}")
+    if _git_ok(["reset", "--hard", f"origin/{branch}"], path):
+        _git_ok(["clean", "-fd"], path)
+        return f"{prefix}recovered {label} (reset to origin/{branch})"
+    return f"{prefix}skip {label} (reset to origin/{branch} failed)"

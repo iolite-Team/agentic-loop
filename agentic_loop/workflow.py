@@ -448,6 +448,7 @@ class Workflow:
         # Issue #68: per-agent worktree allocation registry.
         self._alloc_registry = AllocationRegistry()
         self._alloc_path: Path | None = getattr(self.s, "worktree_allocations", None)
+        self._status_publisher_fn = self._status_publisher()
         self._worktree_enabled = bool(getattr(self.s, "worktree_allocation", True))
         if self._worktree_enabled and self._alloc_path is not None:
             try:
@@ -469,6 +470,13 @@ class Workflow:
         repo_path = Path(self.s.home) / repo_name
         if not repo_path.is_dir():
             return None
+        # Resolve the base to an actual ref: the checkout may only have
+        # origin/<base> (fresh clone), not a local <base>.
+        if base_ref and not self._git(repo_path, "rev-parse", "--verify",
+                                     "--quiet", base_ref, check=False).strip() \
+                and self._git(repo_path, "rev-parse", "--verify", "--quiet",
+                              f"origin/{base_ref}", check=False).strip():
+            base_ref = f"origin/{base_ref}"
         try:
             alloc = self._alloc_registry.allocate(
                 repo_path, agent_id, task_key, base_ref=base_ref)
@@ -484,14 +492,14 @@ class Workflow:
         self._last_alloc = alloc
         return path
 
-    def _release_worktree(self, alloc) -> None:
+    def _release_worktree(self, alloc, *, force: bool = False) -> None:
         """Release a worktree allocation; never another agent's workspace."""
         if not hasattr(alloc, "repo"):
             alloc = getattr(self, "_last_alloc", None)
         if alloc is None:
             return
         try:
-            released = self._alloc_registry.release(alloc, force=False)
+            released = self._alloc_registry.release(alloc, force=force)
         except WorktreeAllocError as e:
             self.log(f"worktree release refused: {e}")
             return
@@ -617,6 +625,28 @@ class Workflow:
             return False
         pr["draft"] = draft
         return True
+
+    def _automerge_allowed(self, repo: str, issue: dict, pr: dict) -> bool:
+        """True when admin-bypass auto-merge is allowed for this PR.
+
+        Simple safety guard: allow when the issue/PR is explicitly labeled
+        `automerge`, or when the issue is not marked high/critical priority.
+        High/critical issues always require human approval.
+        """
+        def _names(items):
+            out = set()
+            for l in (items or []):
+                if isinstance(l, dict):
+                    out.add(str(l.get("name", "")).lower())
+                else:
+                    out.add(str(l).lower())
+            return out
+        labels = _names(issue.get("labels"))
+        pr_labels = _names(pr.get("labels"))
+        if "automerge" in labels or "automerge" in pr_labels:
+            return True
+        serious = {"priority: high", "priority: critical"}
+        return not (labels & serious)
 
     def _comment_lifecycle_block(self, repo: str, number: int, key: str, stage: str,
                                  error: "Exception | str", *, branch: str | None = None,
@@ -759,12 +789,39 @@ class Workflow:
     # -- machine-readable status for `aloop info` (best-effort, never fatal) -----
     def _status_update(self, **fields) -> None:
         try:
-            self.state.record_status(**fields)
+            self.state.record_status(**self._feed_fields(fields))
         except Exception as e:  # status telemetry must never break a cycle
             self.log(f"status recording failed (continuing): {e}")
 
+    def _feed_fields(self, fields: dict) -> dict:
+        """Issue #101: non-feed work types don't publish the live activity feed.
+
+        Agents whose work type isn't in ``settings.feed_work_types`` still run
+        and log, but must not overwrite the shared activity/provider/
+        current-work feed (reserved for worker-type agents).
+        """
+        work_type = getattr(self.s, "agent_work_type", None)
+        if work_type is None:
+            return fields
+        if work_type in getattr(self.s, "feed_work_types", ("worker",)):
+            return fields
+        filtered = dict(fields)
+        for key in ("activity", "provider", "current_work"):
+            filtered.pop(key, None)
+        return filtered
+
+    def _feed_allowed(self) -> bool:
+        """Issue #101: whether this agent may publish the shared activity feed."""
+        work_type = getattr(self.s, "agent_work_type", None)
+        if work_type is None:
+            return True
+        return work_type in getattr(self.s, "feed_work_types", ("worker",))
+
     def _status_cycle_started(self, dry_run: bool) -> None:
         if dry_run:
+            return
+        if not self._feed_allowed():
+            # Non-feed agent: don't clear the worker's live feed.
             return
         try:
             self.state.cycle_started(__version__)
@@ -780,6 +837,57 @@ class Workflow:
         except Exception as e:
             self.log(f"status recording failed (continuing): {e}")
 
+    # -- GitHub profile status publishing (issue #71) ---------------------------
+    def _status_publisher(self):
+        """Return a callable that publishes the bot profile status from
+        authoritative state, or None when disabled/unavailable.
+
+        Reuses the existing gh auth (no new tokens). Failures never raise;
+        they are logged and reported without claiming success.
+        """
+        if not getattr(self.s, "publish_github_status", True):
+            return None
+        gh = self.gh
+
+        def _publish(data: dict | None = None) -> None:
+            if getattr(self, "_status_publish_disabled", False):
+                return
+            try:
+                from .status_publish import (StatusInput, publish_status,
+                                            status_from_state)
+                src = data if data is not None else self.state.data
+                inp = status_from_state(src)
+                result = publish_status(
+                    inp=inp,
+                    set_status=lambda status, message, expiration: gh.set_user_status(
+                        status, message, expiration),
+                    secrets=secret_env_values(self.s.env),
+                    log=lambda *a: None,  # handled below to avoid duplicate noise
+                )
+                if not result.ok:
+                    err = result.error or ""
+                    if ("INSUFFICIENT_SCOPES" in err
+                            or ("scope" in err.lower() and "user" in err.lower())):
+                        self._status_publish_disabled = True
+                        self.log("profile status publishing disabled: the gh token "
+                                 "lacks the 'user' scope. Run "
+                                 "'gh auth refresh -h github.com -s user' to "
+                                 "enable it; status left unchanged.")
+                    else:
+                        self.log(f"profile status not updated: {result.error}")
+            except Exception as e:  # never interrupt work for status
+                self.log(f"profile status publish error (continuing): {e}")
+
+        return _publish
+
+    def _publish_status(self) -> None:
+        pub = getattr(self, "_status_publisher_fn", None)
+        if pub is not None:
+            try:
+                pub()
+            except Exception:
+                pass
+
     # -- agent execution -----------------------------------------------------------
     def _run_agent(self, prompt: str, cwd: Path, activity: str = "coding"):
         if self.agent_runner is not None:
@@ -794,8 +902,8 @@ class Workflow:
         tried: list[str] = []
         last = None
         for p in chain:
-            if not self.state.provider_available(p.name):
-                self.log(f"provider {p.name}: in cooldown, skipping")
+            if not self.state.provider_available(p.name, p.model):
+                self.log(f"provider {p.name} ({p.model}): in cooldown, skipping")
                 continue
             if self._cycle_info is not None:
                 self._cycle_info.setdefault("provider_attempts", []).append(p.name)
@@ -815,8 +923,8 @@ class Workflow:
                     else self.s.provider_cooldown_seconds)
                 self.state.mark_provider_exhausted(
                     p.name, cooldown,
-                    f"{res.classification}: {res.output_tail[-160:]}")
-                self.log(f"provider {p.name} {res.classification} for {cooldown}s — rotating to next")
+                    f"{res.classification}: {res.output_tail[-160:]}", model=p.model)
+                self.log(f"provider {p.name} ({p.model}) {res.classification} for {cooldown}s — rotating to next")
             else:
                 self.log(f"provider {p.name} failed ({res.classification}), trying next")
         raise AllProvidersExhausted(tried or [p.name for p in chain])
@@ -992,6 +1100,7 @@ class Workflow:
         if manual_target:
             actions.append(f"target: {selection.describe()}")
         self._status_cycle_started(dry_run)
+        self._publish_status()
         pr_actioned = False
         repository = None
         try:
@@ -1002,8 +1111,8 @@ class Workflow:
             for name in names:
                 full = f"{self.s.org}/{name}"
                 for pr in self.gh.list_open_prs(full):
-                    if pr["author"] != me:
-                        continue
+                    # Handle ALL open PRs by any author (not just the loop's
+                    # own) so every PR gets reviewed/actioned promptly.
                     if not any(pr["head_ref"].startswith(f"{t}/") for t in BRANCH_TYPES):
                         continue
                     try:
@@ -1190,6 +1299,7 @@ class Workflow:
         elapsed = time.perf_counter() - start
         self._cycle_info = None
         self._status_cycle_finished(actions, dry_run, exhausted=info["exhausted"])
+        self._publish_status()
         if info["error"]:
             status = "error"
         elif info["exhausted"]:
@@ -1540,7 +1650,9 @@ class Workflow:
         for issue in sorted(issues, key=sort_key):
             labels = {str(l).lower() for l in issue.get("labels", [])}
             if issue.get("number") in pr_linked and self.s.allow_issue_skip:
-                continue  # an open PR already references this issue (any instance)
+                # An open PR already references this issue (any instance) —
+                # don't re-pick it; move to the next eligible issue.
+                continue
             # Excluded ("least-preferred") labels make the issue ineligible for
             # normal selection — it is never forced just because it ranks high.
             # Skippable only when LOOP_ALLOW_ISSUE_SKIP is true.
@@ -2068,6 +2180,7 @@ class Workflow:
                     f"branch={branch} assign=@{me} sufficient={score >= self.s.min_issue_score}",
                     "skipped")
         self._status_update(current_work=key)
+        self._publish_status()
         # FIRST THING: assign ourselves, then immediately post the static
         # on-it comment from messages.ini (default "On it!") — before
         # milestone, labels, or any model call, so the author sees the
@@ -2152,6 +2265,7 @@ class Workflow:
         # is configured; otherwise reuse the shared checkout.
         worktree = None
         agent_cwd = cwd
+        alloc = None
         if self._worktree_enabled and self._alloc_path is not None:
             agent_id = getattr(self, "_current_agent_id", None) or me
             task_key = f"{repo}#{n}"
@@ -2160,47 +2274,17 @@ class Workflow:
             except WorkflowError as e:
                 return f"{key}: {e}", "failed"
             agent_cwd = worktree if worktree is not None else cwd
-        self._checkout_branch(agent_cwd, branch, base)
-        test_cmd = discover_test_command(agent_cwd)
-        prompt = prompts.build_coding_prompt(repo, issue, branch, base,
-                                             test_command_str(test_cmd), picked["title"])
-        outcome = self._agent_and_test(agent_cwd, prompt,
-                                       {"repo": repo, "issue": issue, "branch": branch},
-                                       activity="coding")
-        if self._cycle_info is not None:
-            self._cycle_info["mutations"].extend(outcome["changed"] or [])
-        if not outcome["agent_ok"]:
-            return self._register_failure(
-                key, repo, n, issue, me,
-                f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
-                comment=("🤖 Agent run failed — details are in the loop log. "
-                         "I removed myself; a later cycle may retry."))
-
-        # Force output: a run that changes nothing — including one that
-        # only REFUSES/DEFERs — is not accepted. Re-prompt in-process with
-        # escalating pressure (bounded by LOOP_FORCE_RETRIES) before the
-        # defer/no-changes paths below get their say.
-        for force_attempt in range(self.s.force_retries):
-            if outcome["changed"]:
-                break
-            was_defer = bool(extract_agent_defer(outcome.get("agent_text", "")))
-            self.log(f"{key}: agent produced no changes"
-                     f"{' (DEFER)' if was_defer else ''} — force retry "
-                     f"{force_attempt + 1}/{self.s.force_retries}")
-            force_prompt = prompt + (
-                f"\n\n## FORCE RETRY {force_attempt + 1}/{self.s.force_retries} "
-                "— previous attempt produced NO file changes. "
-                "No file changes = failure. Do not refuse, do not DEFER, "
-                "do not ask for more detail, and do not reply with a plan "
-                "only. You MUST create or modify files in this run. If "
-                "the full scope is too large, implement a working "
-                "subset/skeleton with tests NOW and list assumptions in "
-                "your final summary. Write code first, run the tests, "
-                "iterate until green.")
-            outcome = self._agent_and_test(
-                agent_cwd, force_prompt,
-                {"repo": repo, "issue": issue, "branch": branch},
-                activity="coding")
+            alloc = self._last_alloc
+        try:
+            self._checkout_branch(agent_cwd, branch, base)
+            test_cmd = discover_test_command(agent_cwd)
+            prompt = prompts.build_coding_prompt(repo, issue, branch, base,
+                                                 test_command_str(test_cmd), picked["title"])
+            outcome = self._agent_and_test(agent_cwd, prompt,
+                                           {"repo": repo, "issue": issue, "branch": branch},
+                                           activity="coding")
+            if self._cycle_info is not None:
+                self._cycle_info["mutations"].extend(outcome["changed"] or [])
             if not outcome["agent_ok"]:
                 return self._register_failure(
                     key, repo, n, issue, me,
@@ -2208,146 +2292,187 @@ class Workflow:
                     comment=("🤖 Agent run failed — details are in the loop log. "
                              "I removed myself; a later cycle may retry."))
 
-        # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
-        agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
-        if agent_defer:
-            dur, reason = agent_defer
-            until = resolve_defer_until("defer", dur,
-                                        default_seconds=self.s.defer_default_seconds)
-            self.state.record_issue(key, deferred_until=until.isoformat(),
-                                    defer_requested_by=f"{me} (agent)")
-            self.gh.add_labels(repo, n, [self.s.label_deferred])
-            self.gh.remove_label(repo, n, self.s.label_working)
-            self.gh.unassign_issue(repo, n)
-            self.gh.comment_issue(repo, n, render_message(
-                self.s.messages, "defer", "agent_deferred",
-                "⏸ Deferred by the agent until {until}: {reason}",
-                until=until.strftime("%Y-%m-%d %H:%M UTC"), reason=reason,
-                issue=f"#{n}", title=issue.get("title", "")))
-            return f"{key}: agent deferred until {until.isoformat()}: {reason[:80]}", "skipped"
+            # Force output: a run that changes nothing — including one that
+            # only REFUSES/DEFERs — is not accepted. Re-prompt in-process with
+            # escalating pressure (bounded by LOOP_FORCE_RETRIES) before the
+            # defer/no-changes paths below get their say.
+            for force_attempt in range(self.s.force_retries):
+                if outcome["changed"]:
+                    break
+                was_defer = bool(extract_agent_defer(outcome.get("agent_text", "")))
+                self.log(f"{key}: agent produced no changes"
+                         f"{' (DEFER)' if was_defer else ''} — force retry "
+                         f"{force_attempt + 1}/{self.s.force_retries}")
+                force_prompt = prompt + (
+                    f"\n\n## FORCE RETRY {force_attempt + 1}/{self.s.force_retries} "
+                    "— previous attempt produced NO file changes. "
+                    "No file changes = failure. Do not refuse, do not DEFER, "
+                    "do not ask for more detail, and do not reply with a plan "
+                    "only. You MUST create or modify files in this run. If "
+                    "the full scope is too large, implement a working "
+                    "subset/skeleton with tests NOW and list assumptions in "
+                    "your final summary. Write code first, run the tests, "
+                    "iterate until green.")
+                outcome = self._agent_and_test(
+                    agent_cwd, force_prompt,
+                    {"repo": repo, "issue": issue, "branch": branch},
+                    activity="coding")
+                if not outcome["agent_ok"]:
+                    return self._register_failure(
+                        key, repo, n, issue, me,
+                        f"agent failed via {outcome['provider']} ({outcome.get('classification')})",
+                        comment=("🤖 Agent run failed — details are in the loop log. "
+                                 "I removed myself; a later cycle may retry."))
 
-        changed = outcome["changed"]
-        if not changed:
-            # No ping, no needs-info label: a silent retry with cooldown.
-            # Piling "please add detail" on the operator is exactly what
-            # this loop is supposed to stop doing — assume, retry, auto-defer.
-            return self._register_failure(key, repo, n, issue, me,
-                                          "agent made no changes", comment=None)
+            # Agent escape hatch: "DEFER: 24h — reason" postpones the issue.
+            agent_defer = extract_agent_defer(outcome.get("agent_text", ""))
+            if agent_defer:
+                dur, reason = agent_defer
+                until = resolve_defer_until("defer", dur,
+                                            default_seconds=self.s.defer_default_seconds)
+                self.state.record_issue(key, deferred_until=until.isoformat(),
+                                        defer_requested_by=f"{me} (agent)")
+                self.gh.add_labels(repo, n, [self.s.label_deferred])
+                self.gh.remove_label(repo, n, self.s.label_working)
+                self.gh.unassign_issue(repo, n)
+                self.gh.comment_issue(repo, n, render_message(
+                    self.s.messages, "defer", "agent_deferred",
+                    "⏸ Deferred by the agent until {until}: {reason}",
+                    until=until.strftime("%Y-%m-%d %H:%M UTC"), reason=reason,
+                    issue=f"#{n}", title=issue.get("title", "")))
+                return f"{key}: agent deferred until {until.isoformat()}: {reason[:80]}", "skipped"
 
-        docs_only = only_docs_changed(changed)
-        blocked = None
-        if self.s.require_tests and not docs_only:
-            if outcome["test_cmd"] is None:
-                blocked = "no test harness exists and none was left passing (agent must bootstrap tests/)"
+            changed = outcome["changed"]
+            if not changed:
+                # No ping, no needs-info label: a silent retry with cooldown.
+                # Piling "please add detail" on the operator is exactly what
+                # this loop is supposed to stop doing — assume, retry, auto-defer.
+                return self._register_failure(key, repo, n, issue, me,
+                                              "agent made no changes", comment=None)
+
+            docs_only = only_docs_changed(changed)
+            blocked = None
+            if self.s.require_tests and not docs_only:
+                if outcome["test_cmd"] is None:
+                    blocked = "no test harness exists and none was left passing (agent must bootstrap tests/)"
+                elif outcome["tests_ok"] is False:
+                    blocked = "tests are failing"
+            scope = scope_for_paths(changed)
+            title = f"{detect_type(issue)}({scope}): {clean_title(issue['title'])} (#{n})"
+            # Hard invariant: the coding commit goes on the issue branch, never
+            # directly on the default branch.
+            try:
+                self._assert_coding_branch(cwd, branch, base)
+                sha = self._commit_all(cwd, title)
+            except SecretDetected as e:
+                # Never push secret-bearing changes; warn the operator and let
+                # the failed-issue cooldown stop immediate re-picking.
+                self._report_secret_block(repo, n, e)
+                return (f"{key}: commit blocked by secret scan — operator warned "
+                         f"({len(e.findings)} finding(s))", "failed")
+            except Exception as e:
+                self._comment_lifecycle_block(repo, n, key, "commit", e, branch=branch)
+                return (f"{key}: commit failed on {branch} — issue commented and "
+                        "state recorded", "failed")
+            try:
+                self.push_branch(cwd, branch)
+            except Exception as e:
+                # The commit is safe locally; record exactly how to recover rather
+                # than silently abandoning the issue.
+                self._comment_lifecycle_block(repo, n, key, "push", e, branch=branch)
+                return (f"{key}: commit {sha or '?'} saved on {branch} but push "
+                        "failed — issue commented and state recorded", "failed")
+            test_cmd_str = test_command_str(outcome["test_cmd"]) or "none discovered"
+            if blocked:
+                test_result = "FAIL" if outcome["tests_ok"] is False else "BLOCKED"
+            elif outcome["tests_ok"] is True:
+                test_result = "PASS"
             elif outcome["tests_ok"] is False:
-                blocked = "tests are failing"
-        scope = scope_for_paths(changed)
-        title = f"{detect_type(issue)}({scope}): {clean_title(issue['title'])} (#{n})"
-        # Hard invariant: the coding commit goes on the issue branch, never
-        # directly on the default branch.
-        try:
-            self._assert_coding_branch(cwd, branch, base)
-            sha = self._commit_all(cwd, title)
-        except SecretDetected as e:
-            # Never push secret-bearing changes; warn the operator and let
-            # the failed-issue cooldown stop immediate re-picking.
-            self._report_secret_block(repo, n, e)
-            return (f"{key}: commit blocked by secret scan — operator warned "
-                     f"({len(e.findings)} finding(s))", "failed")
-        except Exception as e:
-            self._comment_lifecycle_block(repo, n, key, "commit", e, branch=branch)
-            return (f"{key}: commit failed on {branch} — issue commented and "
-                    "state recorded", "failed")
-        try:
-            self.push_branch(cwd, branch)
-        except Exception as e:
-            # The commit is safe locally; record exactly how to recover rather
-            # than silently abandoning the issue.
-            self._comment_lifecycle_block(repo, n, key, "push", e, branch=branch)
-            return (f"{key}: commit {sha or '?'} saved on {branch} but push "
-                    "failed — issue commented and state recorded", "failed")
-        test_cmd_str = test_command_str(outcome["test_cmd"]) or "none discovered"
-        if blocked:
-            test_result = "FAIL" if outcome["tests_ok"] is False else "BLOCKED"
-        elif outcome["tests_ok"] is True:
-            test_result = "PASS"
-        elif outcome["tests_ok"] is False:
-            test_result = "FAIL"
-        else:
-            test_result = "NOT RUN"
-        evidence = (outcome.get("test_output") or "").strip() or "(no test output captured)"
-        pr_body = (
-            f"Closes #{n}\n\n## What changed / why\n\n"
-            f"Implements {repo}#{n} ({picked['title']}): {issue['title']}\n\n"
-            f"🤖 Agent: {outcome['provider']} · Operator: @{me}\n\n"
-            f"## Test evidence\n\n"
-            f"Command: `{test_cmd_str}`\nResult: **{test_result}**\n\n"
-            f"```\n{evidence[-1500:]}\n```\n"
-        )
-        if blocked:
-            pr_body += (
-                f"\n⚠️ **Draft — blocked:** {blocked}. The exact test output is "
-                "in the evidence block above; tests must pass before this PR is "
-                "marked ready or merged (CONTRIBUTING §5/§6).\n")
-        # Idempotent PR open: reuse an open PR that already owns this branch
-        # (later cycle / a create call whose response was lost) instead of
-        # failing on GitHub's "a pull request already exists" error.
-        pr = self._find_issue_pr(repo, n, branch)
-        if pr is None:
-            try:
-                pr = self.gh.create_pr(repo, title, pr_body, branch, base,
-                                       draft=blocked is not None, cwd=cwd,
-                                       reviewers=[f"{self.s.org}/maintainers"])
-            except Exception as e:
-                pr = self._find_issue_pr(repo, n, branch)
-                if pr is None:
-                    self._comment_lifecycle_block(
-                        repo, n, key, "pull-request creation", e, branch=branch)
-                    return (f"{key}: branch {branch} pushed but PR creation "
-                            "failed — issue commented and state recorded", "failed")
-        pr_url = pr.get("url") or pr.get("html_url", "")
-        if blocked is not None:
-            # Reused PR may predate the red gate: force/keep it draft.
-            self._set_pr_draft(repo, pr, True)
-        self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr_url,
-                                failures=0, deferred_until="",
-                                lifecycle_blocked="", lifecycle_error="")
-        self.state.data.setdefault("prs", {})[f"{repo}#{pr['number']}"] = {"issue_number": n, "branch": branch}
-        if self._cycle_info is not None and pr.get("number"):
-            if self._cycle_info["pr"] is None:
-                self._cycle_info["pr"] = {"repo": repo, "number": pr["number"]}
-            self._cycle_info["prs"].append({"repo": repo, "number": pr["number"]})
-        self.state.save()
-        self.gh.comment_issue(repo, n,
-            f"🤖 PR opened: {pr_url} (commit {sha or '?'}, tests: {test_result})"
-            + (f" — **draft, blocked: {blocked}**" if blocked else ""))
-        if blocked:
-            self.gh.add_labels(repo, n, [self.s.label_needs_info])
-            self.gh.remove_label(repo, n, self.s.label_working)
-            return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})", "worked"
-        if self.s.merge_mode == "admin-bypass":
-            try:
-                self.gh.merge_pr(repo, pr["number"], cwd=cwd, admin=True)
-                self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed): {pr_url}")
-                self.state.record_issue(key, pr_opened=False, merged_pr=pr["number"],
-                                        merge_failed=False, merge_error="")
-                return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)", "worked"
-            except Exception as e:
-                detail = self._comment_lifecycle_block(
-                    repo, n, key, "merge", e, branch=branch, pr_number=pr["number"])
+                test_result = "FAIL"
+            else:
+                test_result = "NOT RUN"
+            evidence = (outcome.get("test_output") or "").strip() or "(no test output captured)"
+            pr_body = (
+                f"Closes #{n}\n\n## What changed / why\n\n"
+                f"Implements {repo}#{n} ({picked['title']}): {issue['title']}\n\n"
+                f"🤖 Agent: {outcome['provider']} · Operator: @{me}\n\n"
+                f"## Test evidence\n\n"
+                f"Command: `{test_cmd_str}`\nResult: **{test_result}**\n\n"
+                f"```\n{evidence[-1500:]}\n```\n"
+            )
+            if blocked:
+                pr_body += (
+                    f"\n⚠️ **Draft — blocked:** {blocked}. The exact test output is "
+                    "in the evidence block above; tests must pass before this PR is "
+                    "marked ready or merged (CONTRIBUTING §5/§6).\n")
+            # Idempotent PR open: reuse an open PR that already owns this branch
+            # (later cycle / a create call whose response was lost) instead of
+            # failing on GitHub's "a pull request already exists" error.
+            pr = self._find_issue_pr(repo, n, branch)
+            if pr is None:
                 try:
-                    self.gh.comment_pr(repo, pr["number"],
-                        f"🤖 Merge failed after green tests: {detail}\n\n"
-                        f"@{self.s.org}/maintainers please review/merge manually.")
-                except Exception:
-                    pass
-                return (f"{key}: PR #{pr['number']} open, merge failed — "
-                        "actionable comment + state recorded", "worked")
-        # approved mode: a later cycle merges once a reviewer approves
-        self.gh.comment_pr(repo, pr["number"],
-            f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
-            f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
-        return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)", "worked"
+                    pr = self.gh.create_pr(repo, title, pr_body, branch, base,
+                                           draft=blocked is not None, cwd=cwd,
+                                           reviewers=[f"{self.s.org}/maintainers"])
+                except Exception as e:
+                    pr = self._find_issue_pr(repo, n, branch)
+                    if pr is None:
+                        self._comment_lifecycle_block(
+                            repo, n, key, "pull-request creation", e, branch=branch)
+                        return (f"{key}: branch {branch} pushed but PR creation "
+                                "failed — issue commented and state recorded", "failed")
+            pr_url = pr.get("url") or pr.get("html_url", "")
+            if blocked is not None:
+                # Reused PR may predate the red gate: force/keep it draft.
+                self._set_pr_draft(repo, pr, True)
+            self.state.record_issue(key, pr_opened=True, pr_number=pr["number"], pr_url=pr_url,
+                                    failures=0, deferred_until="",
+                                    lifecycle_blocked="", lifecycle_error="")
+            self.state.data.setdefault("prs", {})[f"{repo}#{pr['number']}"] = {"issue_number": n, "branch": branch}
+            if self._cycle_info is not None and pr.get("number"):
+                if self._cycle_info["pr"] is None:
+                    self._cycle_info["pr"] = {"repo": repo, "number": pr["number"]}
+                self._cycle_info["prs"].append({"repo": repo, "number": pr["number"]})
+            self.state.save()
+            self.gh.comment_issue(repo, n,
+                f"🤖 PR opened: {pr_url} (commit {sha or '?'}, tests: {test_result})"
+                + (f" — **draft, blocked: {blocked}**" if blocked else ""))
+            if blocked:
+                self.gh.add_labels(repo, n, [self.s.label_needs_info])
+                self.gh.remove_label(repo, n, self.s.label_working)
+                return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})", "worked"
+            if self.s.merge_mode == "admin-bypass" and self._automerge_allowed(repo, issue, pr):
+                try:
+                    self.gh.merge_pr(repo, pr["number"], cwd=cwd, admin=True)
+                    self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed, non-serious): {pr_url}")
+                    self.state.record_issue(key, pr_opened=False, merged_pr=pr["number"],
+                                            merge_failed=False, merge_error="")
+                    return f"{key}: PR #{pr['number']} merged (admin-bypass, tests passed)", "worked"
+                except Exception as e:
+                    detail = self._comment_lifecycle_block(
+                        repo, n, key, "merge", e, branch=branch, pr_number=pr["number"])
+                    try:
+                        self.gh.comment_pr(repo, pr["number"],
+                            f"🤖 Merge failed after green tests: {detail}\n\n"
+                            f"@{self.s.org}/maintainers please review/merge manually.")
+                    except Exception:
+                        pass
+                    return (f"{key}: PR #{pr['number']} open, merge failed — "
+                            "actionable comment + state recorded", "worked")
+            # approved mode (or admin-bypass but serious/not labeled): wait for approval
+            if self.s.merge_mode == "admin-bypass":
+                self.gh.comment_pr(repo, pr["number"],
+                    f"🤖 Admin-bypass mode is set, but this PR is not marked safe to auto-merge "
+                    f"(needs `automerge` label or a non-high/critical issue). "
+                    f"@{self.s.org}/maintainers review requested (≥1 approval required).")
+            else:
+                self.gh.comment_pr(repo, pr["number"],
+                    f"🤖 @{self.s.org}/maintainers review requested (≥1 approval required). "
+                    f"Loop will merge after approval + green tests. Address feedback here and I'll reply + push fixes.")
+            return f"{key}: PR #{pr['number']} opened, awaiting approval (tests passed)", "worked"
+        finally:
+            if alloc is not None:
+                self._release_worktree(alloc, force=True)
 
     def draft_issue(self, rough_text: str, repo_name: str) -> tuple[str, str] | None:
         """Draft a structured issue from a rough note via the issue_creation route.
@@ -2569,6 +2694,17 @@ class Workflow:
         key = f"{repo}#{n}"
         tracked = self.state.data.get("prs", {}).get(key, {})
         issue_number = tracked.get("issue_number", pr["number"])
+        issue: dict = {"number": issue_number, "labels": []}
+        try:
+            raw = self.gh._api_json("GET", f"repos/{repo}/issues/{issue_number}")
+            if isinstance(raw, dict):
+                issue = {
+                    "number": raw.get("number", issue_number),
+                    "labels": [l.get("name", "") for l in (raw.get("labels") or []) if isinstance(l, dict)],
+                    "title": raw.get("title", ""),
+                }
+        except Exception:
+            pass
         # Conflicted PRs get their branch updated first (#75): feedback/merge
         # paths assume a mergeable branch.
         detail = self._pr_detail(repo, n, pr)
@@ -2606,10 +2742,14 @@ class Workflow:
         changes_requested = any(s == "CHANGES_REQUESTED" for s in latest_review.values())
         approved = (not changes_requested
                     and any(s == "APPROVED" for s in latest_review.values()))
-        # Solo mode: no approval needed — merge any non-draft PR of ours once
-        # its tests are green (the ruleset admin bypass covers the gate).
+        # Admin-bypass mode: merge clean non-draft PRs (any author) once tests
+        # are green, but only when nothing was changed-requested and the work
+        # is "not serious" (automerge label or non-high/critical). High/critical
+        # and red/draft PRs still need a human / are never merged here.
         bypass_merge = (self.s.merge_mode == "admin-bypass"
-                        and not pr.get("draft") and pr["author"] == me)
+                        and not pr.get("draft")
+                        and not changes_requested
+                        and self._automerge_allowed(repo, issue, pr))
         if dry:
             if feedback:
                 return f"[dry-run] {key}: would address {len(feedback)} new feedback item(s)"
@@ -2619,6 +2759,7 @@ class Workflow:
                 return f"[dry-run] {key}: admin-bypass — would re-run tests and merge (no approval)"
             return None
         self._status_update(current_work=key)
+        self._publish_status()
         if feedback:
             has_changes = any(r["state"] == "CHANGES_REQUESTED" for r in reviews)
             kind = classify_feedback(feedback, has_changes)

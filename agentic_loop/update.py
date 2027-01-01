@@ -219,10 +219,18 @@ def verify_observed(update: AvailableUpdate, observed_digest: str | None,
         raise UpdateError(f"verification failed: {problem}")
 
 
+def _current_version(repo: Path) -> str | None:
+    try:
+        return _git_out(repo, "describe", "--tags", "--always", check=False)
+    except Exception:
+        return None
+
+
 def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
                  install_fn, health_fn, restart_fn,
                  observed_digest: str | None = None,
-                 observed_commit: str | None = None) -> None:
+                 observed_commit: str | None = None,
+                 journal: "UpdateJournal | None" = None) -> None:
     """Atomically apply an update with backup/rollback.
 
     Verification runs BEFORE any install: ``install_fn(update, staging,
@@ -234,6 +242,8 @@ def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
     """
     # Verify first — never install something that doesn't match its source.
     verify_observed(update, observed_digest, observed_commit)
+    if journal is not None:
+        journal.begin(update.to_dict(), _current_version(repo))
     staging = repo.parent / f".update-staging-{int(time.time())}"
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
@@ -291,6 +301,8 @@ def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
         if not health_fn():
             raise UpdateError("health check failed after update")
         restart_fn()
+        if journal is not None:
+            journal.clear()
     except Exception:
         # Roll back to last known good.
         if backup.exists():
@@ -300,6 +312,79 @@ def apply_update(*, repo: Path, backup: Path, update: AvailableUpdate,
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+class UpdateJournal:
+    """Issue #87 / #78.5: make interrupted updates recoverable.
+
+    Before swapping, write a journal marker with the target and previous
+    version. On the next startup (or tick), a stale marker means an update
+    was interrupted: restore last known good if the new install isn't
+    healthy, then clear the marker. No tokens/state are touched.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _read(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
+        tmp.replace(self.path)
+
+    def pending(self) -> dict | None:
+        j = self._read().get("journal")
+        return j if isinstance(j, dict) else None
+
+    def begin(self, update: dict, previous_version: str | None) -> None:
+        data = self._read()
+        data["journal"] = {
+            "update": update,
+            "previous_version": previous_version,
+            "started_at": time.time(),
+        }
+        self._write(data)
+
+    def clear(self) -> None:
+        data = self._read()
+        data.pop("journal", None)
+        self._write(data)
+
+    def recover(
+        self,
+        *,
+        health: Callable[[], bool],
+        restore: Callable[[str | None], None],
+        log=print,
+    ) -> str:
+        """Return 'clean' if no journal, 'recovered' if restored, or
+        'none-needed' if a journal existed but the install is healthy."""
+        j = self.pending()
+        if j is None:
+            return "clean"
+        if health():
+            # The update actually completed (crash after swap, before ack).
+            self.clear()
+            log("update journal recovered: install is healthy")
+            return "none-needed"
+        prev = j.get("previous_version")
+        log(f"interrupted update detected (target={j.get('update', {}).get('version')}); "
+            f"restoring previous version {prev!r}")
+        try:
+            restore(prev)
+        except Exception as e:  # noqa: BLE001
+            log(f"interrupted-update restore failed: {e}")
+            return "restore-failed"
+        self.clear()
+        return "recovered"
 
 
 class StartupHealth:

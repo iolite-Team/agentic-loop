@@ -14,6 +14,8 @@ from pathlib import Path
 from .defer import parse_defer_default
 from .messages import DEFAULT_MESSAGES_TEXT, load_messages, parse_messages_text
 from .update import UpdateSettings, normalize_interval
+from .agent_settings import (DEFAULT_AGENT_SETTINGS_PATH, AgentSettingsError,
+                            AgentSettingsFile, load_agent_settings)
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -63,6 +65,11 @@ def _bool(env: dict, key: str, default: bool) -> bool:
 # Weak models (e.g. groq) are deliberately only in text activities.
 ACTIVITY_NAMES = ("coding", "repair", "pr_feedback", "comment_reply",
                   "issue_triage", "issue_creation")
+
+# Per-agent work types. Each runs independently; only "worker" activity
+# shows up in the shared activity feed.
+WORK_TYPE_NAMES = ("conversation", "work", "work_checker",
+                   "pr_checker", "triage", "worker")
 
 DEFAULT_ACTIVITIES_TEXT = """\
 ; Agentic loop — per-activity provider routing.
@@ -248,6 +255,27 @@ class Settings:
     defer_default_seconds: int = 86400  # LOOP_DEFER_DEFAULT ("24h")
     handoff_timeout_seconds: int = 86400  # LOOP_HANDOFF_TIMEOUT_SECONDS: queued handoff TTL
     auto_defer: bool = True  # defer after repeated coding failures
+    # Per-agent work type counts (default one of each except workers).
+    work_type_counts: dict = field(default_factory=lambda: {
+        "conversation": 1, "work": 1, "work_checker": 1, "pr_checker": 1,
+        "triage": 1, "worker": 3})
+    work_checker_interval_seconds: int = 600
+    repo_discovery_script: str = "scripts/discover_repos.py"
+    # Per-agent runtime settings (issue #103): an optional INI file declaring
+    # the agents the loop runs (work type, models per work type, per-answer
+    # timeout, run limit, ...). When set/valid, the daemon runs multiple
+    # agents concurrently instead of the classic single cycle.
+    agent_settings_file: Path | None = None
+    multi_agent: bool = False
+    agent_settings: AgentSettingsFile | None = None
+    agent_settings_error: str | None = None
+    # Issue #101: work types allowed to publish the shared activity feed.
+    # Non-worker agents still run but don't overwrite the feed with their
+    # activity/provider. Defaults to ("worker",).
+    feed_work_types: tuple[str, ...] = ("worker",)
+    # Set per-agent by multi_agent.build_agent_workflow; when set, the
+    # workflow only publishes the shared feed for feed work types.
+    agent_work_type: str | None = None
     max_agent_failures: int = 3  # failures before auto-defer kicks in
     # If the picked issue can't be done right now (agent failure, no changes),
     # move on to the next issue instead of ending the cycle; retry the failed
@@ -265,6 +293,8 @@ class Settings:
     # Issue #78: safe self-update settings.
     updates: "UpdateSettings" = field(default_factory=UpdateSettings)
     update_state_path: Path | None = None
+    # Issue #71: publish the bot's GitHub profile status from loop state.
+    publish_github_status: bool = True
     messages_file: Path | None = None
     messages: dict[tuple[str, str], str] = field(
         default_factory=lambda: parse_messages_text(DEFAULT_MESSAGES_TEXT))
@@ -331,6 +361,52 @@ class Settings:
                 routes[act] = [(tok.strip(), "") for tok in override.split(",") if tok.strip()]
         messages, messages_file = load_messages(
             repo_root, merged.get("LOOP_MESSAGES_FILE", "").strip())
+        # Per-agent settings (issue #103): an INI file declaring the agents the
+        # loop runs. Multi-agent mode is ON BY DEFAULT whenever a settings
+        # file is present (the default agent_settings.ini, or an explicit
+        # LOOP_AGENT_SETTINGS_FILE); set LOOP_MULTI_AGENT=0 to force the
+        # classic single cycle. The file is also the source of the fleet
+        # (counts/expanded agents) and per-agent basic data. An invalid file
+        # is reported via settings.agent_settings_error rather than crashing
+        # startup so the classic single-cycle mode still works.
+        agent_settings_file = repo_root / DEFAULT_AGENT_SETTINGS_PATH
+        explicit = merged.get("LOOP_AGENT_SETTINGS_FILE", "").strip()
+        if explicit:
+            agent_settings_file = Path(explicit).expanduser()
+            if not agent_settings_file.is_absolute():
+                agent_settings_file = repo_root / agent_settings_file
+        # Default: multi-agent when a settings file exists. The example
+        # agent_settings.ini ships in the repo, so multi-agent is on by
+        # default; LOOP_MULTI_AGENT=0 opts back into the single cycle.
+        multi_agent = _bool(merged, "LOOP_MULTI_AGENT",
+                           agent_settings_file.exists() or bool(explicit))
+        feed_work_types = tuple(
+            t.strip() for t in merged.get("LOOP_FEED_WORK_TYPES", "worker").split(",")
+            if t.strip()) or ("worker",)
+        unknown_feed = [w for w in feed_work_types if w not in WORK_TYPE_NAMES]
+        if unknown_feed:
+            # Bad feed work type: ignore the override and keep the default.
+            feed_work_types = ("worker",)
+        agent_settings: AgentSettingsFile | None = None
+        agent_settings_error: str | None = None
+        if multi_agent:
+            try:
+                agent_settings = load_agent_settings(agent_settings_file)
+            except (AgentSettingsError, OSError) as exc:
+                agent_settings_error = str(exc)
+                multi_agent = False
+        # Issue #68: default the allocation registry so the multi-agent fleet
+        # runs each agent in its own worktree (parallel, isolated). Single-issue
+        # cycles keep the shared checkout unless LOOP_WORKTREE_ALLOCATIONS is
+        # set explicitly. The path matches cli/tui's display default.
+        worktree_allocation = _bool(merged, "LOOP_WORKTREE_ALLOCATION", True)
+        alloc_raw = merged.get("LOOP_WORKTREE_ALLOCATIONS", "").strip()
+        if alloc_raw:
+            worktree_allocations: Path | None = Path(alloc_raw).expanduser()
+        elif worktree_allocation and multi_agent:
+            worktree_allocations = repo_root / "runtime" / "worktree_allocations.json"
+        else:
+            worktree_allocations = None
         return cls(
             repo_root=repo_root,
             env=merged,
@@ -368,8 +444,14 @@ class Settings:
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
             allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
-            worktree_allocation=_bool(merged, "LOOP_WORKTREE_ALLOCATION", True),
+            worktree_allocation=worktree_allocation,
+            worktree_allocations=worktree_allocations,
             updates=_update_settings_from_env(merged),
             messages_file=messages_file,
             messages=messages,
+            agent_settings_file=agent_settings_file,
+            multi_agent=multi_agent,
+            agent_settings=agent_settings,
+            agent_settings_error=agent_settings_error,
+            feed_work_types=feed_work_types,
         )
