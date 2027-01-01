@@ -32,6 +32,7 @@ WORK_TYPE_ACTIVITIES: dict[str, tuple[str, ...]] = {
     "work": ("coding", "repair"),
     "work_checker": ("repair", "pr_feedback"),
     "pr_checker": ("pr_feedback",),
+    "triage": ("issue_triage", "issue_creation"),
     "worker": ("coding", "repair", "pr_feedback"),
 }
 
@@ -44,7 +45,15 @@ def _agent_activity_routes(base: dict[str, list[tuple[str, str]]],
         chain = agent.models.get(work_type)
         if not chain:
             continue
-        entries = [(tok.strip(), "") for tok in chain.split(",") if tok.strip()]
+        entries: list[tuple[str, str]] = []
+        for tok in chain.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            # Support "provider=model" per-entry overrides (e.g.
+            # opencode-nvidia=nvidia/nvidia/nemotron-...).
+            token, _, model = tok.partition("=")
+            entries.append((token.strip(), model.strip()))
         for activity in WORK_TYPE_ACTIVITIES.get(work_type, ()):
             routes[activity] = entries
     return routes

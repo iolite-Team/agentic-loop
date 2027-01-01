@@ -68,7 +68,8 @@ ACTIVITY_NAMES = ("coding", "repair", "pr_feedback", "comment_reply",
 
 # Per-agent work types. Each runs independently; only "worker" activity
 # shows up in the shared activity feed.
-WORK_TYPE_NAMES = ("conversation", "work", "work_checker", "pr_checker", "worker")
+WORK_TYPE_NAMES = ("conversation", "work", "work_checker",
+                   "pr_checker", "triage", "worker")
 
 DEFAULT_ACTIVITIES_TEXT = """\
 ; Agentic loop — per-activity provider routing.
@@ -256,8 +257,8 @@ class Settings:
     auto_defer: bool = True  # defer after repeated coding failures
     # Per-agent work type counts (default one of each except workers).
     work_type_counts: dict = field(default_factory=lambda: {
-        "conversation": 1, "work": 1, "work_checker": 1,
-        "pr_checker": 1, "worker": 3})
+        "conversation": 1, "work": 1, "work_checker": 1, "pr_checker": 1,
+        "triage": 1, "worker": 3})
     work_checker_interval_seconds: int = 600
     repo_discovery_script: str = "scripts/discover_repos.py"
     # Per-agent runtime settings (issue #103): an optional INI file declaring

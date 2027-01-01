@@ -3252,6 +3252,44 @@ class TestAgentSettingsWiring(unittest.TestCase):
             self.assertIn("work-1", names)
             self.assertEqual(len([a for a in fleet if a.work_types == ("worker",)]), 2)
 
+    def test_triage_work_type_valid_and_mapped(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Settings.from_env(Path(td), env={"LOOP_MULTI_AGENT": "1"})
+            agent = Agent(name="t", work_types=("triage",))
+            wf = build_agent_workflow(s, FakeGitHub(), [], State(Path(td) / "state.json"),
+                                     agent, log=lambda *a: None)
+            # triage drives issue_triage + issue_creation
+            self.assertIn("issue_triage", wf.s.activity_routes)
+            self.assertIn("issue_creation", wf.s.activity_routes)
+            # non-triage activities keep their base routes
+            self.assertEqual(wf.s.activity_routes["coding"], s.activity_routes["coding"])
+
+    def test_models_provider_model_override_applied(self):
+        with tempfile.TemporaryDirectory() as td:
+            s = Settings.from_env(Path(td), env={"LOOP_MULTI_AGENT": "1"})
+            agent = Agent(name="a", work_types=("work",),
+                          models={"work": "opencode-nvidia=nvidia/nvidia/nemotron-x"})
+            wf = build_agent_workflow(s, FakeGitHub(), [], State(Path(td) / "state.json"),
+                                     agent, log=lambda *a: None)
+            self.assertEqual(wf.s.activity_routes["coding"],
+                             [("opencode-nvidia", "nvidia/nvidia/nemotron-x")])
+
+    def test_default_fleet_file_five_agents(self):
+        # The shipped default agent_settings.ini defines 5 named agents.
+        here = Path(__file__).resolve().parent.parent
+        s = Settings.from_env(here, env={})
+        self.assertTrue(s.multi_agent)
+        fleet = build_agents(s)
+        self.assertEqual(sorted(a.name for a in fleet),
+                         ["future-1", "future-2", "issues", "review", "testing"])
+        testing = [a for a in fleet if a.name == "testing"][0]
+        self.assertEqual(testing.interval_seconds, 14400)  # every 4h
+        issues = [a for a in fleet if a.name == "issues"][0]
+        self.assertEqual(issues.work_types, ("triage",))
+        # model override is a real provider=model entry
+        self.assertEqual(issues.models["triage"],
+                         "opencode-nvidia=nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b")
+
 
 class TestAgentWorkflowWiring(unittest.TestCase):
     def _settings(self, tmp):
@@ -3356,7 +3394,8 @@ class TestWorkTypeCounts(unittest.TestCase):
         # explicit x plus conversation=2, worker=3, and defaults for the
         # remaining work types (1 each, worker already overridden to 3)
         self.assertEqual(names, ["conversation-1", "conversation-2",
-                                "pr_checker-1", "work-1", "work_checker-1",
+                                "pr_checker-1", "triage-1", "work-1",
+                                "work_checker-1",
                                 "worker-1", "worker-2", "worker-3", "x"])
         workers = [a for a in fleet if a.work_types == ("worker",)]
         self.assertEqual(len(workers), 3)
@@ -3366,7 +3405,8 @@ class TestWorkTypeCounts(unittest.TestCase):
         fleet = build_fleet(sf)
         # work=2 plus defaults filled for the other work types
         self.assertEqual(sorted(a.name for a in fleet),
-                         ["conversation-1", "pr_checker-1", "work-1", "work-2",
+                         ["conversation-1", "pr_checker-1", "triage-1",
+                          "work-1", "work-2",
                           "work_checker-1", "worker-1", "worker-2", "worker-3"])
 
     def test_fleet_no_counts_returns_explicit_only(self):

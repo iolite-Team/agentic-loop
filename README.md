@@ -711,7 +711,7 @@ Each section under `[agents]` is one agent:
 [agents]
 [coder]
 work_type = work                    ; conversation|work|work_checker|
-                                   ; pr_checker|worker (or a comma list)
+                                   ; pr_checker|triage|worker (or a list)
 models = work=opencode,kilo         ; optional per-work-type provider chain
                                    ; override (empty = activities.ini routes)
 timeout_seconds = 1800              ; time per answer/action
@@ -751,6 +751,23 @@ name collisions with a generated `<work_type>-<n>` are skipped:
 worker = 3
 work = 1
 ```
+
+**Default fleet (`agent_settings.ini`).** The shipped file defines 5 agents:
+`issues` (work type `triage` → `issue_triage`/`issue_creation`, NVIDIA, long
+timeout), `future-1`/`future-2` (work type `work` → coding/repair, commits
+and PRs), `review` (work type `pr_checker` → `pr_feedback`, NVIDIA; it
+reviews but does **not** auto-merge — merges follow the existing automerge
+gates), and `testing` (work type `worker`, i.e. a full cycle incl. tests,
+every 4h via `interval_seconds = 14400`). All use the NVIDIA
+`nemotron-3.5-super` model with a 3600s per-answer timeout. See
+[#106](https://github.com/iolite-Team/agentic-loop/issues/106) (standalone
+issue editor that rewrites bodies/labels) and [#107](https://github.com/iolite-Team/agentic-loop/issues/107)
+(test-only periodic agent) for the standalone behaviors the current cycle-based
+agents approximate; periodic triage/review are tracked in #49/#50.
+
+**Work types.** `conversation`, `work`, `work_checker`, `pr_checker`,
+`triage` (issue_triage + issue_creation), `worker`. Only `worker` publishes
+the shared activity feed by default (see below).
 
 **Worker-only activity feed (issue #101).** Only `worker`-type agents publish
 the shared activity/status feed (`activity`/`provider`/`current_work`);
