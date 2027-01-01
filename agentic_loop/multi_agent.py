@@ -141,7 +141,17 @@ def run_multi_agent(settings: Settings, gh: GitHub, providers: list[Provider],
         with lock:
             wf = build_agent_workflow(settings, gh, providers, state, agent, log)
             result = wf.run_cycle()
-        return len(result.get("actions", []))
+        actions = result.get("actions", [])
+        if actions:
+            preview = "; ".join(str(a)[:160] for a in actions[:8])
+            if len(actions) > 8:
+                preview += f"; … (+{len(actions) - 8} more)"
+            log("agent %s: cycle produced %d action(s): %s",
+                agent.name, len(actions), preview)
+        else:
+            log("agent %s: cycle produced no actions (idle/blocked)",
+                agent.name)
+        return len(actions)
 
     runner = AgentRunner(work_fn, stop_event=stop_event, max_workers=max_workers)
     return runner.run(build_agents(settings))
