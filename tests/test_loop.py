@@ -1814,6 +1814,46 @@ class TestHousekeeping(unittest.TestCase):
         closes = [c for c in gh.calls if c[0] == "close_issue"]
         self.assertIn(("close_issue", repo, 170), gh.calls, f"expected #170 closed as duplicate, got {closes}")
 
+    def test_branch_ahead_detects_prior_commits(self):
+        wf, gh, repo_path, _s = self._setup()
+        def git(*a):
+            subprocess.run(["git", *a], cwd=repo_path, check=True, capture_output=True)
+        git("checkout", "-b", "feat/1-x")
+        (repo_path / "f.txt").write_text("x")
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "work")
+        self.assertTrue(wf._branch_ahead(repo_path, "feat/1-x", "development"))
+        self.assertFalse(wf._branch_ahead(repo_path, "development", "development"))
+
+    def test_no_progress_guard_blocks_when_branch_ahead(self):
+        wf, gh, repo_path, _s = self._setup()
+        # Disable worktrees so agent_cwd == cwd (the temp repo) and the guard
+        # exercises the branch-ahead path directly.
+        wf.s.worktree_allocation = False
+        wf._alloc_path = None
+        wf._worktree_enabled = False
+        from agentic_loop.workflow import branch_name
+        repo = "iolite-Team/testrepo"
+        issue = make_issue(number=77, title="Add thing", body="x" * 300)
+        gh.issues[repo] = [issue]
+        base = wf.gh.repo_default_branch(repo) or "development"
+        branch = branch_name(issue)
+        def git(*a):
+            subprocess.run(["git", *a], cwd=repo_path, check=True, capture_output=True)
+        git("checkout", "-b", branch)
+        (repo_path / "f.txt").write_text("x")
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "prior work")
+        # Agent runs but produces no changes; the branch already has prior commits.
+        wf._agent_and_test = lambda *a, **k: {
+            "agent_ok": True, "changed": False, "provider": "p",
+            "test_cmd": None, "tests_ok": None, "agent_text": "", "output": {}}
+        action, kind = wf._process_issue(repo, "testrepo", issue, "loop-bot", dry=False)
+        self.assertEqual(kind, "blocked")
+        self.assertIn("no new changes", action)
+        # Not a failure: no issue-closing / failure cooldown from this path.
+        self.assertFalse([c for c in gh.calls if c[0] == "close_issue"])
+
     def test_ensure_label_tolerates_already_exists(self):
         g = GitHub("org")
         ok = SimpleNamespace(returncode=1,
