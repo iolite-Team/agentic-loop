@@ -5,7 +5,7 @@ each one behaves. One section per agent under ``[agents]``:
 
     [agents.coder]
     work_type = work                     ; conversation|work|work_checker|
-                                         ; pr_checker|worker (or a comma list)
+                                         ; pr_checker|triage|worker (or a list)
     models = work=opencode,kilo;pr_checker=kilo
                                          ; per-work-type provider chain override
                                          ; (optional; empty = activities.ini)
@@ -32,7 +32,8 @@ from pathlib import Path
 
 # Mirrors config.WORK_TYPE_NAMES (defined here to avoid a circular import:
 # config imports this module).
-WORK_TYPE_NAMES = ("conversation", "work", "work_checker", "pr_checker", "worker")
+WORK_TYPE_NAMES = ("conversation", "work", "work_checker",
+                   "pr_checker", "triage", "worker")
 
 DEFAULT_AGENT_SETTINGS_PATH = "agent_settings.ini"
 
@@ -237,8 +238,8 @@ def load_agent_settings(path: Path) -> AgentSettingsFile:
 # Default fleet counts when a work type is not otherwise specified
 # (issue #99: one of each, workers get three).
 DEFAULT_WORK_TYPE_COUNTS: dict[str, int] = {
-    "conversation": 1, "work": 1, "work_checker": 1,
-    "pr_checker": 1, "worker": 3,
+    "conversation": 1, "work": 1, "work_checker": 1, "pr_checker": 1,
+    "triage": 1, "worker": 3,
 }
 
 
