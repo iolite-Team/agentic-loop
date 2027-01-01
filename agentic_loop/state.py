@@ -17,6 +17,10 @@ class State:
         # re-read the queue from disk and drop only refs drained this cycle.
         self._nw_drained: set = set()
         self._sync_nw_on_save: bool = False
+        # True when the in-memory next_work queue was changed without the disk
+        # being re-read first (queue add/clear/pop). A save must then write
+        # memory, never re-read stale disk and overwrite the operator's queue.
+        self._nw_pending: bool = False
         if path.exists():
             try:
                 self.data = json.loads(path.read_text(encoding="utf-8"))
@@ -25,16 +29,21 @@ class State:
 
     def save(self) -> None:
         if self._sync_nw_on_save:
-            # Never write a stale in-memory next-work queue over externally
-            # queued items: re-read from disk and drop only this cycle's drains.
-            try:
-                disk_nw = json.loads(self.path.read_text(encoding="utf-8")).get(
-                    "next_work", [])
-                self.data["next_work"] = [str(x) for x in disk_nw
-                                         if str(x) not in self._nw_drained] \
-                    if isinstance(disk_nw, list) else []
-            except (OSError, ValueError):  # noqa: BLE001
-                pass
+            if self._nw_pending:
+                # In-memory queue is the fresher state (operator add/clear or
+                # a pop); write it directly instead of re-reading old disk.
+                self._nw_pending = False
+            else:
+                # Never write a stale in-memory next-work queue over externally
+                # queued items: re-read from disk and drop only this cycle's drains.
+                try:
+                    disk_nw = json.loads(self.path.read_text(encoding="utf-8")).get(
+                        "next_work", [])
+                    self.data["next_work"] = [str(x) for x in disk_nw
+                                             if str(x) not in self._nw_drained] \
+                        if isinstance(disk_nw, list) else []
+                except (OSError, ValueError):  # noqa: BLE001
+                    pass
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
@@ -166,10 +175,11 @@ class State:
     def reload_next_work(self) -> list[str]:
         """Re-read the next-work queue from disk into memory.
 
-        The daemon keeps State in memory and otherwise never re-reads the file,
+        The daemon holds State in memory and otherwise never re-reads the file,
         so queueing via --next-work would otherwise be invisible and could be
         clobbered by the next save. Refresh the queue from disk each cycle.
         """
+        self._nw_pending = False
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             q = data.get("next_work", [])
@@ -183,6 +193,7 @@ class State:
         self._nw_drained.add(str(ref))
 
     def set_next_work(self, refs: list[str]) -> list[str]:
+        self._nw_pending = True
         self.data["next_work"] = list(dict.fromkeys(refs))
         self.save()
         return self.next_work()
@@ -196,11 +207,13 @@ class State:
             return None
         if self._sync_nw_on_save:
             self._nw_drained.add(q[0])
+        self._nw_pending = True
         self.data["next_work"] = q[1:]
         self.save()
         return q[0]
 
     def clear_next_work(self) -> None:
+        self._nw_pending = True
         self.data["next_work"] = []
         self.save()
 
