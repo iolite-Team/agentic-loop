@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from .config import ACTIVITY_NAMES, Settings
+from . import __version__
 from .multi_agent import ensure_repos_discovered, run_multi_agent, run_multi_agent_once
 from .github import GitHub
 from .platform import current_platform, is_windows, scheduler_tools
