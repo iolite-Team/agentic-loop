@@ -606,6 +606,18 @@ class Workflow:
         paths = [ln.strip() for ln in out.splitlines() if ln.strip()]
         return paths or self._changed_paths(cwd)
 
+    def _branch_ahead(self, cwd: Path, branch: str, base: str) -> bool:
+        """True if `branch` has commits beyond `base` (prior work on the branch)."""
+        base_ref = base
+        if not self._git(cwd, "rev-parse", "--verify", base, check=False).strip():
+            if self._git(cwd, "rev-parse", "--verify", f"origin/{base}", check=False).strip():
+                base_ref = f"origin/{base}"
+        out = self._git(cwd, "rev-list", "--count", f"{base_ref}..{branch}", check=False)
+        try:
+            return int(out.strip() or "0") > 0
+        except ValueError:
+            return False
+
     def _find_issue_pr(self, repo: str, number: int,
                        branch: str | None = None) -> dict | None:
         """The open PR that owns this issue/branch, or None.
@@ -2384,6 +2396,18 @@ class Workflow:
 
             changed = outcome["changed"]
             if not changed:
+                # No new diff. If the feature branch already has commits beyond
+                # base (prior partial work committed earlier), re-running will not
+                # help immediately — note it and back off instead of failing in a
+                # retry loop. Genuinely no work (branch not ahead) still fails.
+                if self._branch_ahead(agent_cwd, branch, base):
+                    self.gh.comment_issue(
+                        repo, n,
+                        "🤖 No new changes and the branch already has commits "
+                        f"beyond the base ({branch}) — likely prior partial work. "
+                        "Not failing; a later cycle or review can pick this up.")
+                    return (f"{key}: no new changes; {branch} already ahead of base "
+                            "— left for review/later cycle", "blocked")
                 # No ping, no needs-info label: a silent retry with cooldown.
                 # Piling "please add detail" on the operator is exactly what
                 # this loop is supposed to stop doing — assume, retry, auto-defer.
@@ -2402,8 +2426,8 @@ class Workflow:
             # Hard invariant: the coding commit goes on the issue branch, never
             # directly on the default branch.
             try:
-                self._assert_coding_branch(cwd, branch, base)
-                sha = self._commit_all(cwd, title)
+                self._assert_coding_branch(agent_cwd, branch, base)
+                sha = self._commit_all(agent_cwd, title)
             except SecretDetected as e:
                 # Never push secret-bearing changes; warn the operator and let
                 # the failed-issue cooldown stop immediate re-picking.
@@ -2415,7 +2439,7 @@ class Workflow:
                 return (f"{key}: commit failed on {branch} — issue commented and "
                         "state recorded", "failed")
             try:
-                self.push_branch(cwd, branch)
+                self.push_branch(agent_cwd, branch)
             except Exception as e:
                 # The commit is safe locally; record exactly how to recover rather
                 # than silently abandoning the issue.
@@ -2452,7 +2476,7 @@ class Workflow:
             if pr is None:
                 try:
                     pr = self.gh.create_pr(repo, title, pr_body, branch, base,
-                                           draft=blocked is not None, cwd=cwd,
+                                           draft=blocked is not None, cwd=agent_cwd,
                                            reviewers=[f"{self.s.org}/maintainers"])
                 except Exception as e:
                     pr = self._find_issue_pr(repo, n, branch)
@@ -2483,7 +2507,7 @@ class Workflow:
                 return f"{key}: draft PR #{pr['number']} opened, BLOCKED ({blocked})", "worked"
             if self.s.merge_mode == "admin-bypass" and self._automerge_allowed(repo, issue, pr):
                 try:
-                    self.gh.merge_pr(repo, pr["number"], cwd=cwd, admin=True)
+                    self.gh.merge_pr(repo, pr["number"], cwd=agent_cwd, admin=True)
                     self.gh.comment_issue(repo, n, f"🤖 Merged via loop admin-bypass mode (tests passed, non-serious): {pr_url}")
                     self.state.record_issue(key, pr_opened=False, merged_pr=pr["number"],
                                             merge_failed=False, merge_error="")
