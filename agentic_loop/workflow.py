@@ -1221,7 +1221,12 @@ class Workflow:
 
     def _run_logfix_cycle(self, dry_run: bool) -> dict:
         actions: list[str] = []
-        me = self.s.operator or "loop-bot"
+        me = self.s.operator
+        if not me:
+            try:
+                me = self.gh.current_user()
+            except Exception:  # noqa: BLE001
+                me = "loop-bot"
         try:
             try:
                 sync_repos(self.s.home, self.s.org, self.gh, dry_run, self.log)

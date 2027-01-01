@@ -187,3 +187,25 @@ def test_scan_log_errors_excludes_profile_status_noise(monkeypatch):
         sigs = [e["signature"] for e in errs]
         assert not any("profile status" in s for s in sigs)
         assert any("real boom" in s for s in sigs)
+
+
+def test_selffix_uses_current_user_when_operator_empty(monkeypatch):
+    import agentic_loop.workflow as wf
+    monkeypatch.setattr(wf, "sync_repos", lambda *a, **k: [])
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "runtime" / "logs").mkdir(parents=True)
+        _write_log(tmp / "runtime" / "logs", [
+            "2027-01-01 12:00:02 ERROR boom failed 1 /a/b.py",
+        ])
+        fake = FakeSelf()
+        fake.s.repo_root = str(tmp)
+        fake.s.operator = ""  # empty -> must fall back to current_user
+        fake.gh.current_user = lambda: "valid-bot"
+        seen = []
+        monkeypatch.setattr(
+            wf.Workflow, "_process_issue",
+            lambda self, repo, name, issue, me, dry: (seen.append(me), ("act", "kind"))[1])
+        res = fake._run_logfix_cycle(False)  # real: creates + self-fixes
+        assert seen and seen[0] == "valid-bot", seen
+        assert any("self-fixed" in a for a in res["actions"])
