@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 
 
@@ -45,9 +46,20 @@ class State:
                 except (OSError, ValueError):  # noqa: BLE001
                     pass
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(self.path)
+        # Unique tmp per save: a shared "state.json.tmp" let concurrent saves
+        # collide (one rename consumed the tmp before the other's, raising
+        # FileNotFoundError). See #293.
+        tmp = self.path.with_name(
+            f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True),
+                           encoding="utf-8")
+            tmp.replace(self.path)
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
 
     # --- machine-readable status (read by `aloop info`, see status.py) -------
     # The "status" section is the documented status source for operators:

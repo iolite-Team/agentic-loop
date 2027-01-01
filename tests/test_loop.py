@@ -712,6 +712,32 @@ class TestProviderRotation(unittest.TestCase):
 # Workflow integration tests (temp git repo, fake GitHub + agent)
 # ---------------------------------------------------------------------------
 
+class TestStateAtomicSave(unittest.TestCase):
+    def test_save_unique_tmp_per_call(self):
+        # Regression for #293: a shared state.json.tmp let concurrent saves
+        # collide and raise FileNotFoundError on rename; each save must use a
+        # distinct tmp so the atomic replace can't fail on a missing tmp.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.json"
+            st = State(p)
+            st.data["n"] = 1
+            seen = []
+            orig = Path.write_text
+            def spy(self, *a, **k):
+                if ".tmp" in self.name:
+                    seen.append(self.name)
+                return orig(self, *a, **k)
+            with mock.patch.object(Path, "write_text", spy):
+                st.save()
+                st.data["n"] = 2
+                st.save()
+            self.assertEqual(len(seen), 2)
+            self.assertNotEqual(seen[0], seen[1])
+            self.assertNotIn("state.json.tmp", seen)
+            self.assertEqual(State(p).data["n"], 2)
+            self.assertFalse((p.parent / "state.json.tmp").exists())
+
+
 class TestWorkflow(unittest.TestCase):
     def _setup(self, merge_mode="approved", **overrides):
         tmp = tempfile.mkdtemp()
