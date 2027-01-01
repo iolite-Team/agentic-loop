@@ -850,6 +850,8 @@ class Workflow:
         gh = self.gh
 
         def _publish(data: dict | None = None) -> None:
+            if getattr(self, "_status_publish_disabled", False):
+                return
             try:
                 from .status_publish import (StatusInput, publish_status,
                                             status_from_state)
@@ -860,10 +862,19 @@ class Workflow:
                     set_status=lambda status, message, expiration: gh.set_user_status(
                         status, message, expiration),
                     secrets=secret_env_values(self.s.env),
-                    log=lambda *a: self.log(*a),
+                    log=lambda *a: None,  # handled below to avoid duplicate noise
                 )
                 if not result.ok:
-                    self.log(f"profile status not updated: {result.error}")
+                    err = result.error or ""
+                    if ("INSUFFICIENT_SCOPES" in err
+                            or ("scope" in err.lower() and "user" in err.lower())):
+                        self._status_publish_disabled = True
+                        self.log("profile status publishing disabled: the gh token "
+                                 "lacks the 'user' scope. Run "
+                                 "'gh auth refresh -h github.com -s user' to "
+                                 "enable it; status left unchanged.")
+                    else:
+                        self.log(f"profile status not updated: {result.error}")
             except Exception as e:  # never interrupt work for status
                 self.log(f"profile status publish error (continuing): {e}")
 

@@ -395,6 +395,14 @@ def sync_repos(home: Path, org: str, client: GitHub, dry_run: bool, log,
             _git(["checkout", branch], path)
         except GhError:
             _git(["checkout", "-b", branch, f"origin/{branch}"], path)
-        _git(["pull", "--ff-only"], path)
-        actions.append(f"updated {label}")
+        try:
+            # Fast-forward from the remote branch explicitly: a repo whose
+            # local branch has no upstream (or is ahead/diverged) must not
+            # fail the whole cycle. Skip just this repo and log.
+            _git(["merge", "--ff-only", f"origin/{branch}"], path)
+            actions.append(f"updated {label}")
+        except GhError:
+            log(f"skip {label} (not fast-forwardable to origin/{branch}; left local)")
+            actions.append(f"skip {label} (not fast-forwardable)")
+            continue
     return actions
