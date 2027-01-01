@@ -3189,14 +3189,17 @@ class TestAgentSettingsWiring(unittest.TestCase):
             self.assertEqual(s.agent_settings.agents[0].name, "a")
             self.assertEqual(s.agent_settings.agents[0].max_runs, 2)
 
-    def test_settings_default_file_not_auto_enabled(self):
+    def test_settings_default_file_auto_enables(self):
+        # Issue #103 follow-up: multi-agent is ON by default when the
+        # settings file exists (no opt-in flag needed).
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "agent_settings.ini").write_text(
                 "[agents]\n[coder]\nwork_type = work\n", encoding="utf-8")
             s = Settings.from_env(root, env={})
-            self.assertFalse(s.multi_agent)
-            self.assertIsNone(s.agent_settings)
+            self.assertTrue(s.multi_agent)
+            self.assertIsNotNone(s.agent_settings)
+            self.assertEqual([a.name for a in s.agent_settings.agents], ["coder"])
 
     def test_settings_disabled_multi_agent(self):
         with tempfile.TemporaryDirectory() as td:
@@ -3207,21 +3210,22 @@ class TestAgentSettingsWiring(unittest.TestCase):
             self.assertFalse(s.multi_agent)
             self.assertIsNone(s.agent_settings)
 
-    def test_settings_invalid_file_falls_back(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "agent_settings.ini").write_text(
-                "[agents]\n[x]\nwork_type = bogus\n", encoding="utf-8")
-            s = Settings.from_env(root, env={"LOOP_MULTI_AGENT": "1"})
-            self.assertFalse(s.multi_agent)
-            self.assertIsNone(s.agent_settings)
-            self.assertIsNotNone(s.agent_settings_error)
-
     def test_settings_missing_file_single_cycle(self):
         with tempfile.TemporaryDirectory() as td:
             s = Settings.from_env(Path(td), env={})
             self.assertFalse(s.multi_agent)
             self.assertIsNone(s.agent_settings)
+
+    def test_settings_invalid_file_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "agent_settings.ini").write_text(
+                "[agents]\n[x]\nwork_type = bogus\n", encoding="utf-8")
+            # Default: on when the file exists; invalid -> single cycle fallback.
+            s = Settings.from_env(root, env={})
+            self.assertFalse(s.multi_agent)
+            self.assertIsNone(s.agent_settings)
+            self.assertIsNotNone(s.agent_settings_error)
 
     def test_feed_work_types_env(self):
         with tempfile.TemporaryDirectory() as td:

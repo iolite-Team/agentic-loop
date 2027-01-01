@@ -728,13 +728,18 @@ max_runs = 10
 interval_seconds = 30
 ```
 
-Run the agents with `LOOP_MULTI_AGENT=1` (or point at another file with
-`LOOP_AGENT_SETTINGS_FILE=/path/to.ini`). With multi-agent mode the daemon
-runs every configured agent concurrently; each agent uses its own work type,
-provider/model chain, per-answer timeout and run limit, and ends its work
-after `max_runs` runs (then the daemon re-runs them on the next tick). Cycles
-share the loop's provider cooldowns/state and are serialized with a lock
-(true per-agent parallelism with isolated worktrees is tracked in #100).
+Run the loop and it reads `agent_settings.ini` and starts every agent in
+it (however many you define — explicit sections and/or `[work_types]`
+counts). Multi-agent is **on by default** when the settings file exists;
+set `LOOP_MULTI_AGENT=0` to force the classic single cycle, or point at a
+different file with `LOOP_AGENT_SETTINGS_FILE=/path/to.ini`. If the file is
+absent or invalid, the loop falls back to the classic single cycle (the
+error is recorded in `Settings.agent_settings_error`). Each agent uses its
+own work type, provider/model chain, per-answer timeout and run limit, and
+ends its work after `max_runs` runs (then the daemon re-runs them on the
+next tick). Cycles share the loop's provider cooldowns/state and are
+serialized with a lock (true per-agent parallelism with isolated worktrees
+is tracked in #100).
 
 **Fleet counts (issue #100).** An optional `[work_types]` section sets how
 many agents of each work type to run; types not listed fall back to 1
