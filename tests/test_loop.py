@@ -3495,6 +3495,34 @@ class TestRepoDiscoveryStartup(unittest.TestCase):
             actions = ensure_repos_discovered(s, None, lambda m: None)
             self.assertIsInstance(actions, list)
 
+    def test_sync_repos_skips_empty_repo(self):
+        # An empty repo (no commits, unborn HEAD) must be skipped, not raise
+        # on checkout — otherwise one empty repo in the org kills every cycle.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty = root / "empty-repo"
+            empty.mkdir()
+            subprocess.run(["git", "init", "-b", "main", str(empty)],
+                           check=True, capture_output=True)
+            # Give it an origin so it passes the "git checkout with origin"
+            # gate and reaches the empty-repo check; no commits means the
+            # HEAD is unborn, like a fresh clone of an empty repo.
+            subprocess.run(["git", "-C", str(empty), "remote", "add",
+                            "origin", "https://example.com/org/empty-repo.git"],
+                           check=True, capture_output=True)
+            # No commits: HEAD is unborn, like a fresh clone of an empty repo.
+
+            class StubClient:
+                def org_repos(self):
+                    return ["empty-repo"]
+
+                def repo_default_branch(self, repo):
+                    return "main"
+
+            actions = gh_mod.sync_repos(root, "org", StubClient(), False,
+                                       lambda m: None)
+            self.assertEqual(actions, ["skip org/empty-repo (empty repository)"])
+
 
 def _replace_settings(settings, **fields):
     return dataclasses.replace(settings, **fields)

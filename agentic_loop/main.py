@@ -192,6 +192,16 @@ def cycle_exit_code(result: dict) -> int:
     return CYCLE_EXIT_CODES.get(result.get("status", "success"), 0)
 
 
+def _result_json(result) -> str:
+    """JSON for a cycle result dict or a multi-agent RunnerResult."""
+    if isinstance(result, dict):
+        return json.dumps(result, default=str)
+    runs = {name: {"runs": r.runs, "ok": r.ok, "stopped": r.stopped,
+                  "errors": r.errors}
+            for name, r in result.runs.items()}
+    return json.dumps({"runs": runs}, default=str)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentic-loop",
@@ -211,6 +221,8 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--daemon", action="store_true", help="keep cycling until killed; sleeps LOOP_RETRY_AFTER_SECONDS when all providers are exhausted")
     group.add_argument("--doctor", action="store_true", help="check environment and exit")
     parser.add_argument("--dry-run", action="store_true", help="plan only: sync/pick/score, no mutations or agent runs")
+    parser.add_argument("--json", action="store_true",
+                        help="emit the cycle result as a single JSON line (machine-readable); human logs are suppressed")
     parser.add_argument("--repo", metavar="NAME|OWNER/REPO",
                         help="limit to one repository: a name in LOOP_ORG (e.g. iolite) "
                              "or OWNER/REPO (e.g. iolite-Team/iolite); a repo URL also works")
@@ -528,11 +540,16 @@ def main(argv: list[str] | None = None) -> int:
                                 log.warning("agent %s: %d error(s): %s",
                                             name, len(r.errors), r.errors[-1])
                         exhausted = any(not r.ok for r in result.runs.values())
+                        if args.json:
+                            sys.stdout.write(_result_json(result) + "\n")
                     else:
                         result = wf.run_cycle(only_repo=target_repo, only_issue=target_issue)
                         exhausted = result["exhausted"]
-                        for a in result.get("actions", []):
-                            log.info("cycle: %s", a)
+                        if args.json:
+                            sys.stdout.write(_result_json(result) + "\n")
+                        else:
+                            for a in result.get("actions", []):
+                                log.info("cycle: %s", a)
                 except TargetError as e:
                     log.error("invalid target — exiting: %s", e)
                     return 2
@@ -591,6 +608,9 @@ def main(argv: list[str] | None = None) -> int:
             # Issue #102: discover/clone missing org repos before agents run.
             ensure_repos_discovered(settings, gh, log.info)
             result = run_multi_agent_once(settings, gh, providers, wf.state, log.info)
+            if args.json:
+                sys.stdout.write(_result_json(result) + "\n")
+                return 0
             for name, r in result.runs.items():
                 status = "ok" if r.ok else "errors"
                 log.info("agent %s: %d run(s), %s", name, r.runs, status)
@@ -600,6 +620,9 @@ def main(argv: list[str] | None = None) -> int:
     except TargetError as e:
         log.error("invalid target — no changes made: %s", e)
         return 2
+    if args.json:
+        sys.stdout.write(_result_json(result) + "\n")
+        return cycle_exit_code(result)
     for a in result["actions"]:
         log.info("cycle: %s", a)
     if not result["actions"]:

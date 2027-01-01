@@ -365,6 +365,15 @@ def sync_repos(home: Path, org: str, client: GitHub, dry_run: bool, log,
         if dirty:
             actions.append(f"skip {label} (dirty worktree)")
             continue
+        # Empty repos (no commits anywhere) have an unborn HEAD and no
+        # remote refs; syncing them would raise on checkout. Skip them.
+        try:
+            has_commits = bool(_git(["rev-parse", "--verify", "--quiet", "HEAD"], path).strip())
+        except GhError:
+            has_commits = False
+        if not has_commits:
+            actions.append(f"skip {label} (empty repository)")
+            continue
         branch = client.repo_default_branch(f"{org}/{name}")
         _git(["fetch", "origin"], path)
         try:
