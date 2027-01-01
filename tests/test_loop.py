@@ -3555,6 +3555,69 @@ class TestRepoDiscoveryStartup(unittest.TestCase):
                                        lambda m: None)
             self.assertEqual(actions, ["skip org/empty-repo (empty repository)"])
 
+    def test_sync_repos_skips_non_fast_forwardable_repo(self):
+        # A repo whose local branch is ahead/diverged (or lacks an upstream)
+        # must be skipped with a logged note, not raise — one such repo must
+        # not fail the whole cycle (issue workers never idle/blocked on sync).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)],
+                           check=True, capture_output=True)
+            repo = root / "diverged-repo"
+            subprocess.run(["git", "init", "-b", "main", str(repo)],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config",
+                            "user.email", "t@example.com"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config",
+                            "user.name", "t"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                            str(bare)], check=True, capture_output=True)
+            (repo / "f.txt").write_text("one")
+            subprocess.run(["git", "-C", str(repo), "add", "."],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "one"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"],
+                           check=True, capture_output=True)
+            # Diverge: origin gets a commit the local branch lacks and the
+            # local branch gets one origin lacks, so `merge --ff-only
+            # origin/main` must fail -> skip, not raise (cycle continues).
+            divert = root / "divert"
+            subprocess.run(["git", "clone", str(bare), str(divert)],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(divert), "config",
+                            "user.email", "t@example.com"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(divert), "config",
+                            "user.name", "t"], check=True, capture_output=True)
+            (divert / "r.txt").write_text("remote")
+            subprocess.run(["git", "-C", str(divert), "add", "."],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(divert), "commit", "-m", "remote"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(divert), "push", "origin", "main"],
+                           check=True, capture_output=True)
+            (repo / "f.txt").write_text("two")
+            subprocess.run(["git", "-C", str(repo), "commit", "-am", "two"],
+                           check=True, capture_output=True)
+
+            class StubClient:
+                def org_repos(self):
+                    return ["diverged-repo"]
+
+                def repo_default_branch(self, repo):
+                    return "main"
+
+            actions = gh_mod.sync_repos(root, "org", StubClient(), False,
+                                       lambda m: None)
+            self.assertTrue(
+                any(a.startswith("skip org/diverged-repo (not fast-forwardable)")
+                    for a in actions),
+                actions,
+            )
+
 
 def _replace_settings(settings, **fields):
     return dataclasses.replace(settings, **fields)
