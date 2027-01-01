@@ -14,6 +14,8 @@ from pathlib import Path
 from .defer import parse_defer_default
 from .messages import DEFAULT_MESSAGES_TEXT, load_messages, parse_messages_text
 from .update import UpdateSettings, normalize_interval
+from .agent_settings import (DEFAULT_AGENT_SETTINGS_PATH, AgentSettingsError,
+                            AgentSettingsFile, load_agent_settings)
 
 
 def parse_env_text(text: str) -> dict[str, str]:
@@ -258,6 +260,21 @@ class Settings:
         "pr_checker": 1, "worker": 3})
     work_checker_interval_seconds: int = 600
     repo_discovery_script: str = "scripts/discover_repos.py"
+    # Per-agent runtime settings (issue #103): an optional INI file declaring
+    # the agents the loop runs (work type, models per work type, per-answer
+    # timeout, run limit, ...). When set/valid, the daemon runs multiple
+    # agents concurrently instead of the classic single cycle.
+    agent_settings_file: Path | None = None
+    multi_agent: bool = False
+    agent_settings: AgentSettingsFile | None = None
+    agent_settings_error: str | None = None
+    # Issue #101: work types allowed to publish the shared activity feed.
+    # Non-worker agents still run but don't overwrite the feed with their
+    # activity/provider. Defaults to ("worker",).
+    feed_work_types: tuple[str, ...] = ("worker",)
+    # Set per-agent by multi_agent.build_agent_workflow; when set, the
+    # workflow only publishes the shared feed for feed work types.
+    agent_work_type: str | None = None
     max_agent_failures: int = 3  # failures before auto-defer kicks in
     # If the picked issue can't be done right now (agent failure, no changes),
     # move on to the next issue instead of ending the cycle; retry the failed
@@ -343,6 +360,36 @@ class Settings:
                 routes[act] = [(tok.strip(), "") for tok in override.split(",") if tok.strip()]
         messages, messages_file = load_messages(
             repo_root, merged.get("LOOP_MESSAGES_FILE", "").strip())
+        # Per-agent settings (issue #103): optional INI file. Multi-agent mode
+        # is opt-in (LOOP_MULTI_AGENT=1 or LOOP_AGENT_SETTINGS_FILE). An
+        # invalid file is reported via settings.agent_settings_error rather
+        # than crashing startup so the classic single-cycle mode still works.
+        agent_settings_file = repo_root / DEFAULT_AGENT_SETTINGS_PATH
+        explicit = merged.get("LOOP_AGENT_SETTINGS_FILE", "").strip()
+        if explicit:
+            agent_settings_file = Path(explicit).expanduser()
+            if not agent_settings_file.is_absolute():
+                agent_settings_file = repo_root / agent_settings_file
+        # Multi-agent mode is opt-in: either LOOP_MULTI_AGENT=1 or an
+        # explicit LOOP_AGENT_SETTINGS_FILE. A plain agent_settings.ini is
+        # never auto-enabled so a checked-in example cannot silently
+        # change runtime behavior.
+        multi_agent = _bool(merged, "LOOP_MULTI_AGENT", bool(explicit))
+        feed_work_types = tuple(
+            t.strip() for t in merged.get("LOOP_FEED_WORK_TYPES", "worker").split(",")
+            if t.strip()) or ("worker",)
+        unknown_feed = [w for w in feed_work_types if w not in WORK_TYPE_NAMES]
+        if unknown_feed:
+            # Bad feed work type: ignore the override and keep the default.
+            feed_work_types = ("worker",)
+        agent_settings: AgentSettingsFile | None = None
+        agent_settings_error: str | None = None
+        if multi_agent:
+            try:
+                agent_settings = load_agent_settings(agent_settings_file)
+            except (AgentSettingsError, OSError) as exc:
+                agent_settings_error = str(exc)
+                multi_agent = False
         return cls(
             repo_root=repo_root,
             env=merged,
@@ -384,4 +431,9 @@ class Settings:
             updates=_update_settings_from_env(merged),
             messages_file=messages_file,
             messages=messages,
+            agent_settings_file=agent_settings_file,
+            multi_agent=multi_agent,
+            agent_settings=agent_settings,
+            agent_settings_error=agent_settings_error,
+            feed_work_types=feed_work_types,
         )
