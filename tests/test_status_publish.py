@@ -23,9 +23,9 @@ class TestBuildStatus(unittest.TestCase):
         self.assertEqual(emoji, "🎯")
         self.assertIn("iolite-Team/r#42", msg)
         self.assertIn("coding", msg)
-        self.assertIn("next:", msg)
+        # Fleet view: current + queued refs (with repo names) all listed.
         self.assertIn("iolite-Team/r#43", msg)
-        self.assertNotIn("iolite-Team/r#44", msg)  # only first two queued
+        self.assertIn("iolite-Team/r#44", msg)
 
     def test_success_last_outcome(self):
         emoji, msg = build_status_text(StatusInput(

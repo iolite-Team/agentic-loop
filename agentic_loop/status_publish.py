@@ -46,11 +46,10 @@ def build_status_text(inp: StatusInput) -> tuple[str, str]:
         return "⏸", "agentic loop stopped"
     if inp.phase == "running":
         if inp.current_work:
-            bits = [f"🤖 {inp.activity or 'working'}"]
-            bits.append(inp.current_work)
-            if inp.queued:
-                bits.append(f"next: {', '.join(inp.queued[:1])}")
-            msg = " · ".join(bits)
+            # Show the live issue plus the fleet's upcoming queue (across repos),
+            # e.g. "🤖 coding iolite-Team/iolite#42 · next: agentic-loop#12, iolite#5".
+            refs = [inp.current_work] + list(inp.queued[:3])
+            msg = " 🤖 " + inp.activity + " " + " · ".join(refs)
         elif inp.last_outcome:
             emoji = "✅" if inp.last_outcome == "ok" else "❌"
             msg = f"{emoji} last: {inp.last_outcome}"
@@ -71,7 +70,7 @@ def build_status_text(inp: StatusInput) -> tuple[str, str]:
         emoji = "✅" if inp.last_outcome == "ok" else "❌"
         msg = f"{emoji} last: {inp.last_outcome}"
         if inp.queued:
-            msg += f" · next: {inp.queued[0]}"
+            msg += " · next: " + ", ".join(inp.queued[:3])
     else:
         msg = "⏸ idle"
     if len(msg) > MAX_MESSAGE:
