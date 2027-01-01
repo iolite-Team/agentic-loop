@@ -781,6 +781,38 @@ class TestWorkflow(unittest.TestCase):
         self.assertFalse(any("no changes" in c for c in comments), comments)
         self.assertTrue(any("moving on" in a for a in result["actions"]))
 
+    def test_run_cycle_releases_worktree_on_early_exit(self):
+        # Issue #68: a run_cycle that allocates a per-agent worktree must
+        # release it (worktree + scratch branch) on every exit path,
+        # including the silent no-changes early return, so allocations
+        # do not leak and the task_key is freed for retries.
+        from agentic_loop.worktree_alloc import (AllocationRegistry, RELEASED)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        home = tmp / "org"
+        make_temp_repo(home)
+        gh = FakeGitHub()
+        gh.issues["iolite-Team/testrepo"] = [make_issue(title="fix", body="fix it")]
+        alloc_path = tmp / "worktree_allocations.json"
+        settings = Settings(repo_root=tmp, env={}, home=home, operator="loop-bot",
+                            allow_issue_skip=True, worktree_allocation=True,
+                            worktree_allocations=alloc_path)
+        state = State(tmp / "state.json")
+        wf = Workflow(settings, gh, [], state, log=lambda *a: None)
+        def idle_agent(prompt, cwd):
+            return SimpleNamespace(ok=True, provider_name="p", classification=None,
+                                   returncode=0, output_tail="", text="looked around")
+        wf.agent_runner = idle_agent
+        wf.run_cycle()
+        reg = AllocationRegistry.load(alloc_path)
+        self.assertTrue(reg.allocations,
+                        "expected a worktree allocation to have been created")
+        for a in reg.allocations.values():
+            self.assertEqual(a.state, RELEASED,
+                             f"allocation not released: {a.agent_id}/{a.task_key}")
+            self.assertFalse(Path(a.worktree_path).exists(),
+                             f"worktree dir still present after run_cycle: {a.worktree_path}")
+
     def test_force_retry_after_no_changes_produces_output(self):
         # First agent reply changes nothing; the loop force-reprompts with
         # an escalating "write files now" prompt and the run then works.

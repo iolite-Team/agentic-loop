@@ -395,6 +395,18 @@ class Settings:
             except (AgentSettingsError, OSError) as exc:
                 agent_settings_error = str(exc)
                 multi_agent = False
+        # Issue #68: default the allocation registry so the multi-agent fleet
+        # runs each agent in its own worktree (parallel, isolated). Single-issue
+        # cycles keep the shared checkout unless LOOP_WORKTREE_ALLOCATIONS is
+        # set explicitly. The path matches cli/tui's display default.
+        worktree_allocation = _bool(merged, "LOOP_WORKTREE_ALLOCATION", True)
+        alloc_raw = merged.get("LOOP_WORKTREE_ALLOCATIONS", "").strip()
+        if alloc_raw:
+            worktree_allocations: Path | None = Path(alloc_raw).expanduser()
+        elif worktree_allocation and multi_agent:
+            worktree_allocations = repo_root / "runtime" / "worktree_allocations.json"
+        else:
+            worktree_allocations = None
         return cls(
             repo_root=repo_root,
             env=merged,
@@ -432,7 +444,8 @@ class Settings:
             max_attempts_per_cycle=max(1, _int(merged, "LOOP_MAX_ATTEMPTS_PER_CYCLE", 5)),
             failed_retry_seconds=max(1, _int(merged, "LOOP_FAILED_RETRY_SECONDS", 3600)),
             allow_issue_skip=_bool(merged, "LOOP_ALLOW_ISSUE_SKIP", False),
-            worktree_allocation=_bool(merged, "LOOP_WORKTREE_ALLOCATION", True),
+            worktree_allocation=worktree_allocation,
+            worktree_allocations=worktree_allocations,
             updates=_update_settings_from_env(merged),
             messages_file=messages_file,
             messages=messages,
