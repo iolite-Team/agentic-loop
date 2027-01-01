@@ -1249,12 +1249,24 @@ class Workflow:
                 repo_full, issue = new[-1]
                 number = issue.get("number") if isinstance(issue, dict) else None
                 if number and not self._issue_has_pr_or_branch(repo_full, number):
-                    try:
-                        act, kind = self._process_issue(
-                            repo_full, repo_full.split("/")[-1], issue, me, dry_run)
-                        actions.append(f"logfix: self-fixed {repo_full}#{number} ({kind}): {act}")
-                    except Exception as e:  # noqa: BLE001
-                        actions.append(f"logfix: self-fix {repo_full}#{number} failed: {e}")
+                    # create_issue returns a minimal dict (number/url); the work
+                    # path needs the full issue (title/body/labels/assignees),
+                    # so re-fetch it by number before processing. Otherwise
+                    # _process_issue crashes on issue['title'] (KeyError).
+                    full_issue = next(
+                        (i for i in self.gh.list_open_issues(repo_full)
+                         if i.get("number") == number), None)
+                    if full_issue is None:
+                        actions.append(
+                            f"logfix: self-fix {repo_full}#{number} skipped: "
+                            "could not re-fetch full issue")
+                    else:
+                        try:
+                            act, kind = self._process_issue(
+                                repo_full, repo_full.split("/")[-1], full_issue, me, dry_run)
+                            actions.append(f"logfix: self-fixed {repo_full}#{number} ({kind}): {act}")
+                        except Exception as e:  # noqa: BLE001
+                            actions.append(f"logfix: self-fix {repo_full}#{number} failed: {e}")
         except Exception as e:  # noqa: BLE001
             actions.append(f"logfix cycle error: {type(e).__name__}: {e}")
         return {"actions": actions, "exhausted": False, "me": me}

@@ -209,3 +209,40 @@ def test_selffix_uses_current_user_when_operator_empty(monkeypatch):
         res = fake._run_logfix_cycle(False)  # real: creates + self-fixes
         assert seen and seen[0] == "valid-bot", seen
         assert any("self-fixed" in a for a in res["actions"])
+
+
+def test_selffix_refetches_full_issue_before_processing(monkeypatch):
+    # Regression: GitHub.create_issue returns a minimal dict (number/url, no
+    # title). The self-fix must re-fetch the full issue before _process_issue,
+    # which indexes issue["title"]; otherwise it dies with KeyError('title').
+    import agentic_loop.workflow as wf
+    monkeypatch.setattr(wf, "sync_repos", lambda *a, **k: [])
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "runtime" / "logs").mkdir(parents=True)
+        _write_log(tmp / "runtime" / "logs", [
+            "2027-01-01 12:00:02 ERROR boom failed 1 /a/b.py",
+        ])
+        fake = FakeSelf()
+        fake.s.repo_root = str(tmp)
+        real_create = fake.gh.create_issue
+
+        def minimal_create(repo, title, body):
+            it = real_create(repo, title, body)
+            return {"number": it["number"], "url": f"https://example/{it['number']}"}
+
+        fake.gh.create_issue = minimal_create
+        seen = {}
+
+        def fake_process(self, repo, name, issue, me, dry):
+            # mimic _process_issue's direct title access
+            seen["title"] = issue["title"]
+            seen["number"] = issue["number"]
+            return ("act", "kind")
+
+        monkeypatch.setattr(wf.Workflow, "_process_issue", fake_process)
+        res = fake._run_logfix_cycle(False)
+        assert seen, "self-fix should have processed the created issue"
+        assert seen["title"] == fake.gh.issues[0]["title"], seen
+        assert seen["number"] == fake.gh.issues[0]["number"], seen
+        assert any("self-fixed" in a for a in res["actions"]), res["actions"]
