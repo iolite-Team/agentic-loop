@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -316,18 +317,32 @@ class GitHub:
                         expiration: int | None = None) -> None:
         """Set the authenticated user's GitHub profile status.
 
-        Uses the authenticated `gh` session (existing least-privilege auth);
-        no new credential is requested. Raises GhError if the account cannot
-        set statuses (e.g. missing permission / API unsupported) so callers
-        can report the limitation and leave status unchanged.
+        GitHub exposes profile status only via the GraphQL ``changeUserStatus``
+        mutation (there is no REST endpoint), which requires the ``user``
+        scope on the authenticated token. Uses the existing gh session (no
+        new credentials). Raises GhError on failure so callers can report
+        the limitation and leave status unchanged.
         """
-        payload: dict = {"status": status}
+        args = ["gh", "api", "graphql",
+                "-f", "query=mutation($emoji: String, $message: String, $expiresAt: DateTime) { changeUserStatus(input: {emoji: $emoji, message: $message, expiresAt: $expiresAt}) { status { emoji message } } }",
+                "-f", f"emoji={status}"]
         if message is not None:
-            payload["message"] = message[:100]
+            args += ["-f", f"message={message[:100]}"]
+        else:
+            args += ["-f", "message="]
         if expiration is not None:
-            payload["expiration"] = expiration
-        # GitHub user statuses endpoint (GraphQL-ish REST via gh api).
-        self._api_json("POST", "user/status", payload)
+            args += ["-f", "expiresAt=" + datetime.fromtimestamp(
+                expiration, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
+        else:
+            args += ["-F", "expiresAt=null"]
+        try:
+            _run(args)
+        except GhError as e:
+            # Surface the API error body so callers (e.g. status publisher)
+            # can distinguish missing scopes from other failures.
+            detail = getattr(e, "output", "") or str(e)
+            raise GhError(f"{e} :: {detail[:300]}") from e
+        _run(args)
 
     def clone_repo(self, name: str, dest: Path) -> None:
         _run(["gh", "repo", "clone", f"{self.org}/{name}", str(dest)],
