@@ -360,21 +360,25 @@ class Settings:
                 routes[act] = [(tok.strip(), "") for tok in override.split(",") if tok.strip()]
         messages, messages_file = load_messages(
             repo_root, merged.get("LOOP_MESSAGES_FILE", "").strip())
-        # Per-agent settings (issue #103): optional INI file. Multi-agent mode
-        # is opt-in (LOOP_MULTI_AGENT=1 or LOOP_AGENT_SETTINGS_FILE). An
-        # invalid file is reported via settings.agent_settings_error rather
-        # than crashing startup so the classic single-cycle mode still works.
+        # Per-agent settings (issue #103): an INI file declaring the agents the
+        # loop runs. Multi-agent mode is ON BY DEFAULT whenever a settings
+        # file is present (the default agent_settings.ini, or an explicit
+        # LOOP_AGENT_SETTINGS_FILE); set LOOP_MULTI_AGENT=0 to force the
+        # classic single cycle. The file is also the source of the fleet
+        # (counts/expanded agents) and per-agent basic data. An invalid file
+        # is reported via settings.agent_settings_error rather than crashing
+        # startup so the classic single-cycle mode still works.
         agent_settings_file = repo_root / DEFAULT_AGENT_SETTINGS_PATH
         explicit = merged.get("LOOP_AGENT_SETTINGS_FILE", "").strip()
         if explicit:
             agent_settings_file = Path(explicit).expanduser()
             if not agent_settings_file.is_absolute():
                 agent_settings_file = repo_root / agent_settings_file
-        # Multi-agent mode is opt-in: either LOOP_MULTI_AGENT=1 or an
-        # explicit LOOP_AGENT_SETTINGS_FILE. A plain agent_settings.ini is
-        # never auto-enabled so a checked-in example cannot silently
-        # change runtime behavior.
-        multi_agent = _bool(merged, "LOOP_MULTI_AGENT", bool(explicit))
+        # Default: multi-agent when a settings file exists. The example
+        # agent_settings.ini ships in the repo, so multi-agent is on by
+        # default; LOOP_MULTI_AGENT=0 opts back into the single cycle.
+        multi_agent = _bool(merged, "LOOP_MULTI_AGENT",
+                           agent_settings_file.exists() or bool(explicit))
         feed_work_types = tuple(
             t.strip() for t in merged.get("LOOP_FEED_WORK_TYPES", "worker").split(",")
             if t.strip()) or ("worker",)
