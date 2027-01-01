@@ -142,8 +142,12 @@ def run_multi_agent(settings: Settings, gh: GitHub, providers: list[Provider],
     review_lock = threading.Lock()
 
     def _is_review_agent(agent: "Agent") -> bool:
-        return agent.name == "review" or any(
-            t in ("pr_feedback", "pr_checker", "work_checker") for t in agent.tasks)
+        name = getattr(agent, "name", "") or ""
+        tasks = getattr(agent, "tasks", None) or []
+        if isinstance(tasks, str):
+            tasks = [tasks]
+        return name == "review" or any(
+            t in ("pr_feedback", "pr_checker", "work_checker") for t in tasks)
 
     def work_fn(agent: Agent) -> int:
         # Serialize cycles so shared provider cooldowns/state stay consistent.

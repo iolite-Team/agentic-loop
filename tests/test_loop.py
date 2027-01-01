@@ -1812,7 +1812,7 @@ class TestHousekeeping(unittest.TestCase):
         wf.draft_issue = lambda prompt, repo_name: (dup_title, "body")
         wf._seed_backlog(dry=False)
         closes = [c for c in gh.calls if c[0] == "close_issue"]
-        self.assertIn((repo, 170), closes, f"expected #170 closed as duplicate, got {closes}")
+        self.assertIn(("close_issue", repo, 170), gh.calls, f"expected #170 closed as duplicate, got {closes}")
 
     def test_ensure_label_tolerates_already_exists(self):
         g = GitHub("org")
